@@ -8,12 +8,40 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from agent_bridge.app.service import AgentBridgeService
 from agent_bridge.capability_hub.models import CallLogStatus
+from agent_bridge.storage.sqlite import SQLiteStore
 
 
 def _stamp(days_ago: float) -> str:
     return (datetime.now(UTC) - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+@pytest.mark.parametrize(("table", "key", "insert"), [
+    ("tool_call_logs", "log_id", """INSERT INTO tool_call_logs
+        (id, log_id, actor, entrypoint, status) VALUES (?, ?, ?, 'api', 'ok')"""),
+    ("agent_runs", "run_key", """INSERT INTO agent_runs
+        (id, run_key, actor, agent_name, ok, prompt) VALUES (?, ?, ?, 'fixture', 1, 'fixture')"""),
+])
+def test_legacy_runtime_log_migration_preserves_collisions_and_retries(wm_paths, table, key, insert) -> None:
+    store = SQLiteStore(wm_paths.db_path, wm_paths.log_db_path)
+    store.init_schema()
+    with store.connect() as conn:
+        conn.executemany(insert, [(1, "legacy-only", "legacy"), (2, "already-copied", "legacy")])
+    with store.log_connect() as conn:
+        conn.executemany(insert, [(1, "destination-only", "current"), (3, "already-copied", "current")])
+
+    for _ in range(2):
+        store.init_schema()
+        with store.log_connect() as conn:
+            rows = conn.execute(f"SELECT {key}, actor FROM {table} ORDER BY {key}").fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("already-copied", "current"), ("destination-only", "current"), ("legacy-only", "legacy"),
+        ]
+        with store.connect() as conn:
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
 
 def test_writing_runtime_logs_does_not_prune(wm_paths) -> None:

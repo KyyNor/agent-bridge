@@ -165,13 +165,14 @@ class SQLiteStore(SQLiteStoreFacade):
     def _migrate_runtime_logs_from_main(self) -> None:
         """把旧单库的高频审计记录幂等搬迁到独立日志库。
 
-        完成复制并确认后才删除主库来源记录；发生中断时因唯一键约束可安全重试。
+        日志库分配自己的行号。中断后重试时，按日志或运行的业务标识保留已复制记录。
         """
-        log_tables = ("tool_call_logs", "agent_runs")
-        with self.connect() as main_conn:
+        log_keys = {"tool_call_logs": "log_id", "agent_runs": "run_key"}
+        # Lock the source from the first read through deletion so a concurrent insert cannot be lost.
+        with self.transaction() as main_conn:
             source_rows = {
-                table: [dict(row) for row in main_conn.execute(f"SELECT * FROM {table}").fetchall()]
-                for table in log_tables
+                table: [dict(row) for row in main_conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+                for table in log_keys
             }
             if not any(source_rows.values()):
                 return
@@ -179,19 +180,14 @@ class SQLiteStore(SQLiteStoreFacade):
                 for table, rows in source_rows.items():
                     if not rows:
                         continue
-                    columns = tuple(rows[0])
+                    columns = tuple(column for column in rows[0] if column != "id")
                     placeholders = ", ".join("?" for _ in columns)
                     quoted_columns = ", ".join(columns)
                     log_conn.executemany(
-                        f"INSERT OR IGNORE INTO {table} ({quoted_columns}) VALUES ({placeholders})",
+                        f"INSERT INTO {table} ({quoted_columns}) VALUES ({placeholders}) "
+                        f"ON CONFLICT({log_keys[table]}) DO NOTHING",
                         [tuple(row[column] for column in columns) for row in rows],
                     )
-                for table, rows in source_rows.items():
-                    if not rows:
-                        continue
-                    copied = log_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                    if copied < len(rows):
-                        raise RuntimeError(f"运行日志迁移校验失败：{table}")
             for table, rows in source_rows.items():
                 if rows:
                     main_conn.execute(f"DELETE FROM {table}")
