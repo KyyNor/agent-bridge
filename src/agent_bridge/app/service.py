@@ -469,10 +469,7 @@ class AgentBridgeService:
             archive=ArchiveStorage(paths.archive_dir),
             admins=admins,
         )
-        service.store.init_schema()
-        service.access.bootstrap_admin_memberships()
-        service.store.migrate_phase2()
-        service.business_ledgers.init_schema()
+        service._init_storage()
         recovered_workflows = service.store.recover_interrupted_workflow_runs()
         if recovered_workflows["runs"]:
             recovered_agent_runs = service.store.agent_runs.recover_interrupted_workflow_runs(
@@ -518,9 +515,13 @@ class AgentBridgeService:
 
     def init_system(self) -> None:
         ensure_directories(self.paths)
-        self.store.init_schema()
+        self._init_storage()
+
+    def _init_storage(self) -> None:
+        self.store.init_base_schema()
+        # The follow-up migrations use these memberships to backfill historical ownership.
         self.access.bootstrap_admin_memberships()
-        self.store.migrate_phase2()
+        self.store.finish_schema_initialization()
         self.business_ledgers.init_schema()
 
     def validate_workflow_draft(self, *, actor: str, workflow: dict[str, Any]) -> dict[str, Any]:

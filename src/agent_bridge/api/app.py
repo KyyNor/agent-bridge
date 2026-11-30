@@ -58,9 +58,8 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        """应用生命周期：初始化存储、对齐后端、后台刷新托管插件、启动调度器，停止时逆序收尾。"""
+        """应用生命周期：对齐后端、后台刷新托管插件、启动调度器，停止时逆序收尾。"""
         logger.info("Agent Bridge 服务启动 root=%s", resolved_paths.root)
-        service.store.init_schema()
 
         # 数据生命周期 v1 首次升级迁移（历史清理 + 一次性 VACUUM，marker 幂等）
         # 在应用就绪前**阻塞执行**：大库 VACUUM 会与业务 SQLite 请求争锁，宁可

@@ -74,6 +74,13 @@ def apply_initial_schema(store: Any, conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     conn.executescript(CODEGRAPH_SCHEMA)
     conn.executescript(WORKFLOW_SCHEMA)
+    # Preserve the original creator before the service registers configured admins.
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO access_users (user_id, created_by)
+        SELECT user_id, updated_by FROM user_group_memberships
+        """
+    )
     store._remove_legacy_codegraph_text_index(conn)
     store._ensure_columns(
         conn,
@@ -290,12 +297,6 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_user_group_memberships_group
         ON user_group_memberships(group_key, user_id)
-        """
-    )
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO access_users (user_id, created_by)
-        SELECT user_id, updated_by FROM user_group_memberships
         """
     )
     conn.execute(

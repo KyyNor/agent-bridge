@@ -136,8 +136,14 @@ class SQLiteStore(SQLiteStoreFacade):
             conn.close()
 
     def init_schema(self) -> None:
+        self.init_base_schema()
+        self.finish_schema_initialization()
+
+    def init_base_schema(self) -> None:
         with self.connect() as conn:
             apply_initial_schema(self, conn)
+
+    def finish_schema_initialization(self) -> None:
         self.migrate_phase2()
         if self.log_db_path != self.db_path:
             with self.log_connect() as conn:

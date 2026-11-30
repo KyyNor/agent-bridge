@@ -7,6 +7,61 @@ import sqlite3
 from fastapi.testclient import TestClient
 
 from agent_bridge.api.app import create_app
+from agent_bridge.storage import sqlite as sqlite_storage
+
+
+def test_web_startup_migrates_once_and_backfills_historical_owners(wm_paths, monkeypatch) -> None:
+    store = sqlite_storage.SQLiteStore(wm_paths.db_path, wm_paths.log_db_path)
+    store.init_schema()
+    with store.connect() as conn:
+        conn.execute("INSERT INTO access_groups (group_key, name, created_by) VALUES ('legacy', 'Legacy', 'operator')")
+        conn.execute(
+            "INSERT INTO user_group_memberships (user_id, group_key, updated_by) "
+            "VALUES ('legacy-admin', 'legacy', 'operator')"
+        )
+        conn.execute(
+            """INSERT INTO model_evaluation_runs
+               (run_id, model_name, base_url, datasets_json, status, work_dir, created_by, created_at)
+               VALUES ('legacy-eval', 'fixture', '', '[]', 'completed', '', 'root', '2026-11-20')"""
+        )
+        conn.execute(
+            "INSERT INTO tool_call_logs (id, log_id, actor, entrypoint, status) "
+            "VALUES (41, 'legacy-main-log', 'root', 'api', 'ok')"
+        )
+    with store.log_connect() as conn:
+        conn.execute(
+            "INSERT INTO tool_call_logs (log_id, actor, entrypoint, status) VALUES ('legacy-split-log', 'root', 'api', 'ok')"
+        )
+
+    apply_followup_schema = sqlite_storage.apply_followup_schema
+    migrations = []
+
+    def count_followup_schema(store, conn):
+        migrations.append(1)
+        return apply_followup_schema(store, conn)
+
+    monkeypatch.setattr(sqlite_storage, "apply_followup_schema", count_followup_schema)
+    app = create_app(paths=wm_paths, admins={"root", "legacy-admin"})
+    monkeypatch.setattr(app.state.agent_bridge_service, "ensure_managed_plugins", lambda: None)
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+
+    with store.connect() as conn:
+        assert conn.execute(
+            "SELECT created_by FROM access_users WHERE user_id = 'legacy-admin'"
+        ).fetchone()[0] == "operator"
+        assert conn.execute(
+            "SELECT owner_group_key FROM model_evaluation_runs WHERE run_id = 'legacy-eval'"
+        ).fetchone()[0] == "system-maintainers"
+        assert conn.execute("SELECT count(*) FROM tool_call_logs").fetchone()[0] == 0
+    with store.log_connect() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT log_id, owner_group_key FROM tool_call_logs ORDER BY log_id")] == [
+            ("legacy-main-log", "system-maintainers"),
+            ("legacy-split-log", "system-maintainers"),
+        ]
+    assert len(migrations) == 1
+    app.state.agent_bridge_service.init_system()
+    assert len(migrations) == 2
 
 
 def test_existing_business_ledger_migrates_after_main_access_schema(wm_paths) -> None:
