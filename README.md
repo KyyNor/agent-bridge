@@ -272,8 +272,10 @@ node-pty 的能力（如 dsh-better-sidebar 的终端）由插件自身降级并
 浏览器地址始终是 Agent Bridge，不暴露 DSH 端口。页面列出当前工作台状态
 （运行中/未运行、Linux 用户、当前能力平面、空闲时长，可一键停止；停止小组
 共享工作台会影响同组成员，操作前有明确提示）。浏览器用 localStorage 记住
-上次的选择 `{scope, profileKey}`（首次默认 personal），只记忆选择、不因打开
-页面自动启动 Runtime。
+上次的选择 `{agent, scope, profileKey}`（首次默认 personal），只记忆选择、不因打开
+页面自动启动 Runtime。侧栏「Agent 工作台」右侧的方形快捷按钮复用这份记忆：点击
+直接在新标签页进入上次的 Coding Agent；没有历史选择时按钮禁用并提示「暂无历史
+选择」，首次使用仍从选择页开始。
 
 **小组共享工作台**：同一 Linux 用户下全部业务用户复用**同一个** DSH Web
 进程、端口与 `DSH_HOME`（session/记忆/工作区状态全组共享），相当于多个浏览

@@ -92,7 +92,7 @@
 - 设计稿和原型不得放入 Vite `public/` 生产目录。测试应验证真实组件或行为。
 - 保持 Chrome 90 兼容约束和现有语义颜色令牌体系。
 - 列表以名称为主，标识为辅。页头承载页面操作，列表底部显示分页数量。状态和禁用原因使用明确文案，选择状态同时提供给辅助技术。
-- 工作台入口和 Web 直达页共用 `workspaceBrowser.ts` 的 Chrome 111 基线和特性检测。入口在模式按钮右侧显示 Web 不可用的原因。
+- 工作台入口和 Web 直达页共用 `workspaceBrowser.ts` 的 Chrome 111 基线和特性检测。入口在模式按钮右侧显示 Web 不可用的原因。侧栏「Agent 工作台」右侧的快捷按钮复用 `dshWorkspacePreference.ts` 的浏览器记忆与 `workspaceQuickEntry.ts` 的参数拼接，直接在新标签页进入上次的 Coding Agent；没有历史选择时必须禁用并提示原因，不得另拼 `/workspace/live` 查询串或跳选择页。
 
 ## 验证与提交
 

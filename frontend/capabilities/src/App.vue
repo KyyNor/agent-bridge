@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import AppShell from './components/AppShell.vue'
 import AdminAccessControl from './components/AdminAccessControl.vue'
 import SidebarAccount from './components/SidebarAccount.vue'
-import type { NavGroup } from './components/AppShell.vue'
+import type { NavGroup, NavItemAction } from './components/AppShell.vue'
 import AppErrorBoundary from './components/AppErrorBoundary.vue'
 import PageHeader from './components/PageHeader.vue'
 import SidebarTourButton from './components/SidebarTourButton.vue'
@@ -14,6 +14,8 @@ import { hasSubRoute, type NavigationMeta } from './router'
 import { api } from './api/client'
 import type { AccessActorContext } from './api/types'
 import { authenticationRequired, authenticationRequiredPresentation } from './lib/accessFeedback'
+import { hasPreferredSelection, subscribePreferredSelection } from './lib/dshWorkspacePreference'
+import { openLastWorkspace } from './lib/workspaceQuickEntry'
 import ErrorState from './components/ui/feedback/ErrorState.vue'
 
 const route = useRoute()
@@ -64,10 +66,23 @@ const navigationGroups: NavGroup[] = [
 const navMeta = computed(() => route.meta as NavigationMeta)
 const activeNavKey = computed(() => navMeta.value.navKey || '')
 const showPageHeader = computed(() => !navMeta.value.hideHeaderOnSubRoute || !hasSubRoute(route))
+
+// 侧栏「Agent 工作台」右侧的快捷按钮：按浏览器记住的上次选择直接进入，无记忆时禁用。
+const workspaceHasHistory = ref(hasPreferredSelection())
+let stopWorkspaceSelectionWatch: (() => void) | null = null
+const workspaceQuickAction = computed<NavItemAction>(() => ({
+  label: '直接进入最近访问的工作台',
+  title: workspaceHasHistory.value ? '直接进入最近访问的工作台' : '暂无历史选择',
+  disabled: !workspaceHasHistory.value,
+  onActivate: () => { openLastWorkspace(router) },
+}))
+
 const navGroups = computed(() => navigationGroups
   .map(group => ({
     ...group,
-    items: group.items.filter(item => actorContext.value?.is_maintenance_admin || !adminOnlyNavigationKeys.has(item.key)),
+    items: group.items
+      .filter(item => actorContext.value?.is_maintenance_admin || !adminOnlyNavigationKeys.has(item.key))
+      .map(item => (item.key === 'workspace' ? { ...item, action: workspaceQuickAction.value } : item)),
   }))
   .filter(group => group.items.length > 0),
 )
@@ -88,6 +103,15 @@ watch([actorContext, activeNavKey], ([actor, navKey]) => {
 
 onMounted(() => {
   void loadActorContext()
+  // 同一标签页在选择页写入记忆后立即启用快捷按钮；其他标签页经 storage 事件同步。
+  stopWorkspaceSelectionWatch = subscribePreferredSelection(() => {
+    workspaceHasHistory.value = hasPreferredSelection()
+  })
+})
+
+onUnmounted(() => {
+  stopWorkspaceSelectionWatch?.()
+  stopWorkspaceSelectionWatch = null
 })
 
 function returnToParent() {

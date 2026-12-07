@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import NavIcon from './NavIcon.vue'
 import { useRouter } from 'vue-router'
+import { ArrowUpRight } from '@lucide/vue'
+
+/** 导航项右侧的快捷动作（正方形图标按钮），用于从侧栏直接触发一次动作。 */
+export interface NavItemAction {
+  /** 辅助技术朗读名称。 */
+  label: string
+  /** 悬停提示；禁用时应说明原因。 */
+  title: string
+  disabled?: boolean
+  onActivate: () => void
+}
 
 export interface NavItem {
   key: string
@@ -8,6 +19,7 @@ export interface NavItem {
   description?: string
   badge?: string | number
   disabled?: boolean
+  action?: NavItemAction
 }
 
 export interface NavGroup {
@@ -49,32 +61,47 @@ function navigate(key: string) {
             {{ group.label }}
           </div>
           <div class="space-y-0.5">
-            <button
+            <div
               v-for="item in group.items"
               :key="item.key"
-              :disabled="item.disabled"
-              :class="[
-                'flex w-full items-center gap-2.5 rounded-lg px-3 py-[7px] text-[13px] transition-colors',
-                item.disabled
-                  ? 'cursor-default text-muted-foreground/30'
-                  : active === item.key
-                    ? 'bg-primary/8 text-primary font-medium'
-                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-              ]"
-              @click="!item.disabled && navigate(item.key)"
+              class="flex items-center gap-1"
             >
-              <NavIcon :name="item.key" />
-              <span>{{ item.label }}</span>
-              <span
-                v-if="item.badge"
+              <button
+                :disabled="item.disabled"
                 :class="[
-                  'ml-auto rounded-full px-1.5 py-px text-[10px] font-semibold',
-                  active === item.key
-                    ? 'bg-primary/10 text-primary'
-                    : 'bg-muted text-muted-foreground'
+                  'flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3 py-[7px] text-[13px] transition-colors',
+                  item.disabled
+                    ? 'cursor-default text-muted-foreground/30'
+                    : active === item.key
+                      ? 'bg-primary/8 text-primary font-medium'
+                      : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                 ]"
-              >{{ item.badge }}</span>
-            </button>
+                @click="!item.disabled && navigate(item.key)"
+              >
+                <NavIcon :name="item.key" />
+                <span class="truncate">{{ item.label }}</span>
+                <span
+                  v-if="item.badge"
+                  :class="[
+                    'ml-auto rounded-full px-1.5 py-px text-[10px] font-semibold',
+                    active === item.key
+                      ? 'bg-primary/10 text-primary'
+                      : 'bg-muted text-muted-foreground'
+                  ]"
+                >{{ item.badge }}</span>
+              </button>
+              <span v-if="item.action" class="inline-flex shrink-0" :title="item.action.title">
+                <button
+                  type="button"
+                  class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:border-border/40 disabled:text-muted-foreground/30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground/30"
+                  :disabled="item.action.disabled"
+                  :aria-label="item.action.label"
+                  @click="item.action.onActivate()"
+                >
+                  <ArrowUpRight :size="15" aria-hidden="true" />
+                </button>
+              </span>
+            </div>
           </div>
         </div>
       </nav>

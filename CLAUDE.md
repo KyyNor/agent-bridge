@@ -213,6 +213,12 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 工作台入口使用原生单选控件选择 Agent、范围和能力平面。共享实例锁定能力平面时，
 选择组同时禁用鼠标与键盘修改。
 
+侧栏「Agent 工作台」主按钮进入 `/workspace` 选择页；同一行右侧的方形快捷按钮读取
+浏览器记忆（`dshWorkspacePreference`）直接在新标签页进入上次的 Coding Agent，无历史
+选择时禁用并提示「暂无历史选择」。快捷按钮与选择页共用 `lib/workspaceQuickEntry.ts`
+的 `/workspace/live` 参数拼接，不得各自维护 query；快捷入口不改变「选择页打开时
+不自动启动 Runtime」的约定。
+
 「Agent 工作台」托管多个 Coding Agent 的交互式 Web 实例，当前支持
 **DeepSeek Harness（DSH）** 与 **Pi Agent**。架构分两层：
 

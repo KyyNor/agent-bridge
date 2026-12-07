@@ -10,6 +10,7 @@ import {
   resolvePreferredProfile,
   writePreferredSelection,
 } from '../../lib/dshWorkspacePreference'
+import { openWorkspaceLive } from '../../lib/workspaceQuickEntry'
 import { formatLocalDatetime } from '../../lib/time'
 import {
   DEFAULT_WORKSPACE_AGENT,
@@ -166,16 +167,12 @@ async function loadRuntime() {
  *  当前选择记入浏览器 localStorage，下次进入默认选中同一组合。 */
 function openWorkspace() {
   writePreferredSelection({ agent: agent.value, scope: scope.value, profileKey: selectedProfile.value })
-  const target = router.resolve({
-    name: 'workspace-live',
-    query: {
-      agent: agent.value,
-      mode: mode.value,
-      scope: scope.value,
-      ...(selectedProfile.value ? { profile: selectedProfile.value } : {}),
-    },
+  openWorkspaceLive(router, {
+    agent: agent.value,
+    scope: scope.value,
+    profileKey: selectedProfile.value,
+    mode: mode.value,
   })
-  window.open(target.href, '_blank', 'noopener')
 }
 
 async function stopRuntime() {

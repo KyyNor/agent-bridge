@@ -6,6 +6,9 @@
  * Runtime 的 active profile 为准（页面加载时覆盖旧记忆）。记忆的 profileKey
  * 失效（被删/停用/无权限）时清掉并回落到「不使用能力平面」。
  *
+ * 写入成功后在当前标签页派发变更事件，侧栏快捷入口据此即时启用；
+ * 其他标签页/窗口的写入通过浏览器原生 ``storage`` 事件同步。
+ *
  * 记忆结构升级过两次，读取时逐档迁移，保证旧浏览器记忆继续生效：
  *
  * 1. ``agent-bridge:dsh-workspace:selection`` 且含 ``agent`` 字段：当前格式；
@@ -21,6 +24,8 @@ import { DEFAULT_WORKSPACE_AGENT, normalizeWorkspaceAgent } from './workspaceAge
 const STORAGE_KEY = 'agent-bridge:dsh-workspace:selection'
 // 旧版（无 scope）记忆键：只存 profileKey 字符串，升级时迁移后移除。
 const LEGACY_PROFILE_KEY = 'agent-bridge:dsh-workspace:profile'
+// 当前标签页内的写入通知（``storage`` 事件只在其他标签页触发）。
+const SELECTION_CHANGED_EVENT = 'agent-bridge:workspace-selection-changed'
 
 export interface DshWorkspaceSelection {
   agent: WorkspaceAgent
@@ -71,6 +76,22 @@ export function readPreferredSelection(): DshWorkspaceSelection {
   return { ...DEFAULT_WORKSPACE_SELECTION }
 }
 
+/** 是否存在可用的历史选择（含旧版记忆键）；损坏内容与不可用存储一律视为无记忆。 */
+export function hasPreferredSelection(): boolean {
+  const store = storage()
+  if (store === null) return false
+  try {
+    const raw = store.getItem(STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown
+      return Boolean(parsed && typeof parsed === 'object')
+    }
+    return Boolean(store.getItem(LEGACY_PROFILE_KEY))
+  } catch {
+    return false
+  }
+}
+
 /** 记忆（或清除 profileKey 传 ''）选择；存储不可用时静默降级为不记忆。 */
 export function writePreferredSelection(selection: DshWorkspaceSelection): void {
   const store = storage()
@@ -84,7 +105,29 @@ export function writePreferredSelection(selection: DshWorkspaceSelection): void 
     store.removeItem(LEGACY_PROFILE_KEY)
   } catch {
     /* 写失败不影响本次进入 */
+    return
   }
+  notifySelectionChanged()
+}
+
+/**
+ * 订阅记忆变更：当前标签页的写入走自定义事件，其他标签页/窗口走原生 ``storage`` 事件。
+ * 返回取消订阅函数；无 ``window``（SSR/测试）时什么也不做。
+ */
+export function subscribePreferredSelection(listener: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
+  const handler = () => { listener() }
+  window.addEventListener('storage', handler)
+  window.addEventListener(SELECTION_CHANGED_EVENT, handler)
+  return () => {
+    window.removeEventListener('storage', handler)
+    window.removeEventListener(SELECTION_CHANGED_EVENT, handler)
+  }
+}
+
+function notifySelectionChanged(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  window.dispatchEvent(new CustomEvent(SELECTION_CHANGED_EVENT))
 }
 
 /** 校验记忆仍指向可用能力平面；失效则清除记忆并返回 ''。 */
