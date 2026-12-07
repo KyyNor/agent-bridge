@@ -165,6 +165,42 @@ test('损坏的记忆不算历史选择，存储不可用也不可用', () => {
   }
 })
 
+test('缺少 agent 或字段类型错误的记忆不算历史选择', () => {
+  for (const raw of [
+    '{}',
+    '[]',
+    'null',
+    '{"scope":"personal","profileKey":""}',
+    '{"agent":""}',
+    '{"agent":"   "}',
+    '{"agent":"dsh","scope":"everyone"}',
+    '{"agent":"dsh","scope":null}',
+    '{"agent":"dsh","profileKey":42}',
+  ]) {
+    const stub = installWindowStub({ [SELECTION_KEY]: raw })
+    try {
+      assert.equal(hasPreferredSelection(), false, raw)
+    } finally {
+      stub.restore()
+    }
+  }
+})
+
+test('最小有效选择只要求非空 agent，scope 与 profileKey 可选', () => {
+  for (const raw of [
+    '{"agent":"dsh"}',
+    '{"agent":"pi","scope":"shared"}',
+    '{"agent":"dsh","scope":"personal","profileKey":""}',
+  ]) {
+    const stub = installWindowStub({ [SELECTION_KEY]: raw })
+    try {
+      assert.equal(hasPreferredSelection(), true, raw)
+    } finally {
+      stub.restore()
+    }
+  }
+})
+
 test('同一标签页写入记忆会通知订阅者，取消订阅后不再通知', () => {
   const stub = installWindowStub()
   try {
@@ -184,6 +220,11 @@ test('同一标签页写入记忆会通知订阅者，取消订阅后不再通�
   } finally {
     stub.restore()
   }
+})
+
+test('默认界面复用同一个映射，调用方可传入已计算的不可用原因', () => {
+  assert.equal(defaultWorkspaceMode(null), 'web')
+  assert.equal(defaultWorkspaceMode('浏览器内核版本低于 Chrome 111，无法使用 Web 模式。'), 'terminal')
 })
 
 test('浏览器不满足 Web 基线时快捷入口回落到终端', () => {

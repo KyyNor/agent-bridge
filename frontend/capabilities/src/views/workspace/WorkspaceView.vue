@@ -10,7 +10,7 @@ import {
   resolvePreferredProfile,
   writePreferredSelection,
 } from '../../lib/dshWorkspacePreference'
-import { openWorkspaceLive } from '../../lib/workspaceQuickEntry'
+import { defaultWorkspaceMode, openWorkspaceLive } from '../../lib/workspaceQuickEntry'
 import { formatLocalDatetime } from '../../lib/time'
 import {
   DEFAULT_WORKSPACE_AGENT,
@@ -43,7 +43,7 @@ const selectedProfile = ref('')
 const agent = ref<WorkspaceAgent>(DEFAULT_WORKSPACE_AGENT)
 const scope = ref<WorkspaceScope>('personal')
 const webUnavailableReason = currentWebWorkspaceUnavailableReason()
-const mode = ref<WorkspaceMode>(webUnavailableReason ? 'terminal' : 'web')
+const mode = ref<WorkspaceMode>(defaultWorkspaceMode(webUnavailableReason))
 const runtime = ref<DshRuntimeStatus | null>(null)
 const actionError = ref('')
 const stopping = ref(false)

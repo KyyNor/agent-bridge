@@ -69,8 +69,16 @@ test('workspace nav item exposes a square quick-entry button driven by the remem
   assert.match(appShell, /:aria-label="item\.action\.label"/)
   assert.match(appShell, /:title="item\.action\.title"/)
   assert.match(appShell, /ArrowUpRight/)
+  // 禁用按钮不可聚焦：原因同时写进名称，并经 aria-describedby 关联视觉隐藏说明。
+  assert.match(app, /暂无历史选择/)
+  assert.match(app, /label: disabled \? `直接进入最近访问的工作台，\$\{reason\}`/)
+  assert.match(appShell, /function navActionHintId\(key: string\): string \{\s*return `nav-action-hint-\$\{key\}`/)
+  assert.match(appShell, /:aria-describedby="item\.action\.hint \? navActionHintId\(item\.key\) : undefined"/)
+  assert.match(appShell, /:id="navActionHintId\(item\.key\)"/)
+  assert.match(appShell, /class="sr-only"/)
   // 选择页与快捷入口共用同一套 live 参数拼接，页面不再自己解析 query。
   assert.match(workspaceView, /openWorkspaceLive/)
+  assert.match(workspaceView, /defaultWorkspaceMode\(webUnavailableReason\)/)
   assert.doesNotMatch(workspaceView, /name: 'workspace-live'/)
   assert.match(workspaceQuickEntry, /name: 'workspace-live'/)
   assert.match(workspaceQuickEntry, /'_blank', 'noopener'/)

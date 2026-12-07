@@ -5,10 +5,12 @@ import { ArrowUpRight } from '@lucide/vue'
 
 /** 导航项右侧的快捷动作（正方形图标按钮），用于从侧栏直接触发一次动作。 */
 export interface NavItemAction {
-  /** 辅助技术朗读名称。 */
+  /** 辅助技术朗读名称；禁用时应包含原因。 */
   label: string
   /** 悬停提示；禁用时应说明原因。 */
   title: string
+  /** 状态/禁用原因；存在时经 aria-describedby 关联到按钮，供读屏读取。 */
+  hint?: string
   disabled?: boolean
   onActivate: () => void
 }
@@ -37,6 +39,11 @@ const router = useRouter()
 
 function navigate(key: string) {
   void router.push({ name: key })
+}
+
+/** 快捷动作的读屏说明锚点：禁用按钮不可聚焦，原因经 aria-describedby 关联。 */
+function navActionHintId(key: string): string {
+  return `nav-action-hint-${key}`
 }
 </script>
 
@@ -96,11 +103,17 @@ function navigate(key: string) {
                   class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:border-border/40 disabled:text-muted-foreground/30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground/30"
                   :disabled="item.action.disabled"
                   :aria-label="item.action.label"
+                  :aria-describedby="item.action.hint ? navActionHintId(item.key) : undefined"
                   @click="item.action.onActivate()"
                 >
                   <ArrowUpRight :size="15" aria-hidden="true" />
                 </button>
               </span>
+              <span
+                v-if="item.action?.hint"
+                :id="navActionHintId(item.key)"
+                class="sr-only"
+              >{{ item.action.hint }}</span>
             </div>
           </div>
         </div>

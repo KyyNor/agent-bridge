@@ -82,14 +82,22 @@ export function hasPreferredSelection(): boolean {
   if (store === null) return false
   try {
     const raw = store.getItem(STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw) as unknown
-      return Boolean(parsed && typeof parsed === 'object')
-    }
+    if (raw) return isStoredSelection(JSON.parse(raw))
+    // 旧版仅 profileKey 的记忆是真实的历史选择，读取时按 dsh + personal 迁移。
     return Boolean(store.getItem(LEGACY_PROFILE_KEY))
   } catch {
     return false
   }
+}
+
+/** 只有至少带非空 agent 的对象才算历史选择；``{}``、``[]``、空值或类型错误一律不算。 */
+function isStoredSelection(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const selection = value as Record<string, unknown>
+  if (typeof selection.agent !== 'string' || selection.agent.trim() === '') return false
+  if (selection.scope !== undefined && selection.scope !== 'personal' && selection.scope !== 'shared') return false
+  if (selection.profileKey !== undefined && typeof selection.profileKey !== 'string') return false
+  return true
 }
 
 /** 记忆（或清除 profileKey 传 ''）选择；存储不可用时静默降级为不记忆。 */

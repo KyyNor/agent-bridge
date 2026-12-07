@@ -70,12 +70,18 @@ const showPageHeader = computed(() => !navMeta.value.hideHeaderOnSubRoute || !ha
 // 侧栏「Agent 工作台」右侧的快捷按钮：按浏览器记住的上次选择直接进入，无记忆时禁用。
 const workspaceHasHistory = ref(hasPreferredSelection())
 let stopWorkspaceSelectionWatch: (() => void) | null = null
-const workspaceQuickAction = computed<NavItemAction>(() => ({
-  label: '直接进入最近访问的工作台',
-  title: workspaceHasHistory.value ? '直接进入最近访问的工作台' : '暂无历史选择',
-  disabled: !workspaceHasHistory.value,
-  onActivate: () => { openLastWorkspace(router) },
-}))
+const workspaceQuickAction = computed<NavItemAction>(() => {
+  const disabled = !workspaceHasHistory.value
+  const reason = '暂无历史选择'
+  return {
+    // 禁用按钮不可聚焦，原因同时写进名称与 aria-describedby 说明。
+    label: disabled ? `直接进入最近访问的工作台，${reason}` : '直接进入最近访问的工作台',
+    title: disabled ? reason : '直接进入最近访问的工作台',
+    hint: disabled ? reason : undefined,
+    disabled,
+    onActivate: () => { openLastWorkspace(router) },
+  }
+})
 
 const navGroups = computed(() => navigationGroups
   .map(group => ({
