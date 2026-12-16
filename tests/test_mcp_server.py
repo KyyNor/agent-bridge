@@ -137,7 +137,6 @@ def test_mcp_exposes_builtin_direct_tools_at_top_level():
                                 "question": {"type": "string", "description": "要检索的知识库问题。"},
                             },
                         },
-                        "search",
                     ),
                     BuiltinTool(
                         "ask",
@@ -150,7 +149,6 @@ def test_mcp_exposes_builtin_direct_tools_at_top_level():
                                 "question": {"type": "string", "description": "要向知识库提出的问题。"},
                             },
                         },
-                        "search",
                     ),
                 ],
             ),
@@ -168,7 +166,6 @@ def test_mcp_exposes_builtin_direct_tools_at_top_level():
                                 "query": {"type": "string", "description": "要在仓库内执行的查询内容。"},
                             },
                         },
-                        "search",
                     )
                 ],
             ),
@@ -209,7 +206,6 @@ def test_mcp_exposes_memory_direct_tools_at_top_level():
                             "limit": {"type": "integer", "description": "本次最多返回的结果数量。"},
                         },
                     },
-                    "search",
                 ),
                 BuiltinTool(
                     "timeline",
@@ -221,7 +217,6 @@ def test_mcp_exposes_memory_direct_tools_at_top_level():
                             "limit": {"type": "integer", "description": "本次读取的时间线条目数量上限。"},
                         },
                     },
-                    "search",
                 ),
                 BuiltinTool(
                     "get",
@@ -233,7 +228,6 @@ def test_mcp_exposes_memory_direct_tools_at_top_level():
                             "id": {"type": "string", "description": "要读取的记忆 observation ID。"},
                         },
                     },
-                    "detail",
                 ),
             ]
 
@@ -275,7 +269,6 @@ def test_mcp_builtin_direct_tool_calls_original_builtin_tool():
                     "Wiki Ask",
                     "Ask a question against an allowed KB.",
                     {"type": "object", "properties": {"kb": {"type": "string"}, "question": {"type": "string"}}},
-                    "search",
                 )
             ]
 
@@ -327,7 +320,6 @@ def test_mcp_pinned_tool_calls_original_service_tool():
                     "service_key": "mysql",
                     "service_name": "MySQL",
                     "tool_name": "query_users",
-                    "tool_type": "search",
                     "source": "manual",
                     "description": "Pinned query users",
                     "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
@@ -375,7 +367,6 @@ def test_mcp_skips_pinned_tool_with_invalid_schema_field(caplog):
                     "service_key": "mysql",
                     "service_name": "MySQL",
                     "tool_name": "query_users",
-                    "tool_type": "search",
                     "source": "manual",
                     "description": "Pinned query users",
                     "input_schema": {

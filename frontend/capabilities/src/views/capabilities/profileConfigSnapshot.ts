@@ -28,7 +28,7 @@ export function profileConfigDraftKey(draft: ProfileConfigDraft): string {
     memoryBlockKey: draft.memoryBlockKey,
     pins: sortByKey(
       draft.pins,
-      pin => `${pin.service_key}:${pin.tool_type}`,
+      pin => pin.service_key,
     ),
     pinMode: draft.pinMode,
     pinRatio: draft.pinRatio,

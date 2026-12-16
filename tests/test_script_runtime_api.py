@@ -344,7 +344,6 @@ def test_capability_execute_route_accepts_workflow_capability_for_owner_group(wm
         display_name="search",
         description="",
         input_schema={"type": "object"},
-        tool_type="search",
         tags=[],
         examples=[],
     )

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from agent_bridge.capability_hub.models import ToolType
 from agent_bridge.capability_hub.sources.builtin.base import BuiltinTool
 from agent_bridge.core.domain import NotFound, ValidationError, AccessDenied
 from agent_bridge.knowledge_management.memory.native import NATIVE_MEMORY_ACTIVE
@@ -51,7 +50,6 @@ class MemoryBuiltinProvider:
                     },
                     "required": ["query"],
                 },
-                ToolType.search.value,
             ),
             BuiltinTool(
                 "timeline",
@@ -65,7 +63,6 @@ class MemoryBuiltinProvider:
                         "block": {"type": "string", "description": "可选的记忆区块标识；留空时使用当前 profile 绑定区块。"},
                     },
                 },
-                ToolType.search.value,
             ),
             BuiltinTool(
                 "get",
@@ -79,7 +76,6 @@ class MemoryBuiltinProvider:
                     },
                     "required": ["id"],
                 },
-                ToolType.detail.value,
             ),
         ]
 

@@ -39,7 +39,6 @@ import type {
   McpService,
   McpTool,
   TopLevelMcpTool,
-  CapabilityToolPage,
   ProjectProfile,
   ProfileDocRender,
   ProfilePinPreview,
@@ -432,8 +431,6 @@ export const api = {
     post(`/capabilities/mcp-services/${key}/sync`),
   listTools: (key: string, summary = false) => get<McpTool[]>(`/capabilities/mcp-services/${key}/tools${summary ? '?summary=true' : ''}`),
   getTool: (serviceKey: string, toolName: string) => get<McpTool>(`/capabilities/mcp-services/${serviceKey}/tools/${toolName}`),
-  updateToolType: (serviceKey: string, toolName: string, toolType: string) =>
-    put(`/capabilities/mcp-services/${serviceKey}/tools/${toolName}/type`, { tool_type: toolType }),
   deleteMcpService: (key: string) => post<{ ok: boolean }>(`/capabilities/mcp-services/${key}/delete`),
   executeCapability: (
     payload: ExecuteCapabilityPayload,
@@ -462,25 +459,9 @@ export const api = {
   getOpenApiTool: (serviceKey: string, toolName: string) => get<OpenApiTool>(`/capabilities/openapi-services/${serviceKey}/tools/${toolName}`),
   upsertOpenApiTool: (serviceKey: string, toolName: string, tool: Partial<OpenApiTool> & { tool_name: string }) =>
     put<OpenApiTool>(`/capabilities/openapi-services/${serviceKey}/tools/${toolName}`, tool),
-  updateOpenApiToolType: (serviceKey: string, toolName: string, toolType: string) =>
-    put(`/capabilities/openapi-services/${serviceKey}/tools/${toolName}/type`, { tool_type: toolType }),
   deleteOpenApiTool: (serviceKey: string, toolName: string) =>
     del<{ ok: boolean }>(`/capabilities/openapi-services/${serviceKey}/tools/${toolName}`),
   deleteOpenApiService: (key: string) => post<{ ok: boolean }>(`/capabilities/openapi-services/${key}/delete`),
-  listCapabilityTools: (params: {
-    source_type?: string
-    service_key?: string
-    tool_type?: string
-    query?: string
-    limit?: number
-    offset?: number
-  } = {}) => {
-    const qs = new URLSearchParams()
-    Object.entries(params).forEach(([key, value]) => {
-      if (value !== undefined && value !== '') qs.set(key, String(value))
-    })
-    return get<CapabilityToolPage>(`/capability-tools?${qs}`)
-  },
 
   // Profiles
   listProfiles: (options?: ApiRequestOptions) => get<ProjectProfile[]>('/capability-profiles', options),

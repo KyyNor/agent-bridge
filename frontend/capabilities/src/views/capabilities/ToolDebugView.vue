@@ -359,7 +359,6 @@ function errorMessage(e: unknown) {
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="font-mono text-sm font-semibold text-foreground">{{ selectedTool.tool_name }}</span>
-                  <CategoryBadge kind="toolType" :value="selectedTool.tool_type" />
                   <CategoryBadge kind="source" :value="selectedTool.source_type" />
                 </div>
                 <div class="mt-1 text-xs text-muted-foreground">

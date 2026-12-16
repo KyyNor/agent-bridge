@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from agent_bridge.capability_hub.models import McpServiceStatus, ToolType
+from agent_bridge.capability_hub.models import McpServiceStatus
 from agent_bridge.core.config import AgentBridgePaths
 from agent_bridge.storage.sqlite import SQLiteStore
 
@@ -41,7 +41,6 @@ def test_openapi_service_and_tool_round_trip(wm_paths: AgentBridgePaths) -> None
         input_schema={"type": "object", "properties": {"petId": {"type": "string"}}},
         request_mapping={"path": {"petId": "petId"}, "query": {}, "headers": {}, "body": None},
         response_schema={"type": "object"},
-        tool_type=ToolType.detail,
         tags=["pets"],
         examples=[{"petId": "p1"}],
     )
@@ -51,9 +50,6 @@ def test_openapi_service_and_tool_round_trip(wm_paths: AgentBridgePaths) -> None
     assert tool["method"] == "GET"
     assert json.loads(tool["request_mapping_json"])["path"] == {"petId": "petId"}
     assert [item["tool_name"] for item in store.list_openapi_tools("petstore")] == ["get_pet"]
-
-    updated = store.update_openapi_tool_type("petstore", "get_pet", ToolType.search)
-    assert updated["tool_type"] == ToolType.search.value
 
     store.delete_openapi_tool("petstore", "get_pet")
     assert store.get_openapi_tool("petstore", "get_pet")["status"] == "inactive"

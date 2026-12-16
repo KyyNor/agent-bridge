@@ -74,10 +74,11 @@ const docError = ref('')
 const initialDraft = ref<ProfileConfigDraft | null>(null)
 
 const copied = ref('')
-const pinToolTypes = ['overview', 'search', 'detail']
 
 const allowedServices = computed(() =>
-  allServices.value.filter(svc => isServiceAllowed(svc.source_key))
+  allServices.value.filter(
+    svc => svc.source_type === 'mcp_service' && svc.status === 'enabled' && isServiceAllowed(svc.source_key),
+  )
 )
 
 const serviceOptions = computed<SearchableMultiSelectOption[]>(() => allServices.value.map(svc => ({
@@ -337,7 +338,7 @@ function applyPinPreview(pins: ProfilePinPreview) {
   pinEditToken.value = pins.edit_token
   pendingPins.value = pins.groups
     .filter(g => g.source === 'manual')
-    .map(({ service_key, tool_type }) => ({ service_key, tool_type }))
+    .map(({ service_key }) => ({ service_key }))
   pinMode.value = pins.settings.mode
   pinRatio.value = pins.settings.ratio_percent ?? 10
   pinCount.value = pins.settings.count ?? 3
@@ -390,30 +391,19 @@ function updateAllowedServices(keys: string[]) {
   pendingPins.value = pendingPins.value.filter(pin => !knownKeys.has(pin.service_key) || selectedKeys.has(pin.service_key))
 }
 
-function typeLabel(type: string) {
-  const labels: Record<string, string> = {
-    overview: '概览',
-    search: '搜索',
-    detail: '详情',
-    action: '操作',
-  }
-  return labels[type] || type
-}
-
 function serviceName(key: string) {
   return allServices.value.find(svc => svc.source_key === key)?.name || key
 }
 
-function manualPinExists(serviceKey: string, toolType: string) {
-  return pendingPins.value.some(pin => pin.service_key === serviceKey && pin.tool_type === toolType)
+function manualPinExists(serviceKey: string) {
+  return pendingPins.value.some(pin => pin.service_key === serviceKey)
 }
 
-function toggleManualPin(serviceKey: string, toolType: string) {
-  if (!pinToolTypes.includes(toolType)) return
-  if (manualPinExists(serviceKey, toolType)) {
-    pendingPins.value = pendingPins.value.filter(pin => !(pin.service_key === serviceKey && pin.tool_type === toolType))
+function toggleManualPin(serviceKey: string) {
+  if (manualPinExists(serviceKey)) {
+    pendingPins.value = pendingPins.value.filter(pin => pin.service_key !== serviceKey)
   } else {
-    pendingPins.value = [...pendingPins.value, { service_key: serviceKey, tool_type: toolType }]
+    pendingPins.value = [...pendingPins.value, { service_key: serviceKey }]
   }
 }
 
@@ -728,29 +718,29 @@ async function refreshProfileDoc(raiseError = false) {
               <div>
                 <div class="mb-2 text-xs font-medium text-muted-foreground">手动 Pin</div>
                 <div v-if="manualPinGroups.length === 0" class="rounded-md border border-dashed border-border px-3 py-3 text-sm text-muted-foreground">
-                  暂无手动 pin；可在下方按服务选择概览、搜索或详情。
+                  暂无手动 pin；可在下方选择要置顶的 MCP 服务。
                 </div>
                 <div v-else class="flex flex-wrap gap-2">
-                  <span v-for="pin in manualPinGroups" :key="`${pin.service_key}:${pin.tool_type}`" class="inline-flex min-w-0 max-w-full items-center gap-2 rounded-md bg-secondary px-2.5 py-1 text-xs">
+                  <span v-for="pin in manualPinGroups" :key="pin.service_key" class="inline-flex min-w-0 max-w-full items-center gap-2 rounded-md bg-secondary px-2.5 py-1 text-xs">
                     <span class="min-w-0 break-all font-medium text-foreground">{{ pin.service_name }}</span>
-                    <span class="min-w-0 break-all text-muted-foreground">{{ pin.service_key }} / {{ typeLabel(pin.tool_type) }}</span>
-                    <button class="text-muted-foreground hover:text-destructive" type="button" @click="toggleManualPin(pin.service_key, pin.tool_type)">移除</button>
+                    <span class="min-w-0 break-all text-muted-foreground">{{ pin.service_key }}</span>
+                    <button class="text-muted-foreground hover:text-destructive" type="button" @click="toggleManualPin(pin.service_key)">移除</button>
                   </span>
                 </div>
               </div>
 
               <div>
-                <div class="mb-2 text-xs font-medium text-muted-foreground">按已允许服务选择 Pin Level</div>
-                <div v-if="allowedServices.length === 0" class="rounded-md border border-dashed border-border px-3 py-3 text-sm text-muted-foreground">请先在上方允许至少一个服务。</div>
+                <div class="mb-2 text-xs font-medium text-muted-foreground">按已允许的 MCP 服务选择 Pin</div>
+                <div v-if="allowedServices.length === 0" class="rounded-md border border-dashed border-border px-3 py-3 text-sm text-muted-foreground">请先在上方允许至少一个已启用的 MCP 服务。</div>
                 <div v-else class="max-h-[220px] space-y-2 overflow-y-auto">
-                  <div v-for="svc in allowedServices" :key="`pin-${svc.source_type}:${svc.source_key}`" class="flex flex-wrap items-center gap-2 rounded-md bg-muted/50 px-3 py-2">
+                  <div v-for="svc in allowedServices" :key="`pin-${svc.source_key}`" class="flex flex-wrap items-center gap-2 rounded-md bg-muted/50 px-3 py-2">
                     <div class="min-w-[180px] flex-1 break-all">
                       <div class="text-sm font-medium">{{ svc.name || svc.source_key }}</div>
-                      <div class="text-xs text-muted-foreground">{{ svc.source_key }} · {{ svc.source_type === 'openapi_service' ? 'OpenAPI' : 'MCP' }}</div>
+                      <div class="text-xs text-muted-foreground">{{ svc.source_key }} · MCP</div>
                     </div>
-                    <label v-for="toolType in pinToolTypes" :key="`${svc.source_key}-${toolType}`" :class="['inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs transition-colors', pinsLoaded ? 'cursor-pointer hover:bg-background' : 'cursor-not-allowed opacity-60']">
-                      <input type="checkbox" :checked="manualPinExists(svc.source_key, toolType)" :disabled="!pinsLoaded" @change="toggleManualPin(svc.source_key, toolType)" class="h-3.5 w-3.5 rounded border-input text-primary focus:ring-primary" />
-                      {{ typeLabel(toolType) }}
+                    <label :class="['inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs transition-colors', pinsLoaded ? 'cursor-pointer hover:bg-background' : 'cursor-not-allowed opacity-60']">
+                      <input type="checkbox" :checked="manualPinExists(svc.source_key)" :disabled="!pinsLoaded" @change="toggleManualPin(svc.source_key)" class="h-3.5 w-3.5 rounded border-input text-primary focus:ring-primary" />
+                      Pin 该服务
                     </label>
                   </div>
                 </div>
@@ -759,8 +749,8 @@ async function refreshProfileDoc(raiseError = false) {
               <div v-if="autoPinGroups.length > 0" class="rounded-md bg-secondary px-3 py-2">
                 <div class="mb-1 text-xs font-medium text-muted-foreground">自动 Pin 预览</div>
                 <div class="flex flex-wrap gap-2">
-                  <span v-for="pin in autoPinGroups.slice(0, 12)" :key="`auto-${pin.service_key}-${pin.tool_type}`" class="max-w-full break-all rounded bg-background px-2 py-1 text-xs text-muted-foreground">
-                    {{ serviceName(pin.service_key) }} / {{ typeLabel(pin.tool_type) }}{{ pin.calls ? ` · ${pin.calls} 次` : '' }}
+                  <span v-for="pin in autoPinGroups.slice(0, 12)" :key="`auto-${pin.service_key}`" class="max-w-full break-all rounded bg-background px-2 py-1 text-xs text-muted-foreground">
+                    {{ serviceName(pin.service_key) }}（{{ pin.service_key }}）{{ pin.calls ? ` · ${pin.calls} 次` : '' }}
                   </span>
                   <span v-if="autoPinGroups.length > 12" class="px-2 py-1 text-xs text-muted-foreground">另 {{ autoPinGroups.length - 12 }} 项</span>
                 </div>

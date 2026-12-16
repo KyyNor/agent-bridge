@@ -11,7 +11,6 @@ from typing import Any
 
 import yaml
 
-from agent_bridge.capability_hub.models import ToolType
 from agent_bridge.core.domain import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -23,9 +22,7 @@ HTTP_METHODS = {"get", "head", "post", "put", "patch", "delete", "options", "tra
 def parse_openapi_operations(spec: dict[str, Any] | str) -> list[dict[str, Any]]:
     """把 OpenAPI 文档解析成可编辑的 Agent Bridge 工具候选列表。
 
-    每个 operation 推断出一个默认 tool_type（仅 GET/HEAD 能被自动分类，
-    其余方法保持 unconfigured 等待管理员手动配置）。返回的候选随后由
-    ``CapabilityService.import_openapi_operations`` 持久化。
+    返回的候选随后由 ``CapabilityService.import_openapi_operations`` 持久化。
     """
     document = _load_spec(spec)
     paths = document.get("paths")
@@ -60,7 +57,6 @@ def parse_openapi_operations(spec: dict[str, Any] | str) -> list[dict[str, Any]]
                     "input_schema": input_schema,
                     "request_mapping": request_mapping,
                     "response_schema": response_schema,
-                    "tool_type": _default_tool_type(method_l, str(path)),
                     "tags": [str(tag) for tag in operation.get("tags", []) if str(tag).strip()],
                     "examples": [],
                 }
@@ -172,22 +168,6 @@ def _schema_from_response(response: Any) -> dict[str, Any]:
         if isinstance(media, dict) and isinstance(media.get("schema"), dict):
             return media["schema"]
     return {}
-
-
-def _default_tool_type(method: str, path: str) -> str:
-    """推断 operation 的默认 tool_type。
-
-    关键决策：只有 GET/HEAD 能被自动分类——若路径最后一段是 ``{var}``
-    形参则判为 detail（如 GET /users/{id}），否则判为 search（如 GET /users）。
-    其余写操作（POST/PUT/...）一律保持 ``unconfigured``，等管理员在 UI
-    里手动配置，避免误把副作用操作当成只读工具暴露给 agent。
-    """
-    if method not in {"get", "head"}:
-        return ToolType.unconfigured.value
-    segments = [segment for segment in path.strip("/").split("/") if segment]
-    if segments and re.fullmatch(r"\{[^{}]+\}", segments[-1]):
-        return ToolType.detail.value
-    return ToolType.search.value
 
 
 def _tool_name(value: str) -> str:

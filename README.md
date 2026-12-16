@@ -5,7 +5,7 @@ Agent Bridge 是面向内部可信环境的 Agent 能力与知识管理平台。
 ## 主要能力
 
 - 注册 MCP 与 OpenAPI 服务，同步工具定义并统一检索、执行和审计。
-- 通过 Profile 管理来源级与资源级访问策略，并将常用工具提升为 pinned tools。
+- 通过 Profile 管理来源级与资源级访问策略，并按 MCP 服务整体将常用工具提升为 pinned tools（该服务全部 active 工具生成 `pin_*` 顶层工具）。
 - 管理文档知识库、CodeGraph 代码知识和 claude-mem 记忆。
 - 支持 Codex、OpenCode、Pi、DSH 四种 Coding Agent 后端。
 - Coding Agent 可按后端配置思考力度（`server.toml` `[agents.<slug>]` 的 `effort`，或「系统管理 →
@@ -42,6 +42,8 @@ Agent Bridge 是面向内部可信环境的 Agent 能力与知识管理平台。
 
 MCP `execute` 的标准参数仍是 `{"service":"服务标识","tool_name":"工具名","params":{"业务字段":"值"}}`。
 兼容模型把业务字段平铺到顶层：网关在 SDK 解析前收纳这些字段，与 `params` 无冲突合并；同名同值去重，同名不同值拒绝执行。`service`、`tool_name`、`params` 是保留字段，同名业务参数必须放在 `params` 内。归一化后按目标工具 Schema 校验，不转换类型；把 `params` 错写成 `path` 等对象包装时只提示重试，不猜测执行。错误响应不会回显业务参数值。
+
+工具不再维护「概览 / 检索 / 明细 / 操作」等工具类型分类，`/tools` 工具目录页已移除。工具可执行只取决于服务已启用、工具状态为 `active`，以及资源范围与 Profile 来源授权；Profile 的置顶（pin）以 MCP 服务为单位配置，pin 一个服务即暴露该服务全部 active 工具，自动 pin 按服务最近 30 天的 `metamcp_execute` 成功调用量选服务。
 
 
 ## 环境要求

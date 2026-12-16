@@ -6,7 +6,7 @@ import json
 import pytest
 
 from tests.test_capability_service import FakeMcpClient
-from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, SourceType, ToolType
+from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, SourceType
 from agent_bridge.capability_hub.service import CapabilityService
 from agent_bridge.core.config import AgentBridgePaths
 from agent_bridge.core.domain import ValidationError
@@ -126,7 +126,6 @@ def test_execute_classifies_mcp_transport_error(wm_paths: AgentBridgePaths) -> N
     service = CapabilityService(store=store, mcp_client=FailingCallMcpClient(), admins={"root"})
     service.register_service("root", "docs-api", "Docs API", "https://example.test/mcp", {}, "", [])
     asyncio.run(service.sync_tools("root", "docs-api"))
-    service.set_tool_type("root", "docs-api", "search_docs", ToolType.search.value)
 
     with pytest.raises(ValidationError):
         asyncio.run(service.execute("root", "docs-api", "search_docs", {"query": "hello"}))

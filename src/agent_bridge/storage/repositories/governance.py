@@ -17,15 +17,10 @@ _TOOL_CALL_LOG_SUMMARY_COLUMNS = """
 
 
 class GovernanceRepository:
-    def __init__(self, db_path, connect, *, log_connect=None, log_metadata_schema: str | None = None):
+    def __init__(self, db_path, connect, *, log_connect=None):
         self._db_path = db_path
         self._connect = connect
         self._log_connect = log_connect or connect
-        self._log_metadata_schema = log_metadata_schema
-
-    @property
-    def _log_mcp_tools_table(self) -> str:
-        return f"{self._log_metadata_schema}.mcp_tools" if self._log_metadata_schema else "mcp_tools"
 
     def _migrate_tool_call_logs_nullable_profile(self, conn: sqlite3.Connection) -> None:
         columns = conn.execute("PRAGMA table_info(tool_call_logs)").fetchall()
@@ -219,13 +214,18 @@ class GovernanceRepository:
     def replace_profile_pin_rules(self, profile_key: str, rules: list[dict[str, Any]]) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM profile_pin_rules WHERE profile_key = ?", (profile_key,))
+            seen: set[str] = set()
             for rule in rules:
+                service_key = str(rule["service_key"])
+                if service_key in seen:
+                    continue
+                seen.add(service_key)
                 conn.execute(
                     """
-                    INSERT INTO profile_pin_rules (profile_key, service_key, tool_type, created_by)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO profile_pin_rules (profile_key, service_key, created_by)
+                    VALUES (?, ?, ?)
                     """,
-                    (profile_key, rule["service_key"], rule["tool_type"], rule["created_by"]),
+                    (profile_key, service_key, rule["created_by"]),
                 )
 
     def list_profile_pin_rules(self, profile_key: str) -> list[dict[str, Any]]:
@@ -235,7 +235,7 @@ class GovernanceRepository:
                 SELECT *
                 FROM profile_pin_rules
                 WHERE profile_key = ?
-                ORDER BY service_key, tool_type
+                ORDER BY service_key
                 """,
                 (profile_key,),
             ).fetchall()
@@ -761,7 +761,6 @@ class GovernanceRepository:
             "source_type",
             "source_key",
             "tool_name",
-            "tool_type",
             "status",
             "failure_stage",
             "failure_owner",
@@ -779,7 +778,6 @@ class GovernanceRepository:
             "source_type": "tool_call_logs.source_type",
             "source_key": "tool_call_logs.source_key",
             "tool_name": "tool_call_logs.tool_name",
-            "tool_type": "mcp_tools.tool_type",
             "status": "tool_call_logs.status",
             "failure_stage": "tool_call_logs.failure_stage",
             "failure_owner": "tool_call_logs.failure_owner",
@@ -812,16 +810,6 @@ class GovernanceRepository:
             filters.append("tool_call_logs.created_at < ?")
             params.append(created_to)
         where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
-        join_clause = (
-            f"""
-                LEFT JOIN {self._log_mcp_tools_table} mcp_tools
-                  ON mcp_tools.service_key = tool_call_logs.source_key
-                 AND mcp_tools.tool_name = tool_call_logs.tool_name
-                 AND tool_call_logs.source_type = 'mcp_service'
-            """
-            if "tool_type" in dimensions
-            else ""
-        )
         with self._log_connect() as conn:
             rows = conn.execute(
                 f"""
@@ -834,7 +822,6 @@ class GovernanceRepository:
                   ROUND(AVG(COALESCE(tool_call_logs.duration_ms, 0)), 0) AS avg_duration_ms,
                   MAX(tool_call_logs.duration_ms) AS max_duration_ms
                 FROM tool_call_logs
-                {join_clause}
                 {where_clause}
                 {group_clause}
                 ORDER BY calls DESC
@@ -846,22 +833,18 @@ class GovernanceRepository:
     def aggregate_pin_group_usage(self, *, profile_key: str, created_from: str) -> list[dict[str, Any]]:
         with self._log_connect() as conn:
             rows = conn.execute(
-                f"""
+                """
                 SELECT
-                  logs.source_key AS service_key,
-                  tools.tool_type AS tool_type,
+                  source_key AS service_key,
                   COUNT(*) AS calls
-                FROM tool_call_logs logs
-                JOIN {self._log_mcp_tools_table} tools
-                  ON tools.service_key = logs.source_key
-                 AND tools.tool_name = logs.tool_name
-                WHERE logs.profile_key = ?
-                  AND logs.source_type = 'mcp_service'
-                  AND logs.entrypoint = 'metamcp_execute'
-                  AND logs.status = 'success'
-                  AND logs.created_at >= ?
-                GROUP BY logs.source_key, tools.tool_type
-                ORDER BY calls DESC, logs.source_key, tools.tool_type
+                FROM tool_call_logs
+                WHERE profile_key = ?
+                  AND source_type = 'mcp_service'
+                  AND entrypoint = 'metamcp_execute'
+                  AND status = 'success'
+                  AND created_at >= ?
+                GROUP BY source_key
+                ORDER BY calls DESC, source_key
                 """,
                 (profile_key, created_from),
             ).fetchall()

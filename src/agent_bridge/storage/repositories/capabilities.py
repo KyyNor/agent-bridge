@@ -5,7 +5,7 @@ import json
 import sqlite3
 from typing import Any
 
-from agent_bridge.capability_hub.models import McpServiceStatus, ToolType
+from agent_bridge.capability_hub.models import McpServiceStatus
 from agent_bridge.storage.types import enum_value, row_to_dict
 
 
@@ -189,7 +189,6 @@ class CapabilitiesRepository:
         display_name: str,
         description: str,
         input_schema: dict[str, Any],
-        tool_type: ToolType | str,
         tags: list[str],
         examples: list[dict[str, Any]],
     ) -> dict[str, Any]:
@@ -202,11 +201,10 @@ class CapabilitiesRepository:
                   display_name,
                   description,
                   input_schema_json,
-                  tool_type,
                   tags_json,
                   examples_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service_key, tool_name) DO UPDATE SET
                   display_name = excluded.display_name,
                   description = excluded.description,
@@ -223,36 +221,9 @@ class CapabilitiesRepository:
                     display_name,
                     description,
                     json.dumps(input_schema, ensure_ascii=False),
-                    enum_value(tool_type),
                     json.dumps(tags, ensure_ascii=False),
                     json.dumps(examples, ensure_ascii=False),
                 ),
-            )
-            row = conn.execute(
-                "SELECT * FROM mcp_tools WHERE service_key = ? AND tool_name = ?",
-                (service_key, tool_name),
-            ).fetchone()
-            tool = row_to_dict(row)
-            if tool is None:
-                raise KeyError(f"mcp tool not found: {service_key}/{tool_name}")
-            return tool
-
-    def update_mcp_tool_type(
-        self,
-        service_key: str,
-        tool_name: str,
-        tool_type: ToolType | str,
-    ) -> dict[str, Any]:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE mcp_tools
-                SET tool_type = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE service_key = ?
-                  AND tool_name = ?
-                """,
-                (enum_value(tool_type), service_key, tool_name),
             )
             row = conn.execute(
                 "SELECT * FROM mcp_tools WHERE service_key = ? AND tool_name = ?",
@@ -279,7 +250,6 @@ class CapabilitiesRepository:
         *,
         source_type: str | None = None,
         service_key: str | None = None,
-        tool_type: str | None = None,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -295,7 +265,6 @@ class CapabilitiesRepository:
             t.tool_name,
             t.display_name,
             t.description,
-            t.tool_type,
             t.tags_json,
             NULL AS operation_id,
             NULL AS method,
@@ -311,7 +280,6 @@ class CapabilitiesRepository:
             t.tool_name,
             t.display_name,
             t.description,
-            t.tool_type,
             t.tags_json,
             t.operation_id,
             t.method,
@@ -328,9 +296,6 @@ class CapabilitiesRepository:
         if service_key:
             filters.append("service_key = ?")
             params.append(service_key)
-        if tool_type:
-            filters.append("tool_type = ?")
-            params.append(tool_type)
         if query:
             like = f"%{query.lower()}%"
             filters.append(
@@ -338,29 +303,11 @@ class CapabilitiesRepository:
             )
             params.extend([like, like, like])
         where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
-        count_filters = [item for item in filters if item != "tool_type = ?"]
-        count_params = []
-        param_index = 0
-        for item in filters:
-            if item == "tool_type = ?":
-                param_index += 1
-                continue
-            if "LIKE ?" in item:
-                count_params.extend(params[param_index:param_index + 3])
-                param_index += 3
-            else:
-                count_params.append(params[param_index])
-                param_index += 1
-        count_where = f"WHERE {' AND '.join(count_filters)}" if count_filters else ""
         with self._connect() as conn:
             total = conn.execute(
                 f"WITH tools AS ({union_sql}) SELECT COUNT(*) AS total FROM tools {where_clause}",
                 params,
             ).fetchone()["total"]
-            count_rows = conn.execute(
-                f"WITH tools AS ({union_sql}) SELECT tool_type, COUNT(*) AS count FROM tools {count_where} GROUP BY tool_type",
-                count_params,
-            ).fetchall()
             rows = conn.execute(
                 f"""
                 WITH tools AS ({union_sql})
@@ -381,7 +328,6 @@ class CapabilitiesRepository:
             "total": int(total),
             "limit": bounded_limit,
             "offset": bounded_offset,
-            "counts": {str(row["tool_type"]): int(row["count"]) for row in count_rows},
         }
 
     def get_mcp_tool(self, service_key: str, tool_name: str) -> dict[str, Any] | None:
@@ -582,7 +528,6 @@ class CapabilitiesRepository:
         input_schema: dict[str, Any],
         request_mapping: dict[str, Any],
         response_schema: dict[str, Any],
-        tool_type: ToolType | str,
         tags: list[str],
         examples: list[dict[str, Any]],
     ) -> dict[str, Any]:
@@ -600,11 +545,10 @@ class CapabilitiesRepository:
                   input_schema_json,
                   request_mapping_json,
                   response_schema_json,
-                  tool_type,
                   tags_json,
                   examples_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service_key, tool_name) DO UPDATE SET
                   operation_id = excluded.operation_id,
                   method = excluded.method,
@@ -614,7 +558,6 @@ class CapabilitiesRepository:
                   input_schema_json = excluded.input_schema_json,
                   request_mapping_json = excluded.request_mapping_json,
                   response_schema_json = excluded.response_schema_json,
-                  tool_type = excluded.tool_type,
                   tags_json = excluded.tags_json,
                   examples_json = excluded.examples_json,
                   status = 'active',
@@ -631,7 +574,6 @@ class CapabilitiesRepository:
                     json.dumps(input_schema, ensure_ascii=False),
                     json.dumps(request_mapping, ensure_ascii=False),
                     json.dumps(response_schema, ensure_ascii=False),
-                    enum_value(tool_type),
                     json.dumps(tags, ensure_ascii=False),
                     json.dumps(examples, ensure_ascii=False),
                 ),
@@ -663,27 +605,6 @@ class CapabilitiesRepository:
                 (service_key, tool_name),
             ).fetchone()
             return row_to_dict(row)
-
-    def update_openapi_tool_type(self, service_key: str, tool_name: str, tool_type: ToolType | str) -> dict[str, Any]:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE openapi_tools
-                SET tool_type = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE service_key = ?
-                  AND tool_name = ?
-                """,
-                (enum_value(tool_type), service_key, tool_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM openapi_tools WHERE service_key = ? AND tool_name = ?",
-                (service_key, tool_name),
-            ).fetchone()
-            tool = row_to_dict(row)
-            if tool is None:
-                raise KeyError(f"openapi tool not found: {service_key}/{tool_name}")
-            return tool
 
     def delete_openapi_tool(self, service_key: str, tool_name: str) -> None:
         with self._connect() as conn:

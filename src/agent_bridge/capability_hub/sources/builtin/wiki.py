@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent_bridge.capability_hub.errors import capability_failure
 from agent_bridge.capability_hub.sources.builtin.base import BuiltinResourceRef, BuiltinTool, mark_builtin_failure
-from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, ProfileResourceType, ToolType
+from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, ProfileResourceType
 from agent_bridge.core.domain import NotFound, ValidationError, AgentBridgeError
 
 if TYPE_CHECKING:
@@ -61,7 +61,6 @@ class WikiBuiltinProvider:
                     },
                     "required": ["kb", "question"],
                 },
-                ToolType.search.value,
             ),
             BuiltinTool(
                 "get_document",
@@ -75,14 +74,12 @@ class WikiBuiltinProvider:
                     },
                     "required": ["kb", "doc_slug"],
                 },
-                ToolType.detail.value,
             ),
             BuiltinTool(
                 "list_kbs",
                 "Wiki KB List",
                 "列出当前可访问的知识库。",
                 {"type": "object", "properties": {}},
-                ToolType.overview.value,
             ),
             BuiltinTool(
                 "search_all",
@@ -96,7 +93,6 @@ class WikiBuiltinProvider:
                     },
                     "required": ["question"],
                 },
-                ToolType.search.value,
             ),
         ]
         if WIKI_SEARCH_ENABLED:
@@ -114,7 +110,6 @@ class WikiBuiltinProvider:
                         },
                         "required": ["kb", "question"],
                     },
-                    ToolType.search.value,
                 )
             )
         return tools

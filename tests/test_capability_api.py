@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_bridge.capability_hub.models import FailureOwner, FailureStage, SourceType, ToolType
+from agent_bridge.capability_hub.models import FailureOwner, FailureStage, SourceType
 from agent_bridge.api.app import create_app
 from agent_bridge.knowledge_management.code_knowledge.backend import CliCodeGraphBackend
 from agent_bridge.knowledge_management.code_knowledge.client import CodeGraphClient
@@ -388,7 +388,7 @@ def test_mcp_service_status_and_tools_api(wm_paths) -> None:
     assert tools.json()["detail"] == "MCP service is not enabled"
 
 
-def test_mcp_tool_type_api_requires_admin_and_updates_tool(wm_paths) -> None:
+def test_mcp_tool_payload_omits_tool_type_and_type_route_is_removed(wm_paths) -> None:
     app = create_app(paths=wm_paths, admins={"root"})
     client = TestClient(app)
     client.post(
@@ -403,32 +403,30 @@ def test_mcp_tool_type_api_requires_admin_and_updates_tool(wm_paths) -> None:
         display_name="Query SQL",
         description="Run SQL",
         input_schema={"type": "object"},
-        tool_type=ToolType.unconfigured.value,
         tags=[],
         examples=[],
     )
 
-    denied = client.put(
+    removed = client.put(
         "/api/v1/capabilities/mcp-services/mysql/tools/query_sql/type",
         json={"tool_type": "search"},
-        headers={"X-Agent-Bridge-User": "alice"},
-    )
-    invalid = client.put(
-        "/api/v1/capabilities/mcp-services/mysql/tools/query_sql/type",
-        json={"tool_type": "other"},
         headers={"X-Agent-Bridge-User": "root"},
     )
-    updated = client.put(
-        "/api/v1/capabilities/mcp-services/mysql/tools/query_sql/type",
-        json={"tool_type": "search"},
+    detail = client.get(
+        "/api/v1/capabilities/mcp-services/mysql/tools/query_sql",
+        headers={"X-Agent-Bridge-User": "root"},
+    )
+    listed = client.get(
+        "/api/v1/capabilities/mcp-services/mysql/tools",
         headers={"X-Agent-Bridge-User": "root"},
     )
 
-    assert denied.status_code == 403
-    assert invalid.status_code == 400
-    assert invalid.json()["detail"] == "invalid tool type"
-    assert updated.status_code == 200
-    assert updated.json()["tool_type"] == "search"
+    assert removed.status_code == 404
+    assert detail.status_code == 200
+    assert "tool_type" not in detail.json()
+    assert "executable" not in detail.json()
+    assert "tool_type" not in listed.json()[0]
+    assert "executable" not in listed.json()[0]
 
 
 def test_profile_api_and_catalog_preview(wm_paths) -> None:
@@ -532,7 +530,6 @@ def test_profile_pin_api_round_trip(wm_paths) -> None:
         display_name="Query Users",
         description="",
         input_schema={},
-        tool_type="search",
         tags=[],
         examples=[],
     )
@@ -543,6 +540,7 @@ def test_profile_pin_api_round_trip(wm_paths) -> None:
 
     saved = client.put(
         "/api/v1/capability-profiles/safe/pins",
+        # 旧客户端仍可携带 tool_type，服务端按服务粒度忽略。
         json={"pins": [{"service_key": "mysql", "tool_type": "search"}]},
         headers={"X-Agent-Bridge-User": "root"},
     )
@@ -558,17 +556,19 @@ def test_profile_pin_api_round_trip(wm_paths) -> None:
     fetched = client.get("/api/v1/capability-profiles/safe/pins", headers={"X-Agent-Bridge-User": "root"})
 
     assert saved.status_code == 200
-    assert [(group["service_key"], group["tool_type"], group["source"]) for group in saved.json()["groups"]] == [
-        ("mysql", "search", "manual")
+    assert [(group["service_key"], group["source"]) for group in saved.json()["groups"]] == [
+        ("mysql", "manual")
     ]
+    assert "tool_type" not in saved.json()["groups"][0]
     assert [tool["generated_tool_name"] for tool in saved.json()["tools"]] == ["pin_mysql_query_users"]
+    assert "tool_type" not in saved.json()["tools"][0]
     assert settings.status_code == 200
     assert settings.json()["settings"]["mode"] == "count"
     assert refreshed.status_code == 200
     assert refreshed.json()["profile_key"] == "safe"
     assert fetched.status_code == 200
-    assert [(group["service_key"], group["tool_type"], group["source"]) for group in fetched.json()["groups"]] == [
-        ("mysql", "search", "manual")
+    assert [(group["service_key"], group["source"]) for group in fetched.json()["groups"]] == [
+        ("mysql", "manual")
     ]
     assert [tool["generated_tool_name"] for tool in fetched.json()["tools"]] == ["pin_mysql_query_users"]
 
@@ -1106,7 +1106,6 @@ def test_capability_catalog_source_and_tool_details(wm_paths) -> None:
         display_name="Query SQL",
         description="Run SQL",
         input_schema={"type": "object", "properties": {"sql": {"type": "string"}}},
-        tool_type=ToolType.search.value,
         tags=["sql"],
         examples=[],
     )

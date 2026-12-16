@@ -79,7 +79,6 @@ export interface McpTool {
   display_name: string
   description: string
   input_schema: Record<string, unknown>
-  tool_type: string
   tags: string[]
   examples: unknown[]
   status: string
@@ -140,20 +139,11 @@ export interface CapabilityToolSummary {
   tool_name: string
   display_name: string
   description: string
-  tool_type: string
   tags: string[]
   status?: string
   operation_id?: string | null
   method?: string | null
   path?: string | null
-}
-
-export interface CapabilityToolPage {
-  items: CapabilityToolSummary[]
-  total: number
-  limit: number
-  offset: number
-  counts: Record<string, number>
 }
 
 export interface ExecuteCapabilityPayload {
@@ -764,7 +754,6 @@ export interface ProfileResourceRule {
 
 export interface ProfilePinRule {
   service_key: string
-  tool_type: string
   source?: 'manual' | 'auto'
   calls?: number
 }
@@ -787,7 +776,6 @@ export interface ProfilePinnedTool {
   service_key: string
   service_name: string
   tool_name: string
-  tool_type: string
   source: 'manual' | 'auto'
 }
 

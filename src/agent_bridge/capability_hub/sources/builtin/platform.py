@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 from agent_bridge.automation.workflows.validation import WORKFLOW_VALIDATION_INPUT_SCHEMA
 from agent_bridge.capability_hub.gateway.request_context import current_capability_token
 from agent_bridge.capability_hub.sources.builtin.base import BuiltinResourceRef, BuiltinTool
-from agent_bridge.capability_hub.models import ToolType
 from agent_bridge.core.domain import NotFound, ValidationError
 
 if TYPE_CHECKING:
@@ -41,7 +40,6 @@ class PlatformBuiltinProvider:
                     },
                     "required": ["skill_name"],
                 },
-                ToolType.detail.value,
             ),
             BuiltinTool(
                 "run_script",
@@ -56,7 +54,6 @@ class PlatformBuiltinProvider:
                     },
                     "required": ["script_key"],
                 },
-                ToolType.action.value,
             ),
             BuiltinTool(
                 "validate_workflow",
@@ -71,7 +68,6 @@ class PlatformBuiltinProvider:
                     },
                     "required": ["workflow"],
                 },
-                ToolType.action.value,
             ),
         ]
 

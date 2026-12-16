@@ -799,7 +799,74 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_script_runs_script ON script_runs(script_key, created_at DESC)")
+    migrate_profile_pin_rules_by_service(conn)
     store._ensure_columns(conn, "workflow_tasks", {"type": "TEXT NOT NULL DEFAULT ''", "priority_flag": "TEXT"})
+
+
+def migrate_profile_pin_rules_by_service(conn: sqlite3.Connection) -> None:
+    """把旧 ``(profile_key, service_key, tool_type)`` pin 规则迁移为按服务唯一。
+
+    旧表每个服务可有多条层级规则，新表每个 Profile 对同一服务只保留一条，
+    并清空自动 pin 缓存以按服务重算。已迁移或新库没有 tool_type 列，直接跳过，
+    可重复执行。
+    """
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(profile_pin_rules)").fetchall()
+    }
+    if "tool_type" not in columns:
+        return
+    conn.execute("DROP TABLE IF EXISTS profile_pin_rules_by_service")
+    conn.execute(
+        """
+        CREATE TABLE profile_pin_rules_by_service (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          profile_key TEXT NOT NULL REFERENCES project_profiles(profile_key) ON DELETE CASCADE,
+          service_key TEXT NOT NULL,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE (profile_key, service_key)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO profile_pin_rules_by_service (
+          profile_key, service_key, created_by, created_at, updated_at
+        )
+        SELECT
+          pin.profile_key,
+          pin.service_key,
+          pin.created_by,
+          pin.created_at,
+          pin.updated_at
+        FROM profile_pin_rules pin
+        JOIN (
+          SELECT profile_key, service_key, MIN(id) AS keep_id
+          FROM profile_pin_rules
+          GROUP BY profile_key, service_key
+        ) keep ON keep.keep_id = pin.id
+        ORDER BY pin.id
+        """
+    )
+    conn.execute("DROP TABLE profile_pin_rules")
+    conn.execute("ALTER TABLE profile_pin_rules_by_service RENAME TO profile_pin_rules")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_profile_pin_rules_profile ON profile_pin_rules(profile_key)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_profile_pin_rules_service ON profile_pin_rules(service_key)"
+    )
+    conn.execute(
+        """
+        UPDATE profile_pin_settings
+        SET auto_cache_json = NULL,
+            auto_cache_computed_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE auto_cache_json IS NOT NULL OR auto_cache_computed_at IS NOT NULL
+        """
+    )
+    logger.info("Profile pin 规则已迁移为按服务粒度，自动 Pin 缓存已清空")
 
 
 def _parse_dsh_models(raw: Any) -> list[str]:

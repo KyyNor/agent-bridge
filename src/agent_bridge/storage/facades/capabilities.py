@@ -63,19 +63,10 @@ class CapabilitiesFacadeMixin:
         display_name: str,
         description: str,
         input_schema: dict[str, Any],
-        tool_type: ToolType | str,
         tags: list[str],
         examples: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        return self.capabilities.upsert_mcp_tool(service_key=service_key, tool_name=tool_name, display_name=display_name, description=description, input_schema=input_schema, tool_type=tool_type, tags=tags, examples=examples)
-
-    def update_mcp_tool_type(
-        self,
-        service_key: str,
-        tool_name: str,
-        tool_type: ToolType | str,
-    ) -> dict[str, Any]:
-        return self.capabilities.update_mcp_tool_type(service_key=service_key, tool_name=tool_name, tool_type=tool_type)
+        return self.capabilities.upsert_mcp_tool(service_key=service_key, tool_name=tool_name, display_name=display_name, description=description, input_schema=input_schema, tags=tags, examples=examples)
 
     def list_mcp_tools(self, service_key: str | None = None) -> list[dict[str, Any]]:
         return self.capabilities.list_mcp_tools(service_key=service_key)
@@ -85,7 +76,6 @@ class CapabilitiesFacadeMixin:
         *,
         source_type: str | None = None,
         service_key: str | None = None,
-        tool_type: str | None = None,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -93,7 +83,6 @@ class CapabilitiesFacadeMixin:
         return self.capabilities.list_tool_summaries(
             source_type=source_type,
             service_key=service_key,
-            tool_type=tool_type,
             query=query,
             limit=limit,
             offset=offset,
@@ -191,7 +180,6 @@ class CapabilitiesFacadeMixin:
         input_schema: dict[str, Any],
         request_mapping: dict[str, Any],
         response_schema: dict[str, Any],
-        tool_type: ToolType | str,
         tags: list[str],
         examples: list[dict[str, Any]],
     ) -> dict[str, Any]:
@@ -206,7 +194,6 @@ class CapabilitiesFacadeMixin:
             input_schema=input_schema,
             request_mapping=request_mapping,
             response_schema=response_schema,
-            tool_type=tool_type,
             tags=tags,
             examples=examples,
         )
@@ -216,9 +203,6 @@ class CapabilitiesFacadeMixin:
 
     def get_openapi_tool(self, service_key: str, tool_name: str) -> dict[str, Any] | None:
         return self.capabilities.get_openapi_tool(service_key=service_key, tool_name=tool_name)
-
-    def update_openapi_tool_type(self, service_key: str, tool_name: str, tool_type: ToolType | str) -> dict[str, Any]:
-        return self.capabilities.update_openapi_tool_type(service_key=service_key, tool_name=tool_name, tool_type=tool_type)
 
     def delete_openapi_tool(self, service_key: str, tool_name: str) -> None:
         return self.capabilities.delete_openapi_tool(service_key=service_key, tool_name=tool_name)

@@ -55,13 +55,6 @@ class CallLogStatus(str, Enum):
     blocked = "blocked"
 
 
-class ToolType(str, Enum):
-    unconfigured = "unconfigured"
-    overview = "overview"
-    search = "search"
-    detail = "detail"
-    action = "action"
-
 
 @dataclass(frozen=True)
 class SourceRef:

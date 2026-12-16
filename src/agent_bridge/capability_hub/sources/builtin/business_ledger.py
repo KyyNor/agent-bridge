@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from agent_bridge.capability_hub.models import ProfileResourceType, ToolType
+from agent_bridge.capability_hub.models import ProfileResourceType
 from agent_bridge.capability_hub.sources.builtin.base import BuiltinResourceRef, BuiltinTool
 from agent_bridge.core.domain import NotFound, ValidationError
 
@@ -72,7 +72,6 @@ class BusinessLedgerBuiltinProvider:
                     },
                     "required": ["ledger_key"],
                 },
-                ToolType.search.value,
             )
         ]
 

@@ -12,7 +12,6 @@ import asyncio
 
 import pytest
 
-from agent_bridge.capability_hub.models import ToolType
 from agent_bridge.capability_hub.service import CapabilityService
 from agent_bridge.core.config import AgentBridgePaths
 from agent_bridge.core.domain import AccessDenied, NotFound
@@ -41,7 +40,7 @@ def _seed_profile_with_mcp_rules(service: CapabilityService, source_key: str) ->
     )
     service.store.replace_profile_pin_rules(
         "safe-readonly",
-        [{"service_key": source_key, "tool_type": ToolType.search.value, "created_by": "root"}],
+        [{"service_key": source_key, "created_by": "root"}],
     )
 
 
@@ -140,7 +139,6 @@ def test_delete_openapi_service_removes_service_and_tools(wm_paths: AgentBridgeP
         input_schema={"type": "object"},
         request_mapping={},
         response_schema={},
-        tool_type=ToolType.overview.value,
         tags=[],
         examples=[],
     )
