@@ -47,7 +47,6 @@ class SQLiteStore(SQLiteStoreFacade):
             db_path,
             self.connect,
             log_connect=self.log_connect,
-            log_metadata_schema="main_db" if self.log_db_path != self.db_path else None,
         )
         self.memory = MemoryRepository(db_path, self.connect)
         self.codegraph = CodeGraphRepository(db_path, self.connect)

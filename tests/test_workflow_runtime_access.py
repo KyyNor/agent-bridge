@@ -102,7 +102,6 @@ def test_runtime_actor_loses_admin_bypass_and_audit_uses_workflow_group(wm_paths
         display_name="search",
         description="",
         input_schema={"type": "object"},
-        tool_type="search",
         tags=[],
         examples=[],
     )

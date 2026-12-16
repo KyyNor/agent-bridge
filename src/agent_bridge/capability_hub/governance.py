@@ -22,7 +22,6 @@ from agent_bridge.capability_hub.models import (
 from agent_bridge.access_control.resources import ScopedResourceType
 from agent_bridge.access_control.service import AccessControlService, ResourceScope
 from agent_bridge.capability_hub.profiles.pins import (
-    PINNABLE_TOOL_TYPES,
     PinnedGroup,
     ratio_target,
     tool_payload_to_pin_tool,
@@ -196,15 +195,14 @@ class CapabilityGovernanceService:
             actor=actor,
         )
         normalized = []
+        seen_service_keys: set[str] = set()
         for pin in pins:
             service_key = str(pin.get("service_key") or "").strip()
             if not service_key:
                 raise ValidationError("service_key is required")
-            tool_type = str(pin.get("tool_type") or "").strip()
-            if not tool_type:
-                raise ValidationError("tool_type is required")
-            if tool_type not in PINNABLE_TOOL_TYPES:
-                raise ValidationError("tool_type is not pinnable")
+            if service_key in seen_service_keys:
+                continue
+            seen_service_keys.add(service_key)
             if self.access is not None:
                 self.access.require_resource_read(
                     actor=actor,
@@ -216,7 +214,6 @@ class CapabilityGovernanceService:
             normalized.append(
                 {
                     "service_key": service_key,
-                    "tool_type": tool_type,
                     "created_by": actor,
                 }
             )
@@ -436,22 +433,27 @@ class CapabilityGovernanceService:
             if service["service_key"] in allowed_service_keys
         }
 
-        candidate_group_keys = {
-            (tool["service_key"], tool["tool_type"])
-            for tool in self.store.list_mcp_tools()
-            if tool.get("status") == "active"
-            and tool.get("service_key") in candidate_services
-            and tool.get("tool_type") in PINNABLE_TOOL_TYPES
-        }
-        manual_groups = [
-            PinnedGroup(
-                service_key=rule["service_key"],
-                tool_type=rule["tool_type"],
-                source="manual",
+        active_tools_by_service: dict[str, list[dict[str, Any]]] = {}
+        for tool in self.store.list_mcp_tools():
+            service_key = tool.get("service_key")
+            if tool.get("status") != "active" or service_key not in candidate_services:
+                continue
+            active_tools_by_service.setdefault(service_key, []).append(tool)
+        candidate_service_keys = set(active_tools_by_service)
+
+        manual_groups: list[PinnedGroup] = []
+        seen_manual_keys: set[str] = set()
+        for rule in self.store.list_profile_pin_rules(profile_key):
+            service_key = str(rule.get("service_key") or "")
+            if service_key not in candidate_service_keys or service_key in seen_manual_keys:
+                continue
+            seen_manual_keys.add(service_key)
+            manual_groups.append(
+                PinnedGroup(
+                    service_key=service_key,
+                    source="manual",
+                )
             )
-            for rule in self.store.list_profile_pin_rules(profile_key)
-            if (rule["service_key"], rule["tool_type"]) in candidate_group_keys
-        ]
         settings = self.store.get_profile_pin_settings(profile_key) or {
             "mode": "disabled",
             "ratio_percent": None,
@@ -462,15 +464,14 @@ class CapabilityGovernanceService:
         groups = [
             {
                 "service_key": group.service_key,
-                "tool_type": group.tool_type,
                 "source": group.source,
             }
-            for group in sorted(manual_groups, key=lambda group: (group.service_key, group.tool_type))
+            for group in sorted(manual_groups, key=lambda group: group.service_key)
         ]
         mode = settings.get("mode") or "disabled"
         if mode != "disabled":
             if mode == "ratio":
-                target = ratio_target(len(candidate_group_keys), int(settings.get("ratio_percent") or 0))
+                target = ratio_target(len(candidate_service_keys), int(settings.get("ratio_percent") or 0))
             else:
                 target = int(settings.get("count") or 0)
 
@@ -482,7 +483,6 @@ class CapabilityGovernanceService:
                     cached_groups = [
                         {
                             "service_key": row["service_key"],
-                            "tool_type": row["tool_type"],
                             "source": "auto",
                             "calls": int(row["calls"]),
                         }
@@ -499,41 +499,45 @@ class CapabilityGovernanceService:
                         auto_cache={"groups": cached_groups},
                     )
 
-                selected_keys = {(group["service_key"], group["tool_type"]) for group in groups}
+                selected_keys = {group["service_key"] for group in groups}
                 for auto_group in cached_groups:
-                    key = (auto_group.get("service_key"), auto_group.get("tool_type"))
-                    if key in selected_keys or key not in candidate_group_keys:
+                    service_key = str(auto_group.get("service_key") or "")
+                    if (
+                        not service_key
+                        or service_key in selected_keys
+                        or service_key not in candidate_service_keys
+                    ):
                         continue
                     groups.append(
                         {
-                            "service_key": auto_group["service_key"],
-                            "tool_type": auto_group["tool_type"],
+                            "service_key": service_key,
                             "source": "auto",
                             "calls": int(auto_group.get("calls") or 0),
                         }
                     )
-                    selected_keys.add(key)
+                    selected_keys.add(service_key)
                     if len(groups) >= target:
                         break
 
         selected_group_sources = {
-            (group["service_key"], group["tool_type"]): group["source"]
+            group["service_key"]: group["source"]
             for group in groups
         }
         tools = []
         generated_tool_names = set()
         for tool in sorted(
             self.store.list_mcp_tools(),
-            key=lambda item: (item["service_key"], item["tool_type"], item["tool_name"]),
+            key=lambda item: (item["service_key"], item["tool_name"]),
         ):
             if tool.get("status") != "active":
                 continue
-            if (tool.get("service_key"), tool.get("tool_type")) not in selected_group_sources:
+            service_key = tool.get("service_key")
+            if service_key not in selected_group_sources:
                 continue
             pin_tool = tool_payload_to_pin_tool(
                 tool=tool,
-                service_name=candidate_services[tool["service_key"]].get("name") or tool["service_key"],
-                source=selected_group_sources[(tool["service_key"], tool["tool_type"])],
+                service_name=candidate_services[service_key].get("name") or service_key,
+                source=selected_group_sources[service_key],
             )
             generated_tool_name = pin_tool["generated_tool_name"]
             if generated_tool_name in generated_tool_names:
@@ -592,11 +596,10 @@ class CapabilityGovernanceService:
             (
                 {
                     "service_key": pin.get("service_key"),
-                    "tool_type": pin.get("tool_type"),
                 }
                 for pin in self.store.list_profile_pin_rules(profile_key)
             ),
-            key=lambda pin: (str(pin["service_key"]), str(pin["tool_type"])),
+            key=lambda pin: str(pin["service_key"]),
         )
         return {
             "pins": pins,

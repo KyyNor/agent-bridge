@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from agent_bridge.capability_hub.models import ToolType
 from agent_bridge.capability_hub.sources.openapi.parser import parse_openapi_operations
 
 
@@ -45,12 +44,10 @@ def test_parse_openapi_operations_builds_candidate_tools_from_yaml() -> None:
     )
 
     by_tool = {item["tool_name"]: item for item in candidates}
-    assert by_tool["list_pets"]["tool_type"] == ToolType.search.value
     assert by_tool["list_pets"]["input_schema"]["properties"]["limit"]["type"] == "integer"
-    assert by_tool["get_pets_pet_id"]["tool_type"] == ToolType.detail.value
     assert by_tool["get_pets_pet_id"]["request_mapping"]["path"] == {"petId": "petId"}
-    assert by_tool["update_pet"]["tool_type"] == ToolType.unconfigured.value
     assert "body" in by_tool["update_pet"]["input_schema"]["properties"]
+    assert all("tool_type" not in item for item in candidates)
 
 
 def test_parse_openapi_operations_deduplicates_tool_names() -> None:

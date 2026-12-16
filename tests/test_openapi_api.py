@@ -43,14 +43,17 @@ def test_openapi_admin_flow_import_preview_save_and_catalog(wm_paths: AgentBridg
         saved = client.put(
             "/api/v1/capabilities/openapi-services/petstore/tools/list_pets",
             headers=headers,
-            json={**preview.json()["operations"][0], "description": "Admin edited description"},
+            # 旧客户端仍可能携带 tool_type，服务端忽略该字段。
+            json={**preview.json()["operations"][0], "description": "Admin edited description", "tool_type": "search"},
         )
         assert saved.status_code == 200
         assert saved.json()["description"] == "Admin edited description"
+        assert "tool_type" not in saved.json()
 
         tools = client.get("/api/v1/capabilities/openapi-services/petstore/tools", headers=headers)
         assert tools.status_code == 200
         assert [item["tool"] for item in tools.json()] == ["list_pets"]
+        assert "tool_type" not in tools.json()[0]
 
         service_summary = client.get("/api/v1/capabilities/openapi-services?summary=true", headers=headers)
         assert service_summary.status_code == 200
@@ -61,6 +64,8 @@ def test_openapi_admin_flow_import_preview_save_and_catalog(wm_paths: AgentBridg
         assert tool_summary.status_code == 200
         assert tool_summary.json()["items"][0]["tool_name"] == "list_pets"
         assert "input_schema" not in tool_summary.json()["items"][0]
+        assert "tool_type" not in tool_summary.json()["items"][0]
+        assert "counts" not in tool_summary.json()
 
         tool_detail = client.get(
             "/api/v1/capabilities/openapi-services/petstore/tools/list_pets",

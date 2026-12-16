@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ArrowLeft, Bug, Plus, RotateCw, Save, Search, Trash2, Wrench } from '@lucide/vue'
+import { ArrowLeft, Bug, Plus, RotateCw, Save, Search, Trash2 } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, HttpRequestError } from '../../api/client'
-import type { AccessActorContext, CapabilityServiceSource, McpService, OpenApiService, OpenApiTool } from '../../api/types'
+import type { AccessActorContext, CapabilityServiceSource, McpService, OpenApiService } from '../../api/types'
 import { Card, CardContent } from '../../components/ui/card'
 import McpHeadersEditor from '../../components/capabilities/McpHeadersEditor.vue'
 import EditorActionBar from '../../components/EditorActionBar.vue'
@@ -354,10 +354,6 @@ function operationSelected(toolName: string) {
   return importState.value.selected.has(toolName)
 }
 
-function setOperationType(operation: OpenApiTool, value: string) {
-  operation.tool_type = value
-}
-
 async function saveImportedOperations() {
   if (!importService.value) return
   importError.value = ''
@@ -375,14 +371,6 @@ async function saveImportedOperations() {
     importSaving.value = false
   }
 }
-
-const toolTypeOptions = [
-  { value: 'overview', label: '概览' },
-  { value: 'search', label: '检索' },
-  { value: 'detail', label: '明细' },
-  { value: 'action', label: '操作' },
-  { value: 'unconfigured', label: '未配置' },
-]
 </script>
 
 <template>
@@ -502,7 +490,6 @@ const toolTypeOptions = [
     <!-- 页头操作：新建服务进 #ph-actions（仅列表态） -->
     <Teleport v-if="!isFormPage" to="#ph-actions" defer>
       <div class="flex gap-2">
-        <Button variant="outline" size="lg" @click="router.push('/tools')"><Wrench :size="14" />工具目录</Button>
         <Button variant="outline" size="lg" @click="router.push('/tool-debug')"><Bug :size="14" />工具调试</Button>
         <Button data-tour="services-create" size="lg" class="shadow-btn" @click="openCreate"><Plus :size="14" />新建服务</Button>
       </div>
@@ -616,7 +603,6 @@ const toolTypeOptions = [
                 <th class="w-10 px-3 py-2"></th>
                 <th class="px-3 py-2 text-left text-xs font-medium text-muted-foreground">接口</th>
                 <th class="px-3 py-2 text-left text-xs font-medium text-muted-foreground">描述</th>
-                <th class="w-32 px-3 py-2 text-left text-xs font-medium text-muted-foreground">类型</th>
               </tr>
             </thead>
             <tbody>
@@ -633,16 +619,6 @@ const toolTypeOptions = [
                 </td>
                 <td class="px-3 py-2">
                   <Input v-model="operation.description" class="h-8 text-xs" />
-                </td>
-                <td class="px-3 py-2">
-                  <Select :default-value="operation.tool_type" @update:model-value="(v) => setOperationType(operation, String(v))">
-                    <SelectTrigger class="h-8 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem v-for="item in toolTypeOptions" :key="item.value" :value="item.value">{{ item.label }}</SelectItem>
-                    </SelectContent>
-                  </Select>
                 </td>
               </tr>
             </tbody>

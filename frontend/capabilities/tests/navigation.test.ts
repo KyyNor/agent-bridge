@@ -45,7 +45,7 @@ test('system management and access-control navigation are limited to maintenance
 })
 
 test('secondary capability tool pages use the shared page-header return pattern', () => {
-  assert.match(router, /path: '\/tools'.*backTo: '\/services'/)
+  assert.doesNotMatch(router, /path: '\/tools'/)
   assert.match(router, /path: '\/tool-debug'.*backTo: '\/services'/)
   assert.match(app, /:show-back="Boolean\(navMeta\.backTo\)"/)
   assert.match(app, /@back="returnToParent"/)

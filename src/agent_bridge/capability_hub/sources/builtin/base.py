@@ -12,7 +12,6 @@ class BuiltinTool:
     name: str
     description: str
     input_schema: dict[str, Any]
-    tool_type: str
 
 
 @dataclass(frozen=True)

@@ -19,7 +19,7 @@ from agent_bridge.capability_hub.sources.builtin.base import (
     mark_builtin_failure,
 )
 from agent_bridge.capability_hub.errors import capability_failure, failure_metadata, with_log_id
-from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, McpServiceStatus, SourceType, ToolType
+from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, McpServiceStatus, SourceType
 from agent_bridge.capability_hub.governance import CapabilityGovernanceService, monotonic_ms
 from agent_bridge.core.domain import NotFound, ValidationError, require_admin_user
 from agent_bridge.access_control.resources import (
@@ -51,7 +51,6 @@ from agent_bridge.storage.sqlite import SQLiteStore
 
 
 SERVICE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-READONLY_TOOL_TYPES = {ToolType.overview.value, ToolType.search.value, ToolType.detail.value}
 
 
 def _json_text(value: Any) -> str:
@@ -559,7 +558,6 @@ class CapabilityService:
 
     def upsert_openapi_tool(self, actor: str, service_key: str, tool: dict[str, Any]) -> dict[str, Any]:
         self.access.require_resource_write(actor=actor, resource_type=ScopedResourceType.openapi_service, resource_key=service_key)
-        tool_type = self._validate_tool_type(tool.get("tool_type"))
         saved = self.store.upsert_openapi_tool(
             service_key=service_key,
             tool_name=str(tool.get("tool_name") or "").strip(),
@@ -571,7 +569,6 @@ class CapabilityService:
             input_schema=tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else {},
             request_mapping=tool.get("request_mapping") if isinstance(tool.get("request_mapping"), dict) else {},
             response_schema=tool.get("response_schema") if isinstance(tool.get("response_schema"), dict) else {},
-            tool_type=tool_type,
             tags=[str(tag) for tag in tool.get("tags", [])] if isinstance(tool.get("tags"), list) else [],
             examples=tool.get("examples") if isinstance(tool.get("examples"), list) else [],
         )
@@ -587,16 +584,6 @@ class CapabilityService:
         if tool is None or tool.get("status") != "active":
             raise NotFound("tool not found")
         return self._openapi_tool_payload(tool)
-
-    def set_openapi_tool_type(self, actor: str, service_key: str, tool_name: str, tool_type: ToolType | str) -> dict[str, Any]:
-        self.access.require_resource_write(actor=actor, resource_type=ScopedResourceType.openapi_service, resource_key=service_key)
-        next_tool_type = self._validate_tool_type(tool_type)
-        if self.store.get_openapi_service(service_key) is None:
-            raise NotFound("service not found")
-        tool = self.store.get_openapi_tool(service_key, tool_name)
-        if tool is None:
-            raise NotFound("tool not found")
-        return self._openapi_tool_payload(self.store.update_openapi_tool_type(service_key, tool_name, next_tool_type))
 
     def delete_openapi_tool(self, actor: str, service_key: str, tool_name: str) -> None:
         self.access.require_resource_write(actor=actor, resource_type=ScopedResourceType.openapi_service, resource_key=service_key)
@@ -653,19 +640,6 @@ class CapabilityService:
             raise NotFound("service not found")
         return self._service_payload(updated)
 
-    def set_tool_type(self, actor: str, service_key: str, tool_name: str, tool_type: ToolType | str) -> dict[str, Any]:
-        self.access.require_resource_write(actor=actor, resource_type=ScopedResourceType.mcp_service, resource_key=service_key)
-        try:
-            next_tool_type = ToolType(tool_type)
-        except ValueError as exc:
-            raise ValidationError("invalid tool type") from exc
-        if self.store.get_mcp_service(service_key) is None:
-            raise NotFound("service not found")
-        tool = self.store.get_mcp_tool(service_key, tool_name)
-        if tool is None:
-            raise NotFound("tool not found")
-        return self._tool_payload(self.store.update_mcp_tool_type(service_key, tool_name, next_tool_type))
-
     async def sync_tools(self, actor: str, service_key: str) -> dict[str, Any]:
         service = self.access.require_resource_write(actor=actor, resource_type=ScopedResourceType.mcp_service, resource_key=service_key)
         headers = _json_loads(service.get("headers_json"), {})
@@ -716,7 +690,6 @@ class CapabilityService:
         *,
         source_type: str | None = None,
         service_key: str | None = None,
-        tool_type: str | None = None,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -739,7 +712,6 @@ class CapabilityService:
             page = self.store.list_tool_summaries(
                 source_type=source_type,
                 service_key=service_key,
-                tool_type=tool_type,
                 query=query,
                 limit=200,
                 offset=raw_offset,
@@ -759,15 +731,11 @@ class CapabilityService:
         ]
         bounded_limit = min(max(int(limit), 1), 200)
         bounded_offset = max(int(offset), 0)
-        counts: dict[str, int] = {}
-        for item in visible_items:
-            counts[item["tool_type"]] = counts.get(item["tool_type"], 0) + 1
         return {
             "items": visible_items[bounded_offset : bounded_offset + bounded_limit],
             "total": len(visible_items),
             "limit": bounded_limit,
             "offset": bounded_offset,
-            "counts": counts,
         }
 
     def pinned_tool_specs(self, actor: str, profile_key: str | None) -> list[dict[str, Any]]:
@@ -793,7 +761,7 @@ class CapabilityService:
                     "input_schema": input_schema,
                     "description": (
                         f"Direct pinned Agent Bridge tool for service {item['service_name']} "
-                        f"({item['service_key']}), tool {item['tool_name']}, level {item['tool_type']}, "
+                        f"({item['service_key']}), tool {item['tool_name']}, "
                         f"source {item['source']}. Use search(path='{item['service_key']}') "
                         "to inspect the full service directory."
                     ),
@@ -1179,27 +1147,6 @@ class CapabilityService:
                 owner=FailureOwner.platform.value,
                 error_type="capability_registry_error",
             )
-        if tool_payload["tool_type"] in READONLY_TOOL_TYPES:
-            return
-        if tool_payload["tool_type"] == ToolType.unconfigured.value:
-            raise mark_builtin_failure(
-                _mark_call_log_status(
-                    ValidationError("工具类型未配置，请联系管理员在 Agent Bridge 中配置工具类型"),
-                    CallLogStatus.blocked.value,
-                ),
-                stage=FailureStage.capability_registry.value,
-                owner=FailureOwner.platform.value,
-                error_type="capability_registry_error",
-            )
-        raise mark_builtin_failure(
-            _mark_call_log_status(
-                ValidationError("tool type is not executable"),
-                CallLogStatus.blocked.value,
-            ),
-            stage=FailureStage.capability_registry.value,
-            owner=FailureOwner.platform.value,
-            error_type="capability_registry_error",
-        )
 
     def _root_search_items(self, *, actor: str, profile_key: str | None = None) -> list[dict[str, Any]]:
         return self.source_registry.root_items(actor, profile_key)
@@ -1251,17 +1198,16 @@ class CapabilityService:
         payload.pop("input_schema_json", None)
         payload.pop("tags_json", None)
         payload.pop("examples_json", None)
+        payload.pop("tool_type", None)
         return {
             **payload,
             "service": tool["service_key"],
             "tool": tool["tool_name"],
             "name": tool["display_name"],
             "input_schema": input_schema,
-            "tool_type": tool["tool_type"],
             "tags": _json_loads(tool.get("tags_json"), []),
             "examples": examples,
             "execute_example": examples[0] if examples else _schema_example(input_schema),
-            "executable": tool["tool_type"] in READONLY_TOOL_TYPES,
         }
 
     def _openapi_service_payload(self, service: dict[str, Any], *, redact_secrets: bool = False) -> dict[str, Any]:
@@ -1334,6 +1280,7 @@ class CapabilityService:
         payload.pop("response_schema_json", None)
         payload.pop("tags_json", None)
         payload.pop("examples_json", None)
+        payload.pop("tool_type", None)
         return {
             **payload,
             "source_type": SourceType.openapi_service.value,
@@ -1343,11 +1290,9 @@ class CapabilityService:
             "input_schema": input_schema,
             "request_mapping": request_mapping,
             "response_schema": response_schema,
-            "tool_type": tool["tool_type"],
             "tags": _json_loads(tool.get("tags_json"), []),
             "examples": examples,
             "execute_example": examples[0] if examples else _schema_example(input_schema),
-            "executable": tool["tool_type"] in READONLY_TOOL_TYPES,
         }
 
     def _builtin_tool_search_item(self, source_key: str, tool: BuiltinTool) -> dict[str, Any]:
@@ -1359,10 +1304,8 @@ class CapabilityService:
             "name": tool.name,
             "description": tool.description,
             "tags": ["builtin", source_key],
-            "tool_type": tool.tool_type,
             "input_schema": tool.input_schema,
             "execute_example": {},
-            "executable": True,
         }
 
     def _tool_search_item(self, tool: dict[str, Any]) -> dict[str, Any]:
@@ -1374,10 +1317,8 @@ class CapabilityService:
             "name": payload["name"],
             "description": payload["description"],
             "tags": payload["tags"],
-            "tool_type": payload["tool_type"],
             "input_schema": payload["input_schema"],
             "execute_example": payload["execute_example"],
-            "executable": payload["executable"],
         }
 
     def _openapi_tool_search_item(self, tool: dict[str, Any]) -> dict[str, Any]:
@@ -1390,10 +1331,8 @@ class CapabilityService:
             "name": payload["name"],
             "description": payload["description"],
             "tags": payload["tags"],
-            "tool_type": payload["tool_type"],
             "input_schema": payload["input_schema"],
             "execute_example": payload["execute_example"],
-            "executable": payload["executable"],
             "method": payload["method"],
             "path": payload["path"],
         }
@@ -1411,7 +1350,6 @@ class CapabilityService:
             "display_name": self._display_name(tool),
             "description": str(tool.get("description") or ""),
             "input_schema": input_schema,
-            "tool_type": ToolType.unconfigured,
             "tags": self._tool_tags(tool),
             "examples": examples,
         }
@@ -1431,9 +1369,3 @@ class CapabilityService:
     def _validate_service_key(self, service_key: str) -> None:
         if not SERVICE_KEY_RE.fullmatch(service_key):
             raise ValidationError("service_key may contain only letters, numbers, hyphen, and underscore")
-
-    def _validate_tool_type(self, tool_type: Any) -> ToolType:
-        try:
-            return ToolType(str(tool_type or ToolType.unconfigured.value))
-        except ValueError as exc:
-            raise ValidationError("invalid tool type") from exc

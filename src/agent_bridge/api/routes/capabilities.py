@@ -14,7 +14,6 @@ from agent_bridge.api.schemas import (
     RegisterOpenApiServiceRequest,
     RegisterMcpServiceRequest,
     UpdateMcpServiceStatusRequest,
-    UpdateMcpToolTypeRequest,
     UpsertOpenApiToolRequest,
 )
 from agent_bridge.automation.workflows.runtime_capability import WORKFLOW_CAPABILITY_HEADER
@@ -89,10 +88,6 @@ def create_capability_routes(service, actor, catalog_sources):
     def get_mcp_service_tool(service_key: str, tool_name: str, current_actor: str = Depends(actor)) -> dict[str, Any]:
         return service.capabilities.get_tool(current_actor, service_key, tool_name)
 
-    @router.put("/capabilities/mcp-services/{service_key}/tools/{tool_name}/type")
-    def update_mcp_tool_type(service_key: str, tool_name: str, payload: UpdateMcpToolTypeRequest, current_actor: str = Depends(actor)) -> dict[str, Any]:
-        return service.capabilities.set_tool_type(current_actor, service_key, tool_name, payload.tool_type)
-
     @router.post("/capabilities/mcp-services/{service_key}/delete")
     def delete_mcp_service(service_key: str, current_actor: str = Depends(actor)) -> dict[str, Any]:
         service.capabilities.delete_mcp_service(current_actor, service_key)
@@ -154,10 +149,6 @@ def create_capability_routes(service, actor, catalog_sources):
         data["tool_name"] = tool_name
         return service.capabilities.upsert_openapi_tool(current_actor, service_key, data)
 
-    @router.put("/capabilities/openapi-services/{service_key}/tools/{tool_name}/type")
-    def update_openapi_tool_type(service_key: str, tool_name: str, payload: UpdateMcpToolTypeRequest, current_actor: str = Depends(actor)) -> dict[str, Any]:
-        return service.capabilities.set_openapi_tool_type(current_actor, service_key, tool_name, payload.tool_type)
-
     @router.delete("/capabilities/openapi-services/{service_key}/tools/{tool_name}")
     def delete_openapi_tool(service_key: str, tool_name: str, current_actor: str = Depends(actor)) -> dict[str, Any]:
         service.capabilities.delete_openapi_tool(current_actor, service_key, tool_name)
@@ -206,7 +197,6 @@ def create_capability_routes(service, actor, catalog_sources):
     def list_capability_tools(
         source_type: str | None = None,
         service_key: str | None = None,
-        tool_type: str | None = None,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -216,7 +206,6 @@ def create_capability_routes(service, actor, catalog_sources):
             current_actor,
             source_type=source_type,
             service_key=service_key,
-            tool_type=tool_type,
             query=query,
             limit=limit,
             offset=offset,

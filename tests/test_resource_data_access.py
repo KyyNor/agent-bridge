@@ -231,7 +231,6 @@ def test_mcp_execution_checks_data_scope_before_transport(wm_paths) -> None:
             display_name="search",
             description="",
             input_schema={"type": "object"},
-            tool_type="search",
             tags=[],
             examples=[],
         )

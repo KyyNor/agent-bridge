@@ -74,6 +74,10 @@ CLI 根命令只有 `server`、`profile`、`memory`。不要在文档中添加�
 - 新增来源应新增 adapter 并注册，不在 `CapabilityService` 增加中心 `if/elif`；
 - 外部来源执行前由 adapter 完成 Profile 来源级校验；Builtin provider 负责自身资源级校验。
 
+工具不再维护工具类型/层级分类（`mcp_tools`、`openapi_tools` 的 `tool_type` 列保留但不读写）：导入、同步、列表和详情不返回或校验类型，`/tools` 工具目录页面与工具类型修改接口已移除。工具执行只要求服务已启用、工具 `status = active`，并通过资源范围与 Profile 来源授权。
+
+Profile pin 粒度为 `(profile_key, service_key)`：pin 一个 MCP 服务即为该服务全部 active 工具生成 `pin_*` 顶层工具；自动 pin 按服务的 `metamcp_execute` 成功调用量聚合，`ratio_percent` 作用于候选服务数并向上取整。启动迁移把旧 `profile_pin_rules` 按服务去重（保留最早一条）并清空 `profile_pin_settings.auto_cache_json`，迁移对新库与已迁移库幂等跳过。
+
 能力失败使用 `capability_hub/errors.py` 的不可变 `CapabilityFailure` 与类型化领域错误。审计字段包括 status、stage、owner、error_type、resource 和 log_id。禁止恢复 `_tool_call_*` 动态属性或原地改写异常 `message/args`。
 
 MCP 服务的配置响应仅返回 Header 名称和掩码。注册接口接受逐项 `header_updates`，例如 `{"X-API-Key":"new-value","X-Old":null}`，省略的项保留，`null` 删除。旧客户端仍可通过 `headers` 整体替换。工具同步在 HTTP 传输层捕获上游状态，避免 SDK 任务组丢失原因。错误返回安全的 `detail`、`code`、`upstream_status`，上游鉴权失败通过 HTTP 502 返回，避免触发平台登录失效处理。

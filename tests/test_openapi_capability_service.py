@@ -7,10 +7,10 @@ import httpx
 import pytest
 import respx
 
-from agent_bridge.capability_hub.models import CallLogStatus, SourceType, ToolType
+from agent_bridge.capability_hub.models import CallLogStatus, SourceType
 from agent_bridge.capability_hub.service import CapabilityService
 from agent_bridge.core.config import AgentBridgePaths
-from agent_bridge.core.domain import ValidationError
+from agent_bridge.core.domain import NotFound, ValidationError
 from agent_bridge.storage.sqlite import SQLiteStore
 
 
@@ -20,7 +20,7 @@ class FakeOpenApiClient:
 
     def call_tool(self, service: dict, tool: dict, params: dict) -> dict:
         self.calls.append((service, tool, params))
-        return {"status_code": 200, "body": {"id": params["petId"]}}
+        return {"status_code": 200, "body": {"id": params.get("petId")}}
 
 
 def test_openapi_service_search_and_execute(wm_paths: AgentBridgePaths) -> None:
@@ -53,7 +53,6 @@ def test_openapi_service_search_and_execute(wm_paths: AgentBridgePaths) -> None:
             "input_schema": {"type": "object", "properties": {"petId": {"type": "string"}}, "required": ["petId"]},
             "request_mapping": {"path": {"petId": "petId"}, "query": {}, "headers": {}, "body": None},
             "response_schema": {},
-            "tool_type": ToolType.detail.value,
             "tags": ["pets"],
             "examples": [{"petId": "p1"}],
         },
@@ -97,7 +96,6 @@ def test_openapi_execute_does_not_block_event_loop(wm_paths: AgentBridgePaths) -
             "input_schema": {"type": "object", "properties": {"petId": {"type": "string"}}, "required": ["petId"]},
             "request_mapping": {"path": {"petId": "petId"}, "query": {}, "headers": {}, "body": None},
             "response_schema": {},
-            "tool_type": ToolType.detail.value,
             "tags": [],
             "examples": [],
         },
@@ -114,7 +112,7 @@ def test_openapi_execute_does_not_block_event_loop(wm_paths: AgentBridgePaths) -
     assert asyncio.run(run_concurrent_tasks()) < 0.1
 
 
-def test_openapi_unconfigured_tool_is_blocked(wm_paths: AgentBridgePaths) -> None:
+def test_openapi_tool_without_tool_type_executes(wm_paths: AgentBridgePaths) -> None:
     store = SQLiteStore(wm_paths.db_path)
     store.init_schema()
     service = CapabilityService(store=store, admins={"root"}, openapi_client=FakeOpenApiClient())
@@ -132,17 +130,50 @@ def test_openapi_unconfigured_tool_is_blocked(wm_paths: AgentBridgePaths) -> Non
             "input_schema": {"type": "object"},
             "request_mapping": {"path": {}, "query": {}, "headers": {}, "body": "body"},
             "response_schema": {},
-            "tool_type": ToolType.unconfigured.value,
             "tags": [],
             "examples": [],
         },
     )
 
-    with pytest.raises(ValidationError):
+    result = asyncio.run(service.execute("root", "crm", "create_ticket", {}))
+
+    assert result["success"] is True
+    log = store.list_tool_call_logs(source_type=SourceType.openapi_service.value, source_key="crm", limit=1)[0]
+    assert log["status"] == CallLogStatus.success.value
+
+
+def test_openapi_execution_still_blocked_for_disabled_service_and_inactive_tool(
+    wm_paths: AgentBridgePaths,
+) -> None:
+    store = SQLiteStore(wm_paths.db_path)
+    store.init_schema()
+    service = CapabilityService(store=store, admins={"root"}, openapi_client=FakeOpenApiClient())
+    service.register_openapi_service("root", "crm", "CRM", "https://crm.example.test", "", "", {}, {}, "", [])
+    service.upsert_openapi_tool(
+        "root",
+        "crm",
+        {
+            "tool_name": "create_ticket",
+            "operation_id": "createTicket",
+            "method": "POST",
+            "path": "/tickets",
+            "display_name": "Create Ticket",
+            "description": "",
+            "input_schema": {"type": "object"},
+            "request_mapping": {"path": {}, "query": {}, "headers": {}, "body": "body"},
+            "response_schema": {},
+            "tags": [],
+            "examples": [],
+        },
+    )
+    service.set_openapi_service_status("root", "crm", "disabled")
+    with pytest.raises(ValidationError, match="OpenAPI service is not enabled"):
         asyncio.run(service.execute("root", "crm", "create_ticket", {}))
 
-    log = store.list_tool_call_logs(source_type=SourceType.openapi_service.value, source_key="crm", limit=1)[0]
-    assert log["status"] == CallLogStatus.blocked.value
+    service.set_openapi_service_status("root", "crm", "enabled")
+    service.delete_openapi_tool("root", "crm", "create_ticket")
+    with pytest.raises(NotFound, match="tool_not_found"):
+        asyncio.run(service.execute("root", "crm", "create_ticket", {}))
 
 
 @respx.mock

@@ -19,7 +19,6 @@ const operation = {
   input_schema: { type: 'object', properties: { limit: { type: 'integer' } } },
   request_mapping: { path: {}, query: { limit: 'limit' }, headers: {}, body: null },
   response_schema: {},
-  tool_type: 'search',
   tags: ['pets'],
   examples: [],
 }
@@ -49,10 +48,9 @@ test('buildOpenApiToolPayload keeps edited operation contract', () => {
   const payload = buildOpenApiToolPayload({
     ...editableOperation(operation),
     description: 'Admin edited description',
-    tool_type: 'detail',
   })
 
   assert.equal(payload.description, 'Admin edited description')
-  assert.equal(payload.tool_type, 'detail')
+  assert.equal('tool_type' in payload, false)
   assert.deepEqual(payload.request_mapping.query, { limit: 'limit' })
 })

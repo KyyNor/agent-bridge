@@ -12,7 +12,7 @@ const base = {
     { resource_type: 'code_repo', resource_key: 'bridge' },
   ],
   memoryBlockKey: 'team-memory',
-  pins: [{ service_key: 'docs', tool_type: 'overview' }],
+  pins: [{ service_key: 'docs' }],
   pinMode: 'ratio' as const,
   pinRatio: 10,
   pinCount: 3,

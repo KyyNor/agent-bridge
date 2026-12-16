@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from agent_bridge.capability_hub.models import CallLogStatus, McpServiceStatus, ToolType
+from agent_bridge.capability_hub.models import CallLogStatus, McpServiceStatus
 from agent_bridge.capability_hub.sources.mcp.sync_errors import McpToolSyncError
 from agent_bridge.capability_hub.service import CapabilityService
 from agent_bridge.core.config import AgentBridgePaths
@@ -180,10 +180,8 @@ def test_sync_tools_stores_tools_and_passes_headers(wm_paths: AgentBridgePaths) 
     ]
     tools = service.list_tools("alice", "docs-api")
     assert [tool["tool"] for tool in tools] == ["delete_doc", "search_docs"]
-    assert {tool["tool"]: tool["tool_type"] for tool in tools} == {
-        "delete_doc": ToolType.unconfigured.value,
-        "search_docs": ToolType.unconfigured.value,
-    }
+    assert all("tool_type" not in tool for tool in tools)
+    assert all("executable" not in tool for tool in tools)
 
 
 def test_execute_passes_configured_mcp_timeout(wm_paths: AgentBridgePaths) -> None:
@@ -199,7 +197,6 @@ def test_execute_passes_configured_mcp_timeout(wm_paths: AgentBridgePaths) -> No
         tags=["docs"],
     )
     asyncio.run(service.sync_tools("root", "docs-api"))
-    service.set_tool_type("root", "docs-api", "search_docs", ToolType.search.value)
 
     result = asyncio.run(service.execute("root", "docs-api", "search_docs", {"query": "routing"}))
 
@@ -260,7 +257,8 @@ def test_search_root_and_service_path_filters_by_query(wm_paths: AgentBridgePath
     assert tools["items"][0]["service"] == "docs-api"
     assert tools["items"][0]["tool"] == "search_docs"
     assert tools["items"][0]["execute_example"] == {"query": "<string>"}
-    assert tools["items"][0]["executable"] is False
+    assert "tool_type" not in tools["items"][0]
+    assert "executable" not in tools["items"][0]
 
 
 @pytest.mark.parametrize("status", [McpServiceStatus.disabled, McpServiceStatus.error])
@@ -362,106 +360,35 @@ def test_sync_deactivates_removed_tools_and_hides_stale_tools(wm_paths: AgentBri
         asyncio.run(service.execute("alice", "docs-api", "get_doc", {"doc_id": "doc-1"}))
 
 
-def test_execute_rejects_unconfigured_tool(wm_paths: AgentBridgePaths) -> None:
+def test_execute_runs_synced_tool_without_tool_type_configuration(wm_paths: AgentBridgePaths) -> None:
     service, client = _service(wm_paths)
     service.register_service("root", "docs-api", "Docs API", "https://example.test/mcp", {}, "Document capabilities", ["docs"])
     asyncio.run(service.sync_tools("root", "docs-api"))
 
-    with pytest.raises(ValidationError, match=r"工具类型未配置.*log_id: call_") as exc_info:
+    result = asyncio.run(service.execute("alice", "docs-api", "delete_doc", {"doc_id": "1"}))
+
+    assert result["success"] is True
+    assert client.call_tool_calls[-1]["tool_name"] == "delete_doc"
+    assert client.call_tool_calls[-1]["params"] == {"doc_id": "1"}
+
+
+def test_execute_rejects_inactive_tool_without_calling_client(wm_paths: AgentBridgePaths) -> None:
+    service, client = _service(wm_paths)
+    service.register_service("root", "docs-api", "Docs API", "https://example.test/mcp", {}, "Document capabilities", ["docs"])
+    asyncio.run(service.sync_tools("root", "docs-api"))
+    with service.store.connect() as conn:
+        conn.execute(
+            "UPDATE mcp_tools SET status = 'inactive' WHERE service_key = ? AND tool_name = ?",
+            ("docs-api", "delete_doc"),
+        )
+
+    with pytest.raises(NotFound, match=r"tool_not_found.*log_id: call_"):
         asyncio.run(service.execute("alice", "docs-api", "delete_doc", {"doc_id": "1"}))
 
     assert client.call_tool_calls == []
-    logs = service.governance.list_logs(actor="root", status=CallLogStatus.blocked.value)
-    assert logs[0]["log_id"] in str(exc_info.value)
-    assert logs[0]["source_key"] == "docs-api"
-    assert logs[0]["tool_name"] == "delete_doc"
-    assert json.loads(logs[0]["request_json"]) == {
-        "service": "docs-api",
-        "tool_name": "delete_doc",
-        "params": {"doc_id": "1"},
-        "profile_key": None,
-    }
-    expected_error = "工具类型未配置，请联系管理员在 Agent Bridge 中配置工具类型"
-    assert json.loads(logs[0]["response_json"])["error"] == expected_error
-    assert logs[0]["error_message"] == expected_error
 
 
-def test_admin_configures_tool_type_and_sync_preserves_choice(wm_paths: AgentBridgePaths) -> None:
-    class ReadonlyNamingMcpClient(FakeMcpClient):
-        async def list_tools(
-            self,
-            endpoint_url: str,
-            headers: dict[str, str],
-            timeout: float = 150.0,
-        ) -> list[dict[str, object]]:
-            return [
-                {
-                    "name": "list_archives",
-                    "description": "List archives",
-                    "input_schema": {"type": "object"},
-                    "annotations": {"readOnlyHint": True},
-                },
-                {
-                    "name": "get_archive_detail",
-                    "description": "Get archive detail",
-                    "input_schema": {"type": "object"},
-                    "annotations": {"readOnlyHint": True},
-                },
-                {
-                    "name": "delete_archive",
-                    "description": "Delete archive metadata",
-                    "input_schema": {"type": "object"},
-                    "annotations": {"readOnlyHint": True},
-                },
-            ]
-
-    store = SQLiteStore(wm_paths.db_path)
-    store.init_schema()
-    service = CapabilityService(store=store, mcp_client=ReadonlyNamingMcpClient(), admins={"root"})
-    service.register_service("root", "docs-api", "Docs API", "https://example.test/mcp", {}, "Document capabilities", ["docs"])
-
-    asyncio.run(service.sync_tools("root", "docs-api"))
-    with pytest.raises(AccessDenied):
-        service.set_tool_type("alice", "docs-api", "list_archives", ToolType.overview.value)
-
-    configured = service.set_tool_type("root", "docs-api", "list_archives", ToolType.overview.value)
-    service.set_tool_type("root", "docs-api", "get_archive_detail", ToolType.detail.value)
-
-    tool_types = {tool["tool"]: tool["tool_type"] for tool in service.list_tools("alice", "docs-api")}
-    assert configured["tool_type"] == ToolType.overview.value
-    assert tool_types == {
-        "delete_archive": ToolType.unconfigured.value,
-        "get_archive_detail": ToolType.detail.value,
-        "list_archives": ToolType.overview.value,
-    }
-
-    asyncio.run(service.sync_tools("root", "docs-api"))
-
-    tool_types = {tool["tool"]: tool["tool_type"] for tool in service.list_tools("alice", "docs-api")}
-    assert tool_types["list_archives"] == ToolType.overview.value
-    assert tool_types["get_archive_detail"] == ToolType.detail.value
-    assert tool_types["delete_archive"] == ToolType.unconfigured.value
-
-
-def test_execute_rejects_unexpected_tool_type(wm_paths: AgentBridgePaths) -> None:
-    service, _client = _service(wm_paths)
-    service.register_service("root", "docs-api", "Docs API", "https://example.test/mcp", {}, "Document capabilities", ["docs"])
-    service.store.upsert_mcp_tool(
-        service_key="docs-api",
-        tool_name="experimental_tool",
-        display_name="Experimental Tool",
-        description="Experimental capability",
-        input_schema={"type": "object"},
-        tool_type="experimental",
-        tags=[],
-        examples=[],
-    )
-
-    with pytest.raises(ValidationError, match="tool type is not executable"):
-        asyncio.run(service.execute("alice", "docs-api", "experimental_tool", {}))
-
-
-def test_execute_calls_readonly_tool(wm_paths: AgentBridgePaths) -> None:
+def test_execute_calls_synced_tool(wm_paths: AgentBridgePaths) -> None:
     service, client = _service(wm_paths)
     service.register_service(
         "root",
@@ -473,7 +400,6 @@ def test_execute_calls_readonly_tool(wm_paths: AgentBridgePaths) -> None:
         ["docs"],
     )
     asyncio.run(service.sync_tools("root", "docs-api"))
-    service.set_tool_type("root", "docs-api", "search_docs", ToolType.search.value)
 
     result = asyncio.run(service.execute("alice", "docs-api", "search_docs", {"query": "hello"}))
 
@@ -586,7 +512,6 @@ def test_execute_success_returns_log_id_and_metamcp_execute_log(wm_paths: AgentB
     client.tools = [{"name": "query_sql", "description": "Run SQL", "input_schema": {"type": "object"}}]
     client.call_result = {"structured": {"rows": [{"id": 1}]}, "is_error": False, "content": []}
     asyncio.run(service.sync_tools("root", "mysql"))
-    service.set_tool_type("root", "mysql", "query_sql", ToolType.search.value)
 
     result = asyncio.run(service.execute("root", "mysql", "query_sql", {"sql": "select 1"}))
 
@@ -633,7 +558,6 @@ def test_execute_wraps_mcp_client_failures(wm_paths: AgentBridgePaths) -> None:
     service = CapabilityService(store=store, mcp_client=FailingCallMcpClient(), admins={"root"})
     service.register_service("root", "docs-api", "Docs API", "https://example.test/mcp", {}, "Document capabilities", ["docs"])
     asyncio.run(service.sync_tools("root", "docs-api"))
-    service.set_tool_type("root", "docs-api", "search_docs", ToolType.search.value)
 
     with pytest.raises(ValidationError, match=r"MCP tool execution failed: RuntimeError: transport unavailable .*log_id: call_") as exc_info:
         asyncio.run(service.execute("alice", "docs-api", "search_docs", {"query": "hello"}))
@@ -675,7 +599,6 @@ def test_execute_unwraps_exceptiongroup_from_mcp_client(wm_paths: AgentBridgePat
     service = CapabilityService(store=store, mcp_client=TaskGroupFailingMcpClient(), admins={"root"})
     service.register_service("root", "docs-api", "Docs API", "https://example.test/mcp", {}, "Document capabilities", ["docs"])
     asyncio.run(service.sync_tools("root", "docs-api"))
-    service.set_tool_type("root", "docs-api", "search_docs", ToolType.search.value)
 
     with pytest.raises(ValidationError, match=r"MCP tool execution failed: ConnectionRefusedError: .*Connection refused.*log_id: call_") as exc_info:
         asyncio.run(service.execute("alice", "docs-api", "search_docs", {"query": "hello"}))
@@ -703,7 +626,6 @@ def test_execute_requires_existing_service_and_tool(wm_paths: AgentBridgePaths) 
         display_name="search_documents",
         description="Search documents with advanced filters",
         input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
-        tool_type=ToolType.search.value,
         tags=["docs"],
         examples=[],
     )
@@ -713,7 +635,6 @@ def test_execute_requires_existing_service_and_tool(wm_paths: AgentBridgePaths) 
         display_name="research_docs",
         description="Research document corpus",
         input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
-        tool_type=ToolType.search.value,
         tags=["docs"],
         examples=[],
     )
@@ -770,7 +691,6 @@ def test_execute_missing_tool_suggestions_stay_within_same_service_and_fall_back
         display_name="search_reports",
         description="Search reports",
         input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
-        tool_type=ToolType.search.value,
         tags=["reports"],
         examples=[],
     )

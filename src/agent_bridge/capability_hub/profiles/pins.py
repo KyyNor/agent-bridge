@@ -7,22 +7,15 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from agent_bridge.capability_hub.models import ToolType
 from agent_bridge.core.json_util import json_loads as _json_loads
 
 
-PINNABLE_TOOL_TYPES = {
-    ToolType.overview.value,
-    ToolType.search.value,
-    ToolType.detail.value,
-}
 PIN_TOOL_PREFIX = "pin_"
 
 
 @dataclass(frozen=True)
 class PinnedGroup:
     service_key: str
-    tool_type: str
     source: str
 
 
@@ -53,7 +46,6 @@ def tool_payload_to_pin_tool(
         "service_key": tool["service_key"],
         "service_name": service_name,
         "tool_name": tool["tool_name"],
-        "tool_type": tool["tool_type"],
         "source": source,
         "description": tool.get("description") or "",
         "input_schema": _json_loads(tool.get("input_schema_json"), {}),

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import pytest
+
 from agent_bridge.capability_hub.governance import CapabilityGovernanceService
-from agent_bridge.capability_hub.models import CallLogStatus, SourceType, ToolType
+from agent_bridge.capability_hub.models import CallLogStatus, SourceType
 from agent_bridge.core.config import AgentBridgePaths
+from agent_bridge.core.domain import ValidationError
 from agent_bridge.storage.sqlite import SQLiteStore
 
 
@@ -50,126 +53,16 @@ def test_call_log_stats_group_by_profile_service_and_tool(wm_paths: AgentBridgeP
     assert hive["blocked"] == 1
 
 
-def test_call_stats_group_by_service_and_tool_type(wm_paths: AgentBridgePaths) -> None:
-    store = SQLiteStore(wm_paths.db_path)
-    store.init_schema()
-    store.create_mcp_service(
-        service_key="mysql",
-        name="MySQL",
-        endpoint_url="https://mysql.test/mcp",
-        headers={},
-        description="",
-        tags=[],
-        created_by="root",
-    )
-    store.upsert_mcp_tool(
-        service_key="mysql",
-        tool_name="query_sql",
-        display_name="Query SQL",
-        description="Run readonly SQL",
-        input_schema={"type": "object"},
-        tool_type=ToolType.search.value,
-        tags=[],
-        examples=[],
-    )
-    store.create_tool_call_log(
-        log_id="call_1",
-        actor="root",
-        profile_key="safe",
-        entrypoint="metamcp_execute",
-        source_type=SourceType.mcp_service.value,
-        source_key="mysql",
-        tool_name="query_sql",
-        request={},
-        response={},
-        status=CallLogStatus.success.value,
-    )
-
-    stats = store.aggregate_tool_call_stats(
-        dimensions=["source_key", "tool_type"],
-        created_from=None,
-        created_to=None,
-        bucket=None,
-    )
-
-    assert stats == [
-        {
-            "source_key": "mysql",
-            "tool_type": "search",
-            "calls": 1,
-            "success": 1,
-            "error": 0,
-            "blocked": 0,
-            "avg_duration_ms": 0.0,
-            "max_duration_ms": None,
-        }
-    ]
-
-
-def test_call_stats_tool_type_only_joins_mcp_service_logs(wm_paths: AgentBridgePaths) -> None:
-    store = SQLiteStore(wm_paths.db_path)
-    store.init_schema()
-    store.create_mcp_service(
-        service_key="mysql",
-        name="MySQL",
-        endpoint_url="https://mysql.test/mcp",
-        headers={},
-        description="",
-        tags=[],
-        created_by="root",
-    )
-    store.upsert_mcp_tool(
-        service_key="mysql",
-        tool_name="query_sql",
-        display_name="Query SQL",
-        description="Run readonly SQL",
-        input_schema={"type": "object"},
-        tool_type=ToolType.search.value,
-        tags=[],
-        examples=[],
-    )
-    for log_id, source_type in [
-        ("call_mcp", SourceType.mcp_service.value),
-        ("call_builtin", SourceType.builtin.value),
-    ]:
-        store.create_tool_call_log(
-            log_id=log_id,
-            actor="root",
-            profile_key="safe",
-            entrypoint="metamcp_execute",
-            source_type=source_type,
-            source_key="mysql",
-            tool_name="query_sql",
-            request={},
-            response={},
-            status=CallLogStatus.success.value,
-        )
-
-    stats = store.aggregate_tool_call_stats(
-        dimensions=["source_type", "tool_type"],
-        created_from=None,
-        created_to=None,
-        bucket=None,
-    )
-
-    rows = {(row["source_type"], row["tool_type"]): row for row in stats}
-    assert rows[(SourceType.mcp_service.value, ToolType.search.value)]["calls"] == 1
-    assert rows[(SourceType.builtin.value, None)]["calls"] == 1
-    assert (SourceType.builtin.value, ToolType.search.value) not in rows
-
-
-def test_governance_stats_accepts_tool_type_dimension(wm_paths: AgentBridgePaths) -> None:
+def test_governance_stats_rejects_removed_tool_type_dimension(wm_paths: AgentBridgePaths) -> None:
     store = SQLiteStore(wm_paths.db_path)
     store.init_schema()
     service = CapabilityGovernanceService(store=store, admins={"root"})
 
-    result = service.stats(
-        actor="root",
-        dimensions=["source_key", "tool_type"],
-        created_from=None,
-        created_to=None,
-        bucket=None,
-    )
-
-    assert result["dimensions"] == ["source_key", "tool_type"]
-    assert result["items"] == []
+    with pytest.raises(ValidationError):
+        service.stats(
+            actor="root",
+            dimensions=["source_key", "tool_type"],
+            created_from=None,
+            created_to=None,
+            bucket=None,
+        )

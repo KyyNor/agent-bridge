@@ -283,17 +283,12 @@ class UpsertOpenApiToolRequest(BaseModel):
     input_schema: dict[str, Any] = Field(default_factory=dict)
     request_mapping: dict[str, Any] = Field(default_factory=dict)
     response_schema: dict[str, Any] = Field(default_factory=dict)
-    tool_type: str = "unconfigured"
     tags: list[str] = Field(default_factory=list)
     examples: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class UpdateMcpServiceStatusRequest(BaseModel):
     status: str
-
-
-class UpdateMcpToolTypeRequest(BaseModel):
-    tool_type: str
 
 
 class ExecuteCapabilityRequest(BaseModel):
@@ -373,7 +368,6 @@ class ProfileRulesRequest(BaseModel):
 
 class ProfilePinRuleRequest(BaseModel):
     service_key: str
-    tool_type: str
 
 
 class ProfilePinsRequest(BaseModel):

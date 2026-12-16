@@ -20,7 +20,6 @@ function asyncView(loader: () => Promise<Component>) {
 
 const DashboardView = asyncView(() => import('@/views/dashboard/DashboardView.vue'))
 const ServicesView = asyncView(() => import('@/views/capabilities/ServicesView.vue'))
-const ToolsView = asyncView(() => import('@/views/capabilities/ToolsView.vue'))
 const ProfilesView = asyncView(() => import('@/views/capabilities/ProfilesView.vue'))
 const ToolDebugView = asyncView(() => import('@/views/capabilities/ToolDebugView.vue'))
 const CodeRepoView = asyncView(() => import('@/views/knowledge/CodeRepoView.vue'))
@@ -63,7 +62,6 @@ const routes: RouteRecordRaw[] = [
   { path: '/', redirect: { name: 'dashboard' } },
   { path: '/dashboard', name: 'dashboard', component: DashboardView, meta: { navKey: 'dashboard', title: '平台概览' } },
   { path: '/services/:routeKey(.*)*', name: 'services', component: ServicesView, props: route => ({ routeKey: subRoute(route) }), meta: { navKey: 'services', title: '能力接入', hideHeaderOnSubRoute: true } },
-  { path: '/tools', name: 'tools', component: ToolsView, meta: { navKey: 'tools', title: '工具目录', backTo: '/services' } },
   { path: '/profiles/:routeKey(.*)*', name: 'profiles', component: ProfilesView, props: route => ({ routeKey: subRoute(route) }), meta: { navKey: 'profiles', title: '知识平面', hideHeaderOnSubRoute: true } },
   { path: '/tool-debug', name: 'tool-debug', component: ToolDebugView, meta: { navKey: 'tool-debug', title: '工具调试', backTo: '/services' } },
   { path: '/knowledge/:routeKey(.*)*', name: 'knowledge', component: KnowledgeView, props: route => ({ routeKey: subRoute(route) }), meta: { navKey: 'knowledge', title: '文档知识', hideHeaderOnSubRoute: true } },

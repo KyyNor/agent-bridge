@@ -128,7 +128,7 @@ def test_production_capability_service_uses_visible_schema(wm_paths):
                                      headers={}, description="", tags=[], created_by="root")
     service.store.update_mcp_service_status("python", "enabled")
     service.store.upsert_mcp_tool(service_key="python", tool_name="run", description="测试",
-                                  input_schema=SCHEMA, display_name="Run", tool_type="search", tags=[], examples=[])
+                                  input_schema=SCHEMA, display_name="Run", tags=[], examples=[])
     service.capabilities.validate_execution_params("root", "python", "run", {"code": "ok"})
     with pytest.raises(ValidationError, match="type"):
         service.capabilities.validate_execution_params("root", "python", "run", {"code": 123})

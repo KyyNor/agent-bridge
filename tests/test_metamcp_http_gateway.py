@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from agent_bridge.capability_hub.models import ProfileResourceType, ProfileRuleEffect, SourceType, ToolType
+from agent_bridge.capability_hub.models import ProfileResourceType, ProfileRuleEffect, SourceType
 from agent_bridge.capability_hub.gateway.metamcp import _request_profile, create_mcp_server
 from agent_bridge.app.service import AgentBridgeService
 from agent_bridge.core.domain import ValidationError
@@ -137,7 +137,6 @@ def test_mcp_exposes_profile_pinned_tools(wm_paths) -> None:
         display_name="Query Users",
         description="Find users",
         input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
-        tool_type=ToolType.search.value,
         tags=[],
         examples=[],
     )
@@ -160,7 +159,7 @@ def test_mcp_exposes_profile_pinned_tools(wm_paths) -> None:
     )
     store.replace_profile_pin_rules(
         "safe-readonly",
-        [{"service_key": "mysql", "tool_type": ToolType.search.value, "created_by": "root"}],
+        [{"service_key": "mysql", "created_by": "root"}],
     )
 
     svc = AgentBridgeService.create(wm_paths, {"root"})

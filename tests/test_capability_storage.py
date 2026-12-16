@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from agent_bridge.capability_hub.models import McpServiceStatus, ToolType
+from agent_bridge.capability_hub.models import McpServiceStatus
 from agent_bridge.core.config import AgentBridgePaths
 from agent_bridge.storage.sqlite import SQLiteStore
 
@@ -126,7 +126,6 @@ def test_mcp_tool_upsert_replaces_synced_schema(wm_paths: AgentBridgePaths) -> N
         display_name="Query SQL",
         description="Run a SQL query",
         input_schema={"type": "object", "properties": {"sql": {"type": "string"}}},
-        tool_type=ToolType.detail,
         tags=["database"],
         examples=[{"sql": "select 1"}],
     )
@@ -136,7 +135,6 @@ def test_mcp_tool_upsert_replaces_synced_schema(wm_paths: AgentBridgePaths) -> N
         display_name="Query SQL",
         description="Run a SQL query with limit",
         input_schema={"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}},
-        tool_type=ToolType.search,
         tags=["database", "report"],
         examples=[{"query": "select * from users", "limit": 10}],
     )
@@ -146,7 +144,6 @@ def test_mcp_tool_upsert_replaces_synced_schema(wm_paths: AgentBridgePaths) -> N
     assert tools[0]["id"] == tool["id"]
     assert tools[0]["tool_name"] == "query_sql"
     assert tools[0]["description"] == "Run a SQL query with limit"
-    assert tools[0]["tool_type"] == ToolType.detail.value
     assert json.loads(tools[0]["input_schema_json"]) == {
         "type": "object",
         "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
@@ -154,35 +151,6 @@ def test_mcp_tool_upsert_replaces_synced_schema(wm_paths: AgentBridgePaths) -> N
     assert json.loads(tools[0]["tags_json"]) == ["database", "report"]
     assert json.loads(tools[0]["examples_json"]) == [{"query": "select * from users", "limit": 10}]
     assert store.get_mcp_tool("mysql", "query_sql")["id"] == tool["id"]
-
-
-def test_update_mcp_tool_type_changes_only_admin_configured_type(wm_paths: AgentBridgePaths) -> None:
-    store = SQLiteStore(wm_paths.db_path)
-    store.init_schema()
-    store.create_mcp_service(
-        service_key="mysql",
-        name="MySQL",
-        endpoint_url="http://localhost:9001/mcp",
-        headers={},
-        description="SQL database MCP service",
-        tags=["database"],
-        created_by="root",
-    )
-    store.upsert_mcp_tool(
-        service_key="mysql",
-        tool_name="query_sql",
-        display_name="Query SQL",
-        description="Run a SQL query",
-        input_schema={"type": "object"},
-        tool_type=ToolType.unconfigured,
-        tags=["database"],
-        examples=[],
-    )
-
-    updated = store.update_mcp_tool_type("mysql", "query_sql", ToolType.search)
-
-    assert updated["tool_type"] == ToolType.search.value
-    assert updated["description"] == "Run a SQL query"
 
 
 def test_mcp_tool_upsert_reactivates_inactive_tool(wm_paths: AgentBridgePaths) -> None:
@@ -203,7 +171,6 @@ def test_mcp_tool_upsert_reactivates_inactive_tool(wm_paths: AgentBridgePaths) -
         display_name="Query SQL",
         description="Run a SQL query",
         input_schema={"type": "object"},
-        tool_type=ToolType.search,
         tags=["database"],
         examples=[],
     )
@@ -219,7 +186,6 @@ def test_mcp_tool_upsert_reactivates_inactive_tool(wm_paths: AgentBridgePaths) -
         display_name="Query SQL",
         description="Run a SQL query again",
         input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
-        tool_type=ToolType.search,
         tags=["database", "report"],
         examples=[],
     )
@@ -261,7 +227,6 @@ def test_deactivate_missing_mcp_tools_marks_only_removed_tools_inactive(wm_paths
             display_name=tool_name,
             description="",
             input_schema={"type": "object"},
-            tool_type=ToolType.search,
             tags=[],
             examples=[],
         )

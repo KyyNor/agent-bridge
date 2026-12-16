@@ -5,7 +5,7 @@ from typing import Any
 
 from agent_bridge.capability_hub.errors import capability_failure
 from agent_bridge.capability_hub.sources.builtin.base import BuiltinResourceRef, BuiltinTool, mark_builtin_failure
-from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, ProfileResourceType, ToolType
+from agent_bridge.capability_hub.models import CallLogStatus, FailureOwner, FailureStage, ProfileResourceType
 from agent_bridge.capability_hub.governance import CapabilityGovernanceService
 from agent_bridge.knowledge_management.code_knowledge.service import CodeGraphService
 from agent_bridge.core.domain import NotFound, ValidationError, AgentBridgeError
@@ -64,7 +64,6 @@ class CodeGraphBuiltinProvider:
                     },
                     "required": ["repo", "query"],
                 },
-                ToolType.search.value,
             ),
         ]
 
