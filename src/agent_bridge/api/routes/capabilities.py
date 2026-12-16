@@ -193,24 +193,6 @@ def create_capability_routes(service, actor, catalog_sources):
             finally:
                 reset_request_capability_token(capability_ctx_token)
 
-    @router.get("/capability-tools")
-    def list_capability_tools(
-        source_type: str | None = None,
-        service_key: str | None = None,
-        query: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-        current_actor: str = Depends(actor),
-    ) -> dict[str, Any]:
-        return service.capabilities.list_tool_summaries(
-            current_actor,
-            source_type=source_type,
-            service_key=service_key,
-            query=query,
-            limit=limit,
-            offset=offset,
-        )
-
     @router.get("/capability-catalog")
     def capability_catalog(profile_key: str | None = None, query: str | None = None, current_actor: str = Depends(actor)) -> dict[str, Any]:
         return {"sources": catalog_sources(current_actor, profile_key, query)}

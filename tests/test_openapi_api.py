@@ -60,13 +60,6 @@ def test_openapi_admin_flow_import_preview_save_and_catalog(wm_paths: AgentBridg
         assert service_summary.json()[0]["tool_count"] == 1
         assert "spec_content" not in service_summary.json()[0]
 
-        tool_summary = client.get("/api/v1/capability-tools?source_type=openapi_service", headers=headers)
-        assert tool_summary.status_code == 200
-        assert tool_summary.json()["items"][0]["tool_name"] == "list_pets"
-        assert "input_schema" not in tool_summary.json()["items"][0]
-        assert "tool_type" not in tool_summary.json()["items"][0]
-        assert "counts" not in tool_summary.json()
-
         tool_detail = client.get(
             "/api/v1/capabilities/openapi-services/petstore/tools/list_pets",
             headers=headers,
