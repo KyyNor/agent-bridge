@@ -1504,8 +1504,11 @@ export interface WorkspaceModelFetchItem {
   supports_vision?: boolean
 }
 
+export type WorkspaceModelBaseUrlSource = 'form' | 'saved' | 'public_model_config'
+
 export interface WorkspaceModelFetchResult {
   base_url: string
+  base_url_source: WorkspaceModelBaseUrlSource
   models: WorkspaceModelFetchItem[]
 }
 

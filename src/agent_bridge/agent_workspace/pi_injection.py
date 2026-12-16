@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.agent_workspace import safe_files
-from agent_bridge.agent_workspace.compaction import compaction_reserve
+from agent_bridge.agent_workspace.compaction import compaction_reserve, effective_context_window
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
 from agent_bridge.agent_workspace.launcher import LinuxIdentity
 from agent_bridge.agent_workspace.models import WorkspaceModel, model_declaration
@@ -129,10 +129,11 @@ def build_settings_payload(
     ):
         payload.pop("defaultProvider")
         payload.pop("defaultModel", None)
-    reserves = {
-        model["id"]: compaction_reserve(model["context_window"])
-        for model in models if model["context_window"]
-    }
+    reserves: dict[str, int] = {}
+    for model in models:
+        window = effective_context_window(model["context_window"])
+        if window:
+            reserves[model["id"]] = compaction_reserve(window)
     compaction = deepcopy(payload.get("compaction") or {})
     overrides = compaction.get("modelOverrides", {})
     for key in list(overrides):

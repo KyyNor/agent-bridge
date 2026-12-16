@@ -77,7 +77,8 @@ class WorkspaceModelFetchRequest(BaseModel):
     避免 FastAPI 422 响应把提交的密钥原样回显到错误详情里。
     """
 
-    base_url: str = Field(default="", max_length=2048)
+    # None = 请求未携带（沿用已保存配置）；空字符串 = 显式回落到公共模型配置。
+    base_url: str | None = Field(default=None, max_length=2048)
     api_key: str | None = None
 
 

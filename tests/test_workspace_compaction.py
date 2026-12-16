@@ -32,6 +32,15 @@ def test_small_window_is_saved_and_lifted_for_injection(window):
     assert effective_context_window(window) == MIN_MANAGED_CONTEXT_WINDOW
 
 
+@pytest.mark.parametrize(('window', 'effective'), [
+    (41_666, MIN_MANAGED_CONTEXT_WINDOW),
+    (41_667, MIN_MANAGED_CONTEXT_WINDOW),
+    (41_668, 41_668),
+])
+def test_effective_context_window_boundary(window, effective):
+    assert effective_context_window(window) == effective
+
+
 def test_small_context_window_uses_reserve_35000_and_dsh_compatible_policy():
     entries = profile_entries()
     patches = build_compaction_overlay(

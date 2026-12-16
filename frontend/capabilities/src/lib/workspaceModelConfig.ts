@@ -1,4 +1,11 @@
-import type { WorkspaceModelConfig, WorkspaceModelFetchItem } from '../api/types'
+import type {
+  DshGroupConfig,
+  DshRuntimeConfig,
+  WorkspaceModelConfig,
+  WorkspaceModelFetchItem,
+  WorkspaceModelFetchRequest,
+  WorkspaceModelFetchResult,
+} from '../api/types'
 
 export function modelConfigFor(id: string, configs: ReadonlyMap<string, WorkspaceModelConfig>): WorkspaceModelConfig {
   const key = id.trim()
@@ -7,6 +14,19 @@ export function modelConfigFor(id: string, configs: ReadonlyMap<string, Workspac
 
 function isTokenLimit(value: number) {
   return Number.isInteger(value) && value >= 0 && value <= 10_000_000
+}
+
+/** 回显已保存的运行配置到编辑表单；模型配置做浅拷贝避免直接修改接口响应对象。 */
+export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
+  const models = (config?.model_configs ?? []).map(model => ({ ...model }))
+  return {
+    web_command: config?.web_command ?? '',
+    pi_web_command: config?.pi_web_command ?? '',
+    idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
+    base_url: config?.base_url ?? '',
+    default_model: config?.default_model ?? '',
+    models,
+  }
 }
 
 /** 用端点返回的模型清单替换行，保留同 ID 已配置的输出上限与图片设置。 */
@@ -43,4 +63,39 @@ export function validateWorkspaceModels(rows: WorkspaceModelConfig[], defaultMod
   }
   if (defaultModel && !ids.has(defaultModel)) return '请先更改或清除已移除模型的全局默认设置'
   return ''
+}
+
+/** 校验模型目录，并阻止删除仍被小组默认模型引用的模型。 */
+export function workspaceModelListError(
+  rows: WorkspaceModelConfig[],
+  defaultModel: string,
+  savedModelIds: readonly string[],
+  groupConfigs: ReadonlyArray<Pick<DshGroupConfig, 'group_key' | 'default_model'>>,
+): string {
+  const validation = validateWorkspaceModels(rows, defaultModel)
+  if (validation) return validation
+  const currentIds = new Set(rows.map(row => row.id.trim()).filter(Boolean))
+  const removed = new Set(savedModelIds.filter(id => !currentIds.has(id)))
+  const affected = groupConfigs.filter(group => removed.has(group.default_model))
+  if (!affected.length) return ''
+  return '请先更改这些小组的默认模型：' +
+    affected.map(group => `${group.group_key}（${group.default_model}）`).join('、')
+}
+
+/** 始终携带当前表单值；显式空串让服务端回落到公共模型配置，而不是旧保存值。 */
+export function workspaceModelFetchPayload(formBaseUrl: string, apiKey: string): WorkspaceModelFetchRequest {
+  const payload: WorkspaceModelFetchRequest = { base_url: formBaseUrl.trim() }
+  const cleanedKey = apiKey.trim()
+  if (cleanedKey) payload.api_key = cleanedKey
+  return payload
+}
+
+export function workspaceModelFetchMessage(result: WorkspaceModelFetchResult): string {
+  const labels: Record<string, string> = {
+    form: '当前表单 Base URL',
+    saved: '已保存的 Base URL',
+    public_model_config: '公共模型配置 Base URL',
+  }
+  const source = labels[result.base_url_source] ?? '当前 Base URL'
+  return `已从 ${result.base_url} 获取 ${result.models.length} 个模型（${source}）`
 }

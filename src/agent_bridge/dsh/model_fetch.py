@@ -3,8 +3,8 @@
 主接口为 ``GET {base_url}/models``（vLLM 直通时通常带 ``max_model_len``；
 Bifrost 直通通道会透传 ``context_length`` / ``max_input_tokens``）。主接口
 缺少上下文或图片元数据时，依次尝试管理接口 ``GET /api/models/details`` 与
-单模型 ``GET {base_url}/models/{id}``；这两个兜底接口不可用、鉴权失败或
-格式不符时静默跳过，不影响主列表结果。
+单模型 ``GET {base_url}/models/{id}``；兜底查询受总时限与次数上限约束，这些
+接口不可用、鉴权失败或格式不符时静默跳过，不影响主列表结果。
 
 API Key 只用于本次请求的 Authorization 头，不写入日志、异常或返回值。
 """
@@ -13,6 +13,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
+import re
+import time
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -23,10 +26,15 @@ from agent_bridge.core.domain import ValidationError
 logger = logging.getLogger(__name__)
 
 FETCH_TIMEOUT_SECONDS = 15.0
+# 整个拉取（主列表 + 兜底）的总预算，避免条数多时串行请求阻塞数分钟。
+TOTAL_DEADLINE_SECONDS = 30.0
+# 单模型兜底查询上限；其余模型保持 context_window=0，不阻塞管理请求。
+MAX_SINGLE_MODEL_FALLBACKS = 20
 # 与 dsh/config.py 的 MAX_TOKEN_LIMIT_TOKENS 保持一致；元数据异常大时视为不可用。
 _MAX_TOKEN_LIMIT = 10_000_000
 _CONTEXT_KEYS = ("context_window", "context_length", "max_input_tokens", "max_model_len")
 _OUTPUT_KEYS = ("max_output_tokens", "max_completion_tokens")
+_monotonic = time.monotonic
 
 
 @dataclass
@@ -61,15 +69,43 @@ class _ModelEntry:
         return result
 
 
+def redact_base_url(value: str) -> str:
+    """日志脱敏：只保留 scheme、host（含端口）与 path，去掉凭据、查询串与片段。"""
+    raw = str(value or "").strip()
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return "<invalid>"
+    if not parsed.scheme or not parsed.netloc:
+        return "<invalid>"
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    return f"{parsed.scheme}://{netloc}{parsed.path or ''}"
+
+
 def _positive_int(value: Any) -> int:
     if isinstance(value, bool):
         return 0
     if isinstance(value, int):
         number = value
-    elif isinstance(value, float) and value.is_integer():
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return 0
         number = int(value)
-    elif isinstance(value, str) and value.strip().isdigit():
-        number = int(value.strip())
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text.isdecimal():
+            return 0
+        try:
+            number = int(text)
+        except ValueError:
+            return 0
     else:
         return 0
     return number if 0 < number <= _MAX_TOKEN_LIMIT else 0
@@ -87,29 +123,42 @@ def _context_window(entry: dict[str, Any]) -> int:
     return _first_positive(entry, _CONTEXT_KEYS)
 
 
-def _supports_vision(entry: dict[str, Any]) -> bool | None:
-    for modalities_key, list_keys in (
-        ("modalities", ("input",)),
-        ("architecture", ("input_modalities",)),
-    ):
-        modalities = entry.get(modalities_key)
-        if not isinstance(modalities, dict):
-            continue
-        for list_key in list_keys:
-            inputs = modalities.get(list_key)
-            if isinstance(inputs, list):
-                values = {item.strip().lower() for item in inputs if isinstance(item, str) and item.strip()}
-                if values:
-                    return "image" in values
-        modality = modalities.get("modality")
-        if isinstance(modality, str) and modality.strip():
-            return "image" in modality.lower()
-    direct = entry.get("input_modalities")
-    if isinstance(direct, list):
-        values = {item.strip().lower() for item in direct if isinstance(item, str) and item.strip()}
-        if values:
-            return "image" in values
+def _modality_tokens(value: str) -> set[str]:
+    """只解析 ``->`` 左侧的输入模态；右侧是输出模态，不代表支持图片输入。"""
+    input_part = value.split("->", 1)[0]
+    return {
+        token.strip().lower()
+        for token in re.split(r"[+,/\s]+", input_part)
+        if token.strip()
+    }
+
+
+def _vision_from_modalities(value: Any) -> bool | None:
+    if isinstance(value, list):
+        tokens = {item.strip().lower() for item in value if isinstance(item, str) and item.strip()}
+        return "image" in tokens if tokens else None
+    if isinstance(value, str) and value.strip():
+        tokens = _modality_tokens(value)
+        return "image" in tokens if tokens else None
     return None
+
+
+def _supports_vision(entry: dict[str, Any]) -> bool | None:
+    for key in ("modalities", "architecture"):
+        section = entry.get(key)
+        if not isinstance(section, dict):
+            continue
+        for field in ("input", "input_modalities"):
+            if field not in section:
+                continue
+            verdict = _vision_from_modalities(section.get(field))
+            if verdict is not None:
+                return verdict
+        modality = section.get("modality")
+        if isinstance(modality, str) and modality.strip():
+            return "image" in _modality_tokens(modality)
+    direct = entry.get("input_modalities")
+    return _vision_from_modalities(direct)
 
 
 def _model_id(entry: dict[str, Any]) -> str:
@@ -118,6 +167,12 @@ def _model_id(entry: dict[str, Any]) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def _looks_like_model_entry(entry: dict[str, Any]) -> bool:
+    if any(key in entry for key in (*_CONTEXT_KEYS, *_OUTPUT_KEYS)):
+        return True
+    return any(key in entry for key in ("modalities", "architecture", "input_modalities"))
 
 
 def _primary_entries(payload: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -160,11 +215,14 @@ def _detail_entries(payload: Any) -> dict[str, dict[str, Any]]:
             )
             if wrapped is not None:
                 return _detail_entries(wrapped)
-            candidates = [
-                {"id": key, **value} if isinstance(value, dict) else {"id": key}
-                for key, value in payload.items()
-                if isinstance(key, str)
-            ]
+            if _looks_like_model_entry(payload):
+                candidates = [payload]
+            else:
+                candidates = [
+                    {"id": key, **value} if isinstance(value, dict) else {"id": key}
+                    for key, value in payload.items()
+                    if isinstance(key, str)
+                ]
     else:
         return {}
     result: dict[str, dict[str, Any]] = {}
@@ -178,12 +236,24 @@ def _detail_entries(payload: Any) -> dict[str, dict[str, Any]]:
 
 
 def _single_detail_entry(payload: Any, model_id: str) -> dict[str, Any] | None:
+    """只接受请求的模型 ID 匹配，或响应本身不带模型 ID 的元数据对象。"""
     entries = _detail_entries(payload)
-    entry = entries.get(model_id) or next(iter(entries.values()), None)
-    if entry is not None:
-        return entry
-    if isinstance(payload, dict) and _context_window(payload):
-        return payload
+    if model_id in entries:
+        return entries[model_id]
+    if entries:
+        return None
+    candidate = payload
+    if isinstance(candidate, dict):
+        for key in ("data", "result"):
+            value = candidate.get(key)
+            if isinstance(value, dict):
+                candidate = value
+                break
+            if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+                candidate = value[0]
+                break
+    if isinstance(candidate, dict) and not _model_id(candidate) and _looks_like_model_entry(candidate):
+        return candidate
     return None
 
 
@@ -191,9 +261,27 @@ def _headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
-def _optional_json(client: httpx.Client, url: str, headers: dict[str, str], *, label: str) -> Any:
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - _monotonic()
+    if remaining <= 0:
+        return 0.0
+    return min(FETCH_TIMEOUT_SECONDS, remaining)
+
+
+def _optional_json(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    *,
+    label: str,
+    deadline: float,
+) -> Any:
+    timeout = _remaining_timeout(deadline)
+    if timeout <= 0:
+        logger.debug("模型元数据兜底查询达到总时限 label=%s", label)
+        return None
     try:
-        response = client.get(url, headers=headers)
+        response = client.get(url, headers=headers, timeout=timeout)
     except httpx.HTTPError as exc:
         logger.debug("模型元数据兜底接口不可用 label=%s error=%s", label, type(exc).__name__)
         return None
@@ -207,18 +295,25 @@ def _optional_json(client: httpx.Client, url: str, headers: dict[str, str], *, l
         return None
 
 
-def _fetch_primary(client: httpx.Client, endpoint: str, headers: dict[str, str]) -> list[tuple[str, dict[str, Any]]]:
+def _fetch_primary(
+    client: httpx.Client,
+    endpoint: str,
+    headers: dict[str, str],
+    *,
+    timeout: float,
+) -> list[tuple[str, dict[str, Any]]]:
     url = f"{endpoint}/models"
+    safe_endpoint = redact_base_url(endpoint)
     try:
-        response = client.get(url, headers=headers)
+        response = client.get(url, headers=headers, timeout=timeout)
     except httpx.TimeoutException as exc:
-        logger.warning("获取工作台模型列表超时 base_url=%s", endpoint)
+        logger.warning("获取工作台模型列表超时 base_url=%s", safe_endpoint)
         raise ValidationError("获取模型列表超时，请检查 Base URL 与网络连通性") from exc
     except httpx.HTTPError as exc:
-        logger.warning("获取工作台模型列表失败 base_url=%s error=%s", endpoint, type(exc).__name__)
+        logger.warning("获取工作台模型列表失败 base_url=%s error=%s", safe_endpoint, type(exc).__name__)
         raise ValidationError("无法连接模型端点，请检查 Base URL 与网络连通性") from exc
     if response.status_code < 200 or response.status_code >= 300:
-        logger.warning("获取工作台模型列表失败 base_url=%s status=%s", endpoint, response.status_code)
+        logger.warning("获取工作台模型列表失败 base_url=%s status=%s", safe_endpoint, response.status_code)
         if response.status_code in {401, 403}:
             raise ValidationError(
                 f"获取模型列表失败：鉴权失败（HTTP {response.status_code}），请检查 API Key"
@@ -233,6 +328,25 @@ def _fetch_primary(client: httpx.Client, endpoint: str, headers: dict[str, str])
     return _primary_entries(payload)
 
 
+def _management_details_url(endpoint: str) -> str:
+    """保留 Base URL 的反向代理前缀，只把 OpenAI ``/v1`` 段换成管理接口。"""
+    parsed = urlparse(endpoint)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/v1"):
+        prefix = path[:-3]
+    elif "/v1/" in path:
+        prefix = path.split("/v1/", 1)[0]
+    else:
+        prefix = path
+    prefix = prefix.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{prefix}/api/models/details"
+
+
+def _single_model_url(endpoint: str, model_id: str) -> str:
+    # 部分网关用 provider/model 作为 ID，斜杠应保留在路径中而不是编码成 %2F。
+    return f"{endpoint}/models/{quote(model_id, safe='/:@-._~')}"
+
+
 def fetch_workspace_models(base_url: str, *, api_key: str = "") -> list[dict[str, Any]]:
     """拉取端点模型列表并解析上下文长度、输出上限与图片输入元数据。"""
     endpoint = base_url.rstrip("/")
@@ -240,17 +354,22 @@ def fetch_workspace_models(base_url: str, *, api_key: str = "") -> list[dict[str
         raise ValidationError("请填写 Base URL，或先在运行配置中设置公共 Base URL")
     key = str(api_key or "").strip()
     headers = _headers(key)
+    deadline = _monotonic() + TOTAL_DEADLINE_SECONDS
     with httpx.Client(timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=True) as client:
-        primary = _fetch_primary(client, endpoint, headers)
+        primary = _fetch_primary(
+            client, endpoint, headers, timeout=_remaining_timeout(deadline) or FETCH_TIMEOUT_SECONDS
+        )
         entries = [_ModelEntry(id=identifier) for identifier, _ in primary]
         for model, (_, source) in zip(entries, primary, strict=True):
             model.apply_metadata(source, source_name="models")
 
         if entries and any(model.context_window == 0 or model.supports_vision is None for model in entries):
-            parsed = urlparse(endpoint)
-            origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else endpoint
             details_payload = _optional_json(
-                client, f"{origin}/api/models/details", headers, label="details"
+                client,
+                _management_details_url(endpoint),
+                headers,
+                label="details",
+                deadline=deadline,
             )
             if details_payload is not None:
                 details = _detail_entries(details_payload)
@@ -259,14 +378,28 @@ def fetch_workspace_models(base_url: str, *, api_key: str = "") -> list[dict[str
                     if detail is not None:
                         model.apply_metadata(detail, source_name="details")
 
-        for model in entries:
-            if model.context_window:
-                continue
+        missing_context = [model for model in entries if not model.context_window]
+        for index, model in enumerate(missing_context):
+            if index >= MAX_SINGLE_MODEL_FALLBACKS:
+                logger.warning(
+                    "模型元数据单模型兜底查询达到上限 limit=%d remaining=%d",
+                    MAX_SINGLE_MODEL_FALLBACKS,
+                    len(missing_context) - index,
+                )
+                break
+            if _remaining_timeout(deadline) <= 0:
+                logger.warning(
+                    "模型元数据兜底查询达到总时限 deadline_seconds=%s remaining=%d",
+                    TOTAL_DEADLINE_SECONDS,
+                    len(missing_context) - index,
+                )
+                break
             payload = _optional_json(
                 client,
-                f"{endpoint}/models/{quote(model.id, safe='')}",
+                _single_model_url(endpoint, model.id),
                 headers,
                 label="model",
+                deadline=deadline,
             )
             if payload is None:
                 continue

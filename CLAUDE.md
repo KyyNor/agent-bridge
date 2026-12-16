@@ -366,10 +366,14 @@ DSH 专属语义（`dsh/`）：
   单次输出上限、图片输入。升级前的旧行按模型展开全局上限和原图片开关，首次保存写入目录。
   旧 API 可读取兼容字段，不能用旧全局上限覆盖已分开的逐模型值。编辑令牌覆盖完整目录和全局默认模型。
   模型列表通过管理接口 `POST /api/v1/agent-workspace/runtime-config/models`（别名 `/api/v1/dsh/runtime-config/models`）
-  从 OpenAI 兼容端点自动获取；临时 `api_key` 只用于本次请求，不持久化、不写日志或异常。
+  从 OpenAI 兼容端点自动获取；临时 `api_key` 只用于本次请求，不持久化、不写日志或异常；
+  Base URL 拒绝凭据/查询串/片段，日志仅记录 scheme+host+path。
   上下文依次解析 `context_window` / `context_length` / `max_input_tokens` / `max_model_len`，
-  缺失时兜底 `/api/models/details`、`/models/{id}`，均无则 0；图片输入从 `modalities.input` 等推断，
-  拿不到不设置。前端不再手工添加模型或编辑上下文，仅编辑单次输出上限与图片输入。
+  缺失时兜底管理接口 `/api/models/details`（保留路径前缀）与单模型 `/models/{id}`（保留斜杠，
+  仅接受匹配 ID 或无 ID 响应）；兜底受 30s 总预算与 20 次单模型查询上限约束，均无则 0；
+  图片输入只解析输入侧模态（`->` 左侧），拿不到不设置。省略 `base_url` 沿用已保存配置
+  （缺省回落公共配置），显式空串直接回落公共配置；响应回显 `base_url` 与 `base_url_source`。
+  前端不再手工添加模型或编辑上下文，仅编辑单次输出上限与图片输入。
 - DSH 与 Pi 共用 `WorkspaceModel` 和逐模型声明。上限为 0 省略该键，不能改用 DSH
   `defaultContextWindow`，因为同名内置模型会抢先匹配。上限须为整数；
   `model_declaration` 对非零窗口应用最小兼容窗口抬升（见上），0 不声明。

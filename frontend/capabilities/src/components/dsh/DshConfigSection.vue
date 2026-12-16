@@ -4,7 +4,14 @@ import { Trash2 } from '@lucide/vue'
 import { api } from '../../api/client'
 import type { AccessGroup, DshGroupConfig, DshRuntimeConfig, PiVersions, WorkspaceModelConfig } from '../../api/types'
 import { formatLocalDatetime } from '../../lib/time'
-import { configsFromFetchedModels, modelConfigFor, validateWorkspaceModels } from '../../lib/workspaceModelConfig'
+import {
+  configsFromFetchedModels,
+  modelConfigFor,
+  workspaceModelFetchMessage,
+  workspaceModelFetchPayload,
+  workspaceModelListError,
+  workspaceRuntimeFormFromConfig,
+} from '../../lib/workspaceModelConfig'
 import { Card, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
@@ -21,13 +28,9 @@ function newRow(id = '') {
 }
 
 function runtimeConfigForm(config?: DshRuntimeConfig) {
-  const models = config?.model_configs ?? []
+  const { models, ...fields } = workspaceRuntimeFormFromConfig(config)
   return {
-    web_command: config?.web_command ?? '',
-    pi_web_command: config?.pi_web_command ?? '',
-    idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
-    base_url: config?.base_url ?? '',
-    default_model: config?.default_model ?? '',
+    ...fields,
     rows: models.map(({ id }) => newRow(id)),
     settings: new Map(models.map(model => [model.id, model])),
   }
@@ -71,14 +74,12 @@ const modelRows = computed(() =>
   runtimeForm.value.rows.map(row => ({ ...row, config: modelConfigFor(row.id, runtimeForm.value.settings) })),
 )
 const modelIds = computed(() => [...new Set(modelRows.value.map(row => row.config.id).filter(Boolean))])
-const modelListError = computed(() => {
-  const validation = validateWorkspaceModels(modelRows.value.map(row => row.config), runtimeForm.value.default_model)
-  if (validation) return validation
-  const removed = new Set(modelOptions.value.filter(id => !modelIds.value.includes(id)))
-  const groups = groupConfigs.value.filter(group => removed.has(group.default_model))
-  return groups.length ? '请先更改这些小组的默认模型：' +
-    groups.map(group => `${group.group_key}（${group.default_model}）`).join('、') : ''
-})
+const modelListError = computed(() => workspaceModelListError(
+  modelRows.value.map(row => row.config),
+  runtimeForm.value.default_model,
+  modelOptions.value,
+  groupConfigs.value,
+))
 const defaultModelValid = computed(
   () => !groupForm.value.default_model || modelOptions.value.includes(groupForm.value.default_model),
 )
@@ -137,14 +138,13 @@ async function fetchModelsFromEndpoint() {
   modelFetchError.value = ''
   modelFetchMessage.value = ''
   try {
-    const result = await api.fetchDshRuntimeModels({
-      base_url: runtimeForm.value.base_url.trim(),
-      api_key: modelFetchApiKey.value.trim() || undefined,
-    })
+    const result = await api.fetchDshRuntimeModels(
+      workspaceModelFetchPayload(runtimeForm.value.base_url, modelFetchApiKey.value),
+    )
     runtimeForm.value.settings = configsFromFetchedModels(result.models, runtimeForm.value.settings)
     runtimeForm.value.rows = result.models.map(model => newRow(model.id))
     modelFetchApiKey.value = ''
-    modelFetchMessage.value = `已从端点获取 ${result.models.length} 个模型`
+    modelFetchMessage.value = workspaceModelFetchMessage(result)
   } catch (e: any) {
     modelFetchError.value = e.message || '获取模型列表失败'
   } finally {
@@ -307,7 +307,7 @@ async function saveGroupConfig() {
             </div>
           </div>
           <p class="text-xs text-muted-foreground">
-            拉取用 API Key 仅用于本次请求，不保存、不写入日志；留空时不携带 Authorization。上下文长度仅展示，每个模型只可编辑单次输出上限与图片输入。
+            拉取使用上方表单的 Base URL；留空时使用公共模型配置的 Base URL，结果会显示实际使用的地址与来源。拉取用 API Key 仅用于本次请求，不保存、不写入日志；留空时不携带 Authorization。上下文长度仅展示，每个模型只可编辑单次输出上限与图片输入。
           </p>
           <div v-if="modelFetchError" role="alert" class="text-xs text-destructive">{{ modelFetchError }}</div>
           <div v-else-if="modelFetchMessage" class="text-xs text-success">{{ modelFetchMessage }}</div>

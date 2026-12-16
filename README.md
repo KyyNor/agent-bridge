@@ -182,10 +182,15 @@ linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链�
   `GET {base_url}/models` 自动拉取，不再手工添加或手填上下文长度；每个模型只可编辑
   单次输出上限和图片输入。调用的管理接口为 `POST /api/v1/agent-workspace/runtime-config/models`
   （`/api/v1/dsh/runtime-config/models` 为等价别名），请求可临时提供本次拉取用
-  `api_key`，只用于该次请求，不保存、不写日志。上下文长度按
+  `api_key`，只用于该次请求，不保存、不写日志。Base URL 不允许携带凭据、查询串或片段，
+  日志也不记录这些内容。上下文长度按
   `context_window` / `context_length` / `max_input_tokens` / `max_model_len` 第一个正整数解析，
-  缺失时依次尝试管理接口 `/api/models/details` 与单模型 `/models/{id}`，仍拿不到则为 0
-  （不声明，交回 DSH/Pi 内置目录）；图片输入可从 `modalities.input` 自动判断，拿不到时保留原设置。
+  缺失时依次尝试管理接口 `/api/models/details`（保留 Base URL 的路径前缀）与单模型
+  `/models/{id}`（保留 `provider/model` 中的斜杠，并校验返回 ID 匹配），兜底查询受 30 秒
+  总时限与 20 次单模型请求上限约束，仍拿不到则为 0（不声明，交回 DSH/Pi 内置目录）；
+  图片输入从输入模态（`modalities.input` 或 `text->image` 的箭头左侧）自动判断，拿不到时保留原设置。
+  表单清空 Base URL 时显式回落到公共模型配置的 Base URL，拉取结果会回显实际地址与来源；
+  请求省略 Base URL 时则沿用已保存的运行配置。
   同一配置页还可设置启动命令模板（默认 `dsh web {patch} --host 127.0.0.1 --port {port} --no-open`）和空闲
   回收阈值（分钟，默认 720 = 12 小时；升级不会覆盖已显式保存的值）。`base_url`
   留空时回落为系统「公共模型配置」的 Base URL；`--no-open` 关闭 DSH 的浏览器

@@ -25,7 +25,7 @@ from agent_bridge.agent_workspace.pi_versions import (
 from agent_bridge.core.domain import ValidationError, require_admin_user
 from agent_bridge.core.editing import attach_edit_token, require_edit_token
 from agent_bridge.core.timeutil import utc_iso
-from agent_bridge.dsh.model_fetch import fetch_workspace_models
+from agent_bridge.dsh.model_fetch import fetch_workspace_models, redact_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,10 @@ def normalize_base_url(value: str) -> str:
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValidationError("Base URL 必须是 http 或 https 的完整地址")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValidationError("Base URL 不能包含用户名或密码，鉴权请使用 API Key")
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValidationError("Base URL 不能包含查询参数或片段")
     return cleaned
 
 
@@ -296,26 +300,46 @@ class DshConfigService:
         self,
         actor: str,
         *,
-        base_url: str = "",
+        base_url: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, Any]:
         """从 OpenAI 兼容端点拉取模型列表，并解析上下文与图片元数据。
 
+        ``base_url`` 为 ``None`` 表示请求未携带，沿用已保存的公共接入（缺省
+        回落公共模型配置）；空字符串表示表单已清空，直接回落到公共模型配置。
         ``api_key`` 只用于本次拉取，不持久化、不写日志或异常信息。
         """
         require_admin_user(actor, self.admins)
-        supplied = normalize_base_url(base_url)
-        endpoint = supplied or normalize_base_url(str(self._resolve_runtime_config().get("base_url") or ""))
-        if not endpoint:
-            raise ValidationError("尚未配置 Base URL，请填写 Base URL 或先配置 Agent 工作台公共模型接入")
+        if base_url is None:
+            runtime = self._resolve_runtime_config()
+            endpoint = normalize_base_url(str(runtime.get("base_url") or ""))
+            source = "saved" if runtime.get("base_url_source") == "global" else "public_model_config"
+            if not endpoint:
+                raise ValidationError("尚未配置 Base URL，请填写 Base URL 或先配置 Agent 工作台公共模型接入")
+        else:
+            supplied = normalize_base_url(base_url)
+            if supplied:
+                endpoint = supplied
+                source = "form"
+            else:
+                endpoint = normalize_base_url(self._public_config_base_url())
+                source = "public_model_config"
+                if not endpoint:
+                    raise ValidationError("表单 Base URL 为空，且公共模型配置尚未设置 Base URL")
         key = str(api_key or "").strip()
         if len(key) > 4096:
             raise ValidationError("API Key 过长")
         if "\n" in key or "\r" in key:
             raise ValidationError("API Key 格式不正确")
         models = fetch_workspace_models(endpoint, api_key=key)
-        logger.info("工作台模型列表获取完成 base_url=%s count=%d actor=%s", endpoint, len(models), actor)
-        return {"base_url": endpoint, "models": models}
+        logger.info(
+            "工作台模型列表获取完成 base_url=%s source=%s count=%d actor=%s",
+            redact_base_url(endpoint),
+            source,
+            len(models),
+            actor,
+        )
+        return {"base_url": endpoint, "base_url_source": source, "models": models}
 
     def save_runtime_config(
         self,
