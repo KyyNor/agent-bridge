@@ -4,6 +4,7 @@ import math
 
 import pytest
 
+from agent_bridge.agent_workspace.models import workspace_model
 from agent_bridge.agent_workspace.compaction import compaction_reserve
 from agent_bridge.agent_workspace.pi_injection import build_settings_payload
 from agent_bridge.core.domain import ValidationError
@@ -55,7 +56,7 @@ def profile_entries():
 def test_dsh_budget_in_live_preset_preserves_plugins_and_tags(window, output):
     entries = profile_entries()
     original = dump_entry_list(entries)
-    patches = build_compaction_overlay(entries, models=['m'], context_window=window, max_tokens=output)
+    patches = build_compaction_overlay(entries, models=[workspace_model('m', context_window=window, max_tokens=output)])
     assert [p['id'] for p in patches] == ['preset-standard']
     config = patches[0]['config']
     assert config['plugins'][0] == entries[1]['config']['plugins'][0]
@@ -71,7 +72,7 @@ def test_dsh_budget_in_live_preset_preserves_plugins_and_tags(window, output):
 
 
 def test_dsh_output_larger_than_budget_uses_upstream_guard(caplog):
-    patches = build_compaction_overlay(profile_entries(), models=['m'], context_window=200_000, max_tokens=64_000)
+    patches = build_compaction_overlay(profile_entries(), models=[workspace_model('m', context_window=200_000, max_tokens=64_000)])
     policy = patches[0]['config']['plugins'][1]['config'][0]['config']['modelPolicies'][1]
     assert policy['headroomTokens'] == 0
     assert min(200_000 * policy['thresholdRatio'], 200_000 - 64_000) == 136_000
@@ -82,15 +83,15 @@ def test_dsh_acp_root_and_disabled_presets():
     entries = profile_entries()
     entries[0].pop('disabled')
     entries[1]['disabled'] = True
-    patches = build_compaction_overlay(entries, models=['m'], context_window=200_000, max_tokens=32_768)
+    patches = build_compaction_overlay(entries, models=[workspace_model('m', context_window=200_000, max_tokens=32_768)])
     assert [p['id'] for p in patches] == ['compaction-basic']
     assert patches[0]['config']['modelPolicies'][0]['headroomTokens'] == 2232
     with pytest.raises(ValidationError, match='没有可用压缩器'):
-        build_compaction_overlay([], models=['m'], context_window=200_000, max_tokens=0)
+        build_compaction_overlay([], models=[workspace_model('m', context_window=200_000, max_tokens=0)])
 
 
 def test_zero_window_leaves_dsh_upstream_policy():
-    assert build_compaction_overlay([], models=['m'], context_window=0, max_tokens=0) == []
+    assert build_compaction_overlay([], models=[workspace_model('m', context_window=0, max_tokens=0)]) == []
 
 
 def test_dsh_tui_compaction_applies_to_runtime_presets_and_preserves_user_overrides():
@@ -118,7 +119,7 @@ def test_dsh_tui_compaction_applies_to_runtime_presets_and_preserves_user_overri
     entries.append(declared)
     original = deepcopy(entries)
 
-    patches = build_compaction_overlay(entries, models=['m'], context_window=200_000, max_tokens=32_768)
+    patches = build_compaction_overlay(entries, models=[workspace_model('m', context_window=200_000, max_tokens=32_768)])
     assert any(patch.get('id') == declared['id'] for patch in patches)
     tui_rows = [row for patch in patches for row in patch.get('insert', [])]
     assert {row['config']['preset'] for row in tui_rows} == {'standard', 'minimal', 'cordis', 'liangshen'}
@@ -140,7 +141,7 @@ def test_pi_managed_models_keep_other_settings_and_clear_stale_reserve():
         'agent-bridge/removed': {'reserveTokens': 9999},
     }}}
     original = deepcopy(existing)
-    payload = build_settings_payload(existing, default_model='m', models=['m', 'n'], context_window=200_000)
+    payload = build_settings_payload(existing, default_model='m', models=[workspace_model('m', context_window=200_000), workspace_model('n', context_window=200_000)])
     overrides = payload['compaction']['modelOverrides']
     assert overrides['agent-bridge/m'] == {'reserveTokens': 35_000, 'keepRecentTokens': 8000}
     assert overrides['agent-bridge/n'] == {'reserveTokens': 35_000}
@@ -148,7 +149,7 @@ def test_pi_managed_models_keep_other_settings_and_clear_stale_reserve():
     assert 'agent-bridge/removed' not in overrides
     assert payload['compaction']['keepRecentTokens'] == 12_000
     assert existing == original
-    cleared = build_settings_payload(payload, default_model='m', models=['m'], context_window=0)
+    cleared = build_settings_payload(payload, default_model='m', models=[workspace_model('m')])
     assert cleared['compaction']['modelOverrides']['agent-bridge/m'] == {'keepRecentTokens': 8000}
     assert 'agent-bridge/n' not in cleared['compaction']['modelOverrides']
 
@@ -162,8 +163,8 @@ def test_resolver_merges_profile_once_and_fails_closed_on_dump_error(tmp_path):
         return profile_entries()
 
     kwargs = dict(dsh_home=tmp_path, dsh_binary='dsh', profile='web', base_url='http://model/v1',
-                  models=['m'], default_model='m', env={}, cwd=tmp_path, identity=None,
-                  context_window=200_000, max_tokens=32_768)
+                  models=[workspace_model('m', context_window=200_000, max_tokens=32_768)],
+                  default_model='m', env={}, cwd=tmp_path, identity=None)
     overlay = resolve_model_overlay(**kwargs, config_reader=reader)
     assert len(calls) == 1
     assert {e['id'] for e in overlay} == {'llm-pi-ai', 'agent-default-model', 'preset-standard'}

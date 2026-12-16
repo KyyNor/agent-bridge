@@ -6,6 +6,8 @@ import json
 import logging
 from typing import Any
 
+from agent_bridge.agent_workspace.models import WorkspaceModel
+from agent_bridge.core.domain import ValidationError
 from agent_bridge.core.timeutil import utc_iso
 
 logger = logging.getLogger(__name__)
@@ -103,7 +105,8 @@ class DshConfigRepository:
             row = conn.execute(
                 """
                 SELECT web_command, pi_web_command, idle_timeout_minutes, base_url,
-                       available_models_json, model_vision_json, context_window, max_tokens, updated_at
+                       available_models_json, model_vision_json, context_window, max_tokens,
+                       model_configs_json, default_model, updated_at
                 FROM dsh_runtime_config WHERE id = 1
                 """
             ).fetchone()
@@ -117,11 +120,20 @@ class DshConfigRepository:
                 "model_vision": {},
                 "context_window": 0,
                 "max_tokens": 0,
+                "model_configs": None,
+                "default_model": "",
                 "updated_at": None,
             }
         config = dict(row)
         config["available_models"] = _decode_models(config.pop("available_models_json", None))
         config["model_vision"] = _decode_model_vision(config.pop("model_vision_json"))
+        raw_models = config.pop("model_configs_json")
+        try:
+            config["model_configs"] = json.loads(raw_models) if raw_models is not None else None
+        except ValueError as exc:
+            raise ValidationError("无法读取已保存的工作台模型配置") from exc
+        if raw_models is not None and not isinstance(config["model_configs"], list):
+            raise ValidationError("已保存的工作台模型配置不是列表")
         return config
 
     def save_runtime_config(
@@ -135,6 +147,8 @@ class DshConfigRepository:
         pi_web_command: str | None = None,
         context_window: int = 0,
         max_tokens: int = 0,
+        model_configs: list[WorkspaceModel] | None = None,
+        default_model: str = "",
     ) -> dict[str, Any]:
         updated_at = utc_iso()
         with self._connect() as conn:
@@ -142,9 +156,10 @@ class DshConfigRepository:
                 """
                 INSERT INTO dsh_runtime_config (
                   id, web_command, pi_web_command, idle_timeout_minutes, base_url,
-                  available_models_json, model_vision_json, context_window, max_tokens, updated_at
+                  available_models_json, model_vision_json, context_window, max_tokens,
+                  model_configs_json, default_model, updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
@@ -154,6 +169,8 @@ class DshConfigRepository:
                   model_vision_json = excluded.model_vision_json,
                   context_window = excluded.context_window,
                   max_tokens = excluded.max_tokens,
+                  model_configs_json = excluded.model_configs_json,
+                  default_model = excluded.default_model,
                   updated_at = excluded.updated_at
                 """,
                 (
@@ -165,6 +182,8 @@ class DshConfigRepository:
                     json.dumps(model_vision, ensure_ascii=False, sort_keys=True),
                     context_window,
                     max_tokens,
+                    json.dumps(model_configs, ensure_ascii=False) if model_configs is not None else None,
+                    default_model,
                     updated_at,
                 ),
             )

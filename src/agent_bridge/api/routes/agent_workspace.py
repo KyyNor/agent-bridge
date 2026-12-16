@@ -127,6 +127,11 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             pi_web_command=payload.pi_web_command,
             idle_timeout_minutes=payload.idle_timeout_minutes,
             base_url=payload.base_url,
+            model_configs=(
+                [model.model_dump(exclude_unset=True) for model in payload.model_configs]
+                if payload.model_configs is not None else None
+            ),
+            default_model=payload.default_model,
             available_models=payload.available_models,
             model_vision=payload.model_vision,
             context_window=payload.context_window,

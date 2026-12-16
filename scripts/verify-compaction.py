@@ -17,26 +17,36 @@ import subprocess
 import tempfile
 import time
 
+from agent_bridge.agent_workspace.compaction import compaction_reserve
+from agent_bridge.agent_workspace.models import workspace_model
 from agent_bridge.agent_workspace.pi_injection import build_settings_payload
 from agent_bridge.agent_workspace.terminal_adapter import TUI_PLUGIN_LIST
 from agent_bridge.dsh.compaction import build_compaction_overlay
-from agent_bridge.dsh.injection import dump_entry_list, load_entry_list
+from agent_bridge.dsh.injection import MANAGED_API_KEY_ENV, build_model_overlay, dump_entry_list, load_entry_list
 from agent_bridge.dsh.plugins import ensure_build_blocks, parse_plugin_list
 
 
-TUI_PRESET_PROBE = '''
+DSH_PROBE = '''
 import { renameSync, writeFileSync } from 'node:fs';
-export const inject = ['agentPresets'];
-export function apply(ctx, { resultPath }) {
+export const inject = ['agentDefaultModel', 'llm'];
+export function apply(ctx, { resultPath, checkPresets }) {
+  let busy = false;
   const check = setInterval(async () => {
+    if (busy) return;
+    busy = true;
     try {
-      const registry = ctx.get('agentPresets');
-      const ids = ['standard', 'ptc', 'minimal', 'cordis', 'liangshen'];
-      const documents = await Promise.all(ids.map(id => registry.readDocument(id)));
-      writeFileSync(resultPath + '.tmp', JSON.stringify(documents));
+      const defaultModel = ctx.get('agentDefaultModel').currentSelection();
+      const llm = ctx.get('llm');
+      const models = await Promise.all(['verify-text', 'verify-vision'].map(
+        id => llm.resolveModelInfo('agent-bridge', id)));
+      const registry = checkPresets ? ctx.get('agentPresets') : null;
+      const ids = checkPresets ? ['standard', 'ptc', 'minimal', 'cordis', 'liangshen'] : [];
+      const presets = await Promise.all(ids.map(id => registry.readDocument(id)));
+      writeFileSync(resultPath + '.tmp', JSON.stringify({ defaultModel, models, presets }));
       renameSync(resultPath + '.tmp', resultPath);
       clearInterval(check);
-    } catch { /* Wait for TUI to register its presets. */ }
+    } catch { /* Wait for provider and presets to register. */ }
+    finally { busy = false; }
   }, 150);
   ctx.effect(() => () => clearInterval(check));
 }
@@ -56,12 +66,25 @@ def compressors(entries):
             yield from compressors(config.get('plugins', []))
 
 
-def verify_budget(config, window, output):
-    policy = next(p for p in config['modelPolicies'] if p['provider'] == 'agent-bridge' and p['model'] == 'verify-model')
-    assert window - output - policy['headroomTokens'] == window - max(35_000, window * 15 // 100)
+MODELS = [
+    workspace_model('verify-text', context_window=200_000, max_tokens=32_768, supports_vision=False),
+    workspace_model('verify-vision', context_window=1_000_000, max_tokens=65_536, supports_vision=True),
+    workspace_model('verify-upstream'),
+]
 
 
-def read_tui_presets(command, *, env, root, result_path):
+def verify_budget(config):
+    policies = {p['model']: p for p in config['modelPolicies'] if p['provider'] == 'agent-bridge'}
+    assert set(policies) == {'verify-text', 'verify-vision'}
+    for model in MODELS:
+        window, output = model['context_window'], model['max_tokens']
+        if not window:
+            continue
+        policy = policies[model['id']]
+        assert window - output - policy['headroomTokens'] == window - compaction_reserve(window)
+
+
+def read_dsh_probe(command, *, env, root, result_path):
     import pty
 
     master, slave = pty.openpty()
@@ -81,7 +104,8 @@ def read_tui_presets(command, *, env, root, result_path):
                     tail = (tail + os.read(master, 65536))[-4000:]
                 except OSError:
                     break
-        raise RuntimeError(f'DSH TUI 未注册验证所需的 preset：{tail.decode(errors="replace")}')
+        # Web 横幅含临时登录 token，日志只汇报启动阶段，不输出进程原始内容。
+        raise RuntimeError(f'DSH 运行探针未就绪：exit={proc.poll()}，已读取 {len(tail)} 字节启动输出')
     finally:
         if proc is not None and proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -91,6 +115,32 @@ def read_tui_presets(command, *, env, root, result_path):
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
         os.close(master)
+
+
+def verify_dsh_runtime(command, *, env, root, entries, check_presets=False, profile_args=()):
+    probe = root / 'model-probe.mjs'
+    probe.write_text(DSH_PROBE)
+    result_path = root / 'model-probe.json'
+    result_path.unlink(missing_ok=True)
+    llm_config = next((entry.get('config') for entry in entries if entry.get('id') == 'llm-pi-ai'), None)
+    patches = build_model_overlay(
+        base_url='http://127.0.0.1:1/v1', models=MODELS, default_model='verify-vision', llm_config=llm_config,
+    )
+    patches += build_compaction_overlay(entries, models=MODELS)
+    patches.append({'insert': [{
+        'id': 'model-catalog-probe', 'name': str(probe),
+        'config': {'resultPath': str(result_path), 'checkPresets': check_presets},
+    }]})
+    patch = root / 'verify-runtime.patch.yml'
+    patch.write_text(dump_entry_list(patches))
+    data = read_dsh_probe([*command, '--patch', str(patch), *profile_args], env=env, root=root, result_path=result_path)
+    assert data['defaultModel'] == {'provider': 'agent-bridge', 'model': 'verify-vision'}
+    for expected, model in zip(MODELS[:2], data['models'], strict=True):
+        assert model['id'] == expected['id']
+        assert model['context']['contextWindow'] == expected['context_window']
+        assert model['defaultMaxTokens'] == expected['max_tokens']
+        assert ('image' in model['inputModalities']) == expected['supports_vision']
+    return data['presets']
 
 
 def verify_dsh_tui(dsh, root, env):
@@ -110,15 +160,9 @@ def verify_dsh_tui(dsh, root, env):
     }]}]))
     command += ['--patch', str(user_patch)]
     dump = subprocess.check_output([*command, '--dump-config'], env=env, text=True, timeout=30)
-    window, output = 200_000, 32_768
-    patches = build_compaction_overlay(load_entry_list(dump), models=['verify-model'], context_window=window, max_tokens=output)
-    probe = root / 'preset-probe.mjs'
-    probe.write_text(TUI_PRESET_PROBE)
-    result_path = root / 'preset-probe.json'
-    patches.append({'insert': [{'id': 'preset-probe', 'name': str(probe), 'config': {'resultPath': str(result_path)}}]})
-    patch = root / 'verify-tui.patch.yml'
-    patch.write_text(dump_entry_list(patches))
-    for document in read_tui_presets([*command, '--patch', str(patch)], env=env, root=root, result_path=result_path):
+    documents = verify_dsh_runtime(command, env=env, root=root, entries=load_entry_list(dump), check_presets=True)
+    print('DSH TUI: default model, token limits and image modalities PASS', flush=True)
+    for document in documents:
         entries = load_entry_list(document['content'])
         if document['agentPreset'] == 'liangshen':
             # TUI 通过 cordis-plugin-include 加载此 preset，覆盖项在 include 的 patches 中。
@@ -128,10 +172,10 @@ def verify_dsh_tui(dsh, root, env):
             configs = list(compressors(entries))
         assert configs, document['agentPreset']
         for config in configs:
-            verify_budget(config, window, output)
+            verify_budget(config)
             if document['agentPreset'] == 'standard':
                 assert config['auto'] is False
-        print(f'DSH tui/{document["agentPreset"]}: window={window}, PASS')
+        print(f'DSH tui/{document["agentPreset"]}: distinct model budgets PASS')
 
 
 def main():
@@ -144,7 +188,7 @@ def main():
         parser.error('需要本机 dsh')
     with tempfile.TemporaryDirectory(prefix='agent-bridge-compaction-') as directory:
         root = Path(directory)
-        env = {**os.environ, 'DSH_HOME': str(root)}
+        env = {**os.environ, 'DSH_HOME': str(root), MANAGED_API_KEY_ENV: 'local-probe-only', 'TERM': 'xterm-256color'}
         for name in ('sessions', 'storages', 'change-ledger', 'task-board'):
             (root / name).mkdir()
         for profile in ('web', 'acp'):
@@ -157,30 +201,42 @@ def main():
                     raise RuntimeError(f'DSH {profile} 配置合成失败，退出码 {result.returncode}')
                 return load_entry_list(result.stdout)
 
-            original = dump()
-            for window, output in ((200_000, 32_768), (1_000_000, 65_536)):
-                patches = build_compaction_overlay(original, models=['verify-model'], context_window=window, max_tokens=output)
-                patch = root / 'verify.patch.yml'
-                patch.write_text(dump_entry_list(patches))
-                effective = list(compressors(dump(patch)))
-                assert effective
-                for config in effective:
-                    verify_budget(config, window, output)
-                print(f'DSH {profile}: window={window}, active_compressors={len(effective)}, PASS')
+            entries = dump()
+            patches = build_compaction_overlay(entries, models=MODELS)
+            patch = root / 'verify.patch.yml'
+            patch.write_text(dump_entry_list(patches))
+            effective = list(compressors(dump(patch)))
+            assert effective
+            for config in effective:
+                verify_budget(config)
+            print(f'DSH {profile}: active_compressors={len(effective)}, distinct model budgets PASS', flush=True)
+            if profile == 'web':
+                verify_dsh_runtime(
+                    [dsh, '--profile', profile],
+                    env=env, root=root, entries=entries,
+                    profile_args=('--no-open', '--host', '127.0.0.1', '--port', '0'),
+                )
+                print('DSH Web: default model, token limits and image modalities PASS', flush=True)
         if args.with_tui:
             verify_dsh_tui(dsh, root, env)
-        for window in (200_000, 1_000_000):
-            settings = build_settings_payload({}, default_model='verify-model', models=['verify-model'], context_window=window)
-            javascript = '''
+        settings = build_settings_payload({}, default_model='verify-vision', models=MODELS)
+        javascript = '''
 import {SettingsManager} from SETTINGS;
 import {shouldCompact} from COMPACTION;
-const [payload, window] = JSON.parse(process.argv[1]);
-const settings = SettingsManager.inMemory(payload).getCompactionSettings({provider:'agent-bridge',id:'verify-model'});
+const [payload, modelId, window, expected] = JSON.parse(process.argv[1]);
+const settings = SettingsManager.inMemory(payload).getCompactionSettings({provider:'agent-bridge',id:modelId});
 const boundary = window - settings.reserveTokens;
-if (shouldCompact(boundary,window,settings) || !shouldCompact(boundary+1,window,settings)) throw Error('错误的压缩边界');
-console.log(`Pi: window=${window}, reserve=${settings.reserveTokens}, PASS`);
+if (settings.reserveTokens !== expected || shouldCompact(boundary,window,settings) ||
+    !shouldCompact(boundary+1,window,settings)) throw Error('错误的压缩边界');
+console.log(`Pi: model=${modelId}, window=${window}, reserve=${settings.reserveTokens}, PASS`);
 '''.replace('SETTINGS', json.dumps((args.pi_root / 'dist/core/settings-manager.js').resolve().as_uri())).replace('COMPACTION', json.dumps((args.pi_root / 'dist/core/compaction/compaction.js').resolve().as_uri()))
-            subprocess.run(['node', '--input-type=module', '-e', javascript, json.dumps([settings, window])], check=True, timeout=30)
+        for model in MODELS:
+            window = model['context_window']
+            if window:
+                subprocess.run(['node', '--input-type=module', '-e', javascript,
+                                json.dumps([settings, model['id'], window, compaction_reserve(window)])],
+                               check=True, timeout=30)
+
 
 
 if __name__ == '__main__':

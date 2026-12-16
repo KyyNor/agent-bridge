@@ -312,7 +312,7 @@ Node ≥ 22.19；其内置终端依赖 node-pty，0.12.2 自带 linux-x64/arm64 
 - **就绪探测必须带凭据**：`PI_WEB_PASSWORD` 启用后 `/api/home` 需认证，无凭据探测恒
   401，启动会一直等到超时。由 `adapter.probe_auth` 用状态文件里的密码构造 Basic 头
   （用户名固定 `pi`）；该请求不触碰 `/api/web-auth`，因此不计入登录限流。
-- **组级默认模型必须成对写入** `defaultProvider` + `defaultModel`：pi 解析默认模型
+- **解析后的默认模型必须成对写入** `defaultProvider` + `defaultModel`：pi 解析默认模型
   需要两者配对，只写 `defaultModel` 会回落到用户上一次的 provider 而找不到该模型。
 - **无 WebSocket**：聊天流式全部走 SSE；**不支持 basePath**，只能走与 DSH 相同的
   「剥前缀 + 根路径认领」形态。
@@ -359,26 +359,16 @@ DSH 专属语义（`dsh/`）：
   输出上限超过预算时保留上游提前压缩保护并警告，不改用户输出配置。
   DSH dump 失败或压缩器缺失时，显式窗口拒绝启动，不能声称托管预算已生效。
   配置下次启动生效，原生手动压缩模式与 Pi 项目级覆盖仍遵循上游语义。
-- **上下文长度与输出上限按模型逐条声明**（`dsh_runtime_config.context_window` 与
-  `max_tokens`，0 = 不声明）：公共模型接入各带一个全局值，对 `available_models`
-  里的每个模型写成 `contextWindow` / `maxTokens`，DSH（`llm-pi-ai`）与 Pi
-  （`models.json`）同时生效。**上下文长度必须逐模型写，不能用 DSH 的
-  `defaultContextWindow`**：DSH 解析顺序是
-  `entry.contextWindow ?? base?.contextWindow ?? request.defaultContextWindow`，
-  `base` 是内置目录的同名模型，`deepseek-flash` 这类 shipped 模型名会被内置值抢先；
-  Pi 的 `models.json` 也没有 provider 级默认值。取值受两个上游共同约束——
-  DSH zod 为 `z.number().step(1).min(1)`，Pi 为正数且在 provider 合成期对 `<= 0`
-  直接抛错（且 Pi 是**整份 models.json 校验失败、连用户自有 provider 一起丢失**），
-  故配置层统一按正整数校验（`normalize_token_limit`，两个字段共用口径），
-  非整数只会被 Pi 接受而被 DSH 拒绝。未配置（0）时**不写该键**，注入产物与未接入
-  该字段前完全一致（上下文回落 DSH 262144 / Pi 128000，输出上限回落
-  DSH 32768 / Pi 16384）。两个字段各自独立，且沿用 `pi_web_command` 的
-  「未携带保留、显式 0 清空」语义。
-- **图片输入按模型 ID 配置**。全局工作台配置的 `model_vision` 保存到
-  `dsh_runtime_config.model_vision_json`。DSH 和 Pi 在 Web 与终端启动时分别往
-  托管 YAML patch 与 `models.json` 写每模型 `input`。`true` 声明文本和图片，
-  `false` 声明纯文本，未设置的模型省略 `input`。旧客户端省略该字段时保留仍在
-  可用模型列表内的设置。所有新 ID 缺省关闭。该字段参与编辑快照，保存后下次启动生效。
+- **模型目录按 ID 保存**。`dsh_runtime_config.model_configs_json` 保存模型 ID、上下文长度、
+  单次输出上限、图片输入。升级前的旧行按模型展开全局上限和原图片开关，首次保存写入目录。
+  旧 API 可读取兼容字段，不能用旧全局上限覆盖已分开的逐模型值。编辑令牌覆盖完整目录和全局默认模型。
+- DSH 与 Pi 共用 `WorkspaceModel` 和逐模型声明。上限为 0 省略该键，不能改用 DSH
+  `defaultContextWindow`，因为同名内置模型会抢先匹配。上限须为整数，窗口非零须大于 35000。
+  图片输入只用于工作台，`true` 写文本和图片，`false` 写纯文本，未设置的旧模型省略 `input`。
+  新模型默认关闭图片。缺省字段不改该模型的已保存值。
+- 工作台下次启动时用小组默认模型，未配置则用全局默认，两者均不设置则由 Agent 决定。
+  保存全局与小组配置在同一事务口径下检查模型引用。ACP 继续按显式模型、小组默认、
+  列表首项选择，不受工作台全局默认影响。
 - `dsh_group_configs`/`dsh_runtime_config` 分层迁移必须先回填再删列：早期版本的
   组级 `base_url`/`available_models_json` 由 `_backfill_dsh_public_llm_config`
   合并进全局行（只填全局为空的字段），否则升级会静默丢失已保存的模型接入。

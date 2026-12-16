@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from agent_bridge.agent_workspace.compaction import compaction_reserve
+from agent_bridge.agent_workspace.models import WorkspaceModel, workspace_model
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
     normalize_pi_web_command,
@@ -133,6 +134,69 @@ def normalize_max_tokens(value: int | None) -> int:
     return normalize_token_limit(value, label="最大输出 token 数")
 
 
+def _model_configs(
+    rows: list[dict[str, Any]], *, previous: list[WorkspaceModel] | None = None
+) -> list[WorkspaceModel]:
+    """载入目录，或按规范化 ID 将提交的行合并进正在编辑的目录。"""
+    if len(rows) > 200:
+        raise ValidationError("最多可配置 200 个工作台模型")
+    old = {item["id"]: item for item in previous or []}
+    result: list[WorkspaceModel] = []
+    seen: set[str] = set()
+    for row in rows:
+        raw_id = row.get("id") if isinstance(row, dict) else None
+        model_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not model_id or len(model_id) > 256 or model_id in seen:
+            raise ValidationError(f"模型 ID 不能为空、超过 256 字符或重复：{model_id!r}")
+        seen.add(model_id)
+        prior = old.get(model_id)
+        vision = row.get("supports_vision", prior["supports_vision"] if prior else None)
+        if vision is not None and not isinstance(vision, bool):
+            raise ValidationError(f"模型 {model_id!r} 的图片输入设置必须是布尔值")
+        if previous is not None and prior is None and vision is None:
+            vision = False
+        try:
+            window = normalize_context_window(row.get("context_window", prior["context_window"] if prior else 0))
+            output = normalize_max_tokens(row.get("max_tokens", prior["max_tokens"] if prior else 0))
+        except ValidationError as exc:
+            raise ValidationError(f"模型 {model_id!r}：{exc}") from exc
+        result.append(workspace_model(model_id, context_window=window, max_tokens=output, supports_vision=vision))
+    return result
+
+
+def _legacy_catalog(
+    current: dict[str, Any], models: list[str] | None, vision: dict[str, bool] | None,
+    context_window: int | None, max_tokens: int | None,
+) -> tuple[list[WorkspaceModel], int, int]:
+    """兼容旧接口的整表写入，拒绝用不同的全局数值覆盖逐模型配置。"""
+    ids = current["available_models"] if models is None else normalize_models(models)
+    if vision is not None and vision.keys() - set(ids):
+        raise ValidationError("支持图片的设置只能用于当前可用模型列表中的模型 ID")
+    if vision is not None and not all(isinstance(value, bool) for value in vision.values()):
+        raise ValidationError("图片输入设置必须是布尔值")
+    vision = current["model_vision"] if vision is None else vision
+    old = {item["id"]: item for item in current["model_configs"]}
+    for field, requested in (("context_window", context_window), ("max_tokens", max_tokens)):
+        if requested is not None and requested != current[field] and len({row[field] for row in old.values()}) > 1:
+            raise ValidationError("各模型的 token 参数已分别配置，请刷新页面后按模型编辑")
+    window = current["context_window"] if context_window is None else normalize_context_window(context_window)
+    output = current["max_tokens"] if max_tokens is None else normalize_max_tokens(max_tokens)
+    return _model_configs([
+        {
+            "id": model_id,
+            "context_window": old[model_id]["context_window"] if model_id in old and window == current["context_window"] else window,
+            "max_tokens": old[model_id]["max_tokens"] if model_id in old and output == current["max_tokens"] else output,
+            "supports_vision": vision.get(model_id, None if model_id in old else False),
+        }
+        for model_id in ids
+    ]), window, output
+
+
+def _legacy_limit(values: set[int], empty: int = 0) -> int:
+    # 旧读接口没有表达混合值的方式；0 保留无覆盖语义。
+    return next(iter(values)) if len(values) == 1 else (0 if values else empty)
+
+
 class DshConfigService:
     """DSH 配置的校验、脱敏与并发保护入口。"""
 
@@ -176,36 +240,32 @@ class DshConfigService:
         if self._access.repository.get_group(normalized_group) is None:
             raise ValidationError(f"小组 {normalized_group} 不存在，请先在小组权限页创建")
 
-        current = self._repo.get_group_config(normalized_group)
-        require_edit_token(
-            expected_edit_token,
-            self._group_config_snapshot(current),
-            resource_type="DSH 组配置",
-            resource_key=normalized_group,
-            actor=actor,
-        )
-
         resolved_linux_user = linux_user.strip() or normalized_group
         if not _LINUX_USER_PATTERN.fullmatch(resolved_linux_user):
             raise ValidationError(f"Linux 用户名不合法：{resolved_linux_user!r}")
 
         cleaned_default = default_model.strip()
-        available_models = self._resolve_runtime_config()["available_models"]
-        if cleaned_default and cleaned_default not in available_models:
-            raise ValidationError(
-                f"默认模型 {cleaned_default!r} 不在全局可用模型列表中，请先在运行配置里添加该模型"
-            )
         if clear_api_key and api_key and api_key.strip():
             raise ValidationError("不能同时设置和清除 API Key")
 
-        saved = self._repo.save_group_config(
-            group_key=normalized_group,
-            linux_user=resolved_linux_user,
-            default_model=cleaned_default,
-            api_key=api_key.strip() if api_key else None,
-            clear_api_key=clear_api_key,
-            updated_by=actor,
-        )
+        with self._store.transaction():
+            current = self._repo.get_group_config(normalized_group)
+            require_edit_token(
+                expected_edit_token, self._group_config_snapshot(current),
+                resource_type="DSH 组配置", resource_key=normalized_group, actor=actor,
+            )
+            if cleaned_default and cleaned_default not in self._resolve_runtime_config()["available_models"]:
+                raise ValidationError(
+                    f"默认模型 {cleaned_default!r} 不在全局可用模型列表中，请先在运行配置里添加该模型"
+                )
+            saved = self._repo.save_group_config(
+                group_key=normalized_group,
+                linux_user=resolved_linux_user,
+                default_model=cleaned_default,
+                api_key=api_key.strip() if api_key else None,
+                clear_api_key=clear_api_key,
+                updated_by=actor,
+            )
         logger.info(
             "DSH 组配置已保存 group=%s linux_user=%s default_model=%s api_key_set=%s actor=%s",
             normalized_group,
@@ -242,6 +302,8 @@ class DshConfigService:
         pi_web_command: str | None = None,
         context_window: int | None = None,
         max_tokens: int | None = None,
+        model_configs: list[dict[str, Any]] | None = None,
+        default_model: str | None = None,
         expected_edit_token: str | None = None,
     ) -> dict[str, Any]:
         require_admin_user(actor, self.admins)
@@ -264,28 +326,30 @@ class DshConfigService:
                 if pi_web_command is not None
                 else str(current.get("pi_web_command") or "") or normalize_pi_web_command("")
             )
-            # 上下文长度沿用同一条「未携带 / 显式清空」语义：旧客户端不认识该字段时
-            # 不能把管理员配置的窗口静默清掉，显式传 0 表示恢复为不声明。
-            cleaned_context_window = (
-                normalize_context_window(context_window)
-                if context_window is not None
-                else int(current.get("context_window") or 0)
-            )
-            cleaned_max_tokens = (
-                normalize_max_tokens(max_tokens)
-                if max_tokens is not None
-                else int(current.get("max_tokens") or 0)
-            )
-            cleaned_models = normalize_models(available_models)
-            if model_vision is not None and model_vision.keys() - set(cleaned_models):
-                raise ValidationError("支持图片的设置只能用于当前可用模型列表中的模型 ID")
-            vision = current["model_vision"] if model_vision is None else model_vision
-            existing_models = set(current["available_models"])
+            if model_configs is None:
+                catalog, empty_window, empty_output = _legacy_catalog(
+                    current, available_models, model_vision, context_window, max_tokens,
+                )
+            else:
+                if any(value is not None for value in (available_models, model_vision, context_window, max_tokens)):
+                    raise ValidationError("不能同时提交逐模型配置和旧版全局模型参数")
+                catalog = _model_configs(model_configs, previous=current["model_configs"])
+                empty_window = empty_output = 0
+            cleaned_models = [model["id"] for model in catalog]
             cleaned_vision = {
-                model: vision.get(model, False)
-                for model in cleaned_models
-                if model in vision or model not in existing_models
+                model["id"]: model["supports_vision"] for model in catalog if model["supports_vision"] is not None
             }
+            cleaned_default = current["default_model"] if default_model is None else default_model.strip()
+            if cleaned_default and cleaned_default not in cleaned_models:
+                raise ValidationError(f"全局默认模型 {cleaned_default!r} 不在可用列表，请先更改或清除默认模型")
+            removed = set(current["available_models"]) - set(cleaned_models)
+            if removed:
+                in_use = [
+                    f'{group["group_key"]}（{group["default_model"]}）'
+                    for group in self._repo.list_group_configs() if group["default_model"] in removed
+                ]
+                if in_use:
+                    raise ValidationError(f"请先更改这些小组的默认模型：{'、'.join(in_use)}")
             saved = self._repo.save_runtime_config(
                 web_command=cleaned_command,
                 pi_web_command=cleaned_pi_command,
@@ -293,8 +357,10 @@ class DshConfigService:
                 base_url=normalize_base_url(base_url),
                 available_models=cleaned_models,
                 model_vision=cleaned_vision,
-                context_window=cleaned_context_window,
-                max_tokens=cleaned_max_tokens,
+                context_window=_legacy_limit({row["context_window"] for row in catalog}, empty_window),
+                max_tokens=_legacy_limit({row["max_tokens"] for row in catalog}, empty_output),
+                model_configs=catalog,
+                default_model=cleaned_default,
             )
         resolved = self._resolve_runtime_config_from(saved)
         logger.info(
@@ -313,14 +379,13 @@ class DshConfigService:
         """汇总注入 DSH 进程的模型接入信息（公共接入 + 组级默认模型与密钥）。"""
         runtime = self._resolve_runtime_config()
         group = self._repo.get_group_config(group_key) or {}
+        group_default = str(group.get("default_model") or "")
         return {
             "base_url": runtime["base_url"],
             "base_url_source": runtime["base_url_source"],
-            "available_models": runtime["available_models"],
-            "model_vision": runtime["model_vision"],
-            "context_window": runtime["context_window"],
-            "max_tokens": runtime["max_tokens"],
-            "default_model": str(group.get("default_model") or ""),
+            "model_configs": runtime["model_configs"],
+            "default_model": group_default if group_default in runtime["available_models"] else runtime["default_model"],
+            "group_default_model": group_default,
             "api_key": str(group.get("api_key") or ""),
         }
 
@@ -353,6 +418,16 @@ class DshConfigService:
             resolved_base_url = self._public_config_base_url()
             source = "public_model_config" if resolved_base_url else ""
         pi_command = str(raw.get("pi_web_command") or "").strip() or DEFAULT_PI_WEB_COMMAND
+        catalog = raw.get("model_configs")
+        if catalog is None:
+            catalog = [
+                {
+                    "id": model_id, "context_window": raw.get("context_window"), "max_tokens": raw.get("max_tokens"),
+                    "supports_vision": raw["model_vision"].get(model_id),
+                }
+                for model_id in normalize_models(raw.get("available_models"))
+            ]
+        models = _model_configs(catalog)
         return {
             "web_command": command,
             "pi_web_command": pi_command,
@@ -360,10 +435,12 @@ class DshConfigService:
             "saved_base_url": base_url,
             "base_url": resolved_base_url,
             "base_url_source": source,
-            "available_models": normalize_models(raw.get("available_models") or []),
-            "model_vision": raw["model_vision"],
-            "context_window": normalize_context_window(raw.get("context_window")),
-            "max_tokens": normalize_max_tokens(raw.get("max_tokens")),
+            "available_models": [model["id"] for model in models],
+            "model_vision": {model["id"]: model["supports_vision"] for model in models if model["supports_vision"] is not None},
+            "context_window": _legacy_limit({row["context_window"] for row in models}, normalize_context_window(raw.get("context_window"))),
+            "max_tokens": _legacy_limit({row["max_tokens"] for row in models}, normalize_max_tokens(raw.get("max_tokens"))),
+            "model_configs": models,
+            "default_model": str(raw.get("default_model") or ""),
             "updated_at": raw.get("updated_at"),
         }
 
@@ -380,6 +457,8 @@ class DshConfigService:
             "model_vision": dict(config["model_vision"]),
             "context_window": int(config.get("context_window") or 0),
             "max_tokens": int(config.get("max_tokens") or 0),
+            "model_configs": config["model_configs"],
+            "default_model": config["default_model"],
             "updated_at": config.get("updated_at"),
         }
 
@@ -395,6 +474,8 @@ class DshConfigService:
             "model_vision": dict(config["model_vision"]),
             "context_window": int(config.get("context_window") or 0),
             "max_tokens": int(config.get("max_tokens") or 0),
+            "model_configs": config["model_configs"],
+            "default_model": config["default_model"],
         }
 
     @classmethod

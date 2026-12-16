@@ -616,6 +616,8 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
   model_vision_json TEXT NOT NULL DEFAULT '{}',
   context_window INTEGER NOT NULL DEFAULT 0,
   max_tokens INTEGER NOT NULL DEFAULT 0,
+  model_configs_json TEXT,
+  default_model TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS model_evaluation_runs (

@@ -223,3 +223,59 @@ def test_runtime_config_rejects_competing_model_vision_edits(client) -> None:
     assert sorted(response.status_code for response in results) == [200, 409]
     winner = next(response.json() for response in results if response.status_code == 200)
     assert client.get(path, headers=headers).json()["model_vision"] == winner["model_vision"]
+
+
+def test_workspace_models_round_trip_and_legacy_put_preserves_distinct_limits(client) -> None:
+    path = "/api/v1/agent-workspace/runtime-config"
+    headers = {"X-Agent-Bridge-User": "root"}
+    catalog = [
+        {"id": " fast ", "context_window": 128_000, "max_tokens": 16_384, "supports_vision": False},
+        {"id": "vision", "context_window": 400_000, "max_tokens": 32_768, "supports_vision": True},
+    ]
+    current = client.get(path, headers=headers).json()
+    base = {"idle_timeout_minutes": 120}
+    response = client.put(path, headers=headers, json={
+        **base, "model_configs": catalog, "default_model": "vision", "expected_edit_token": current["edit_token"],
+    })
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["model_configs"] == [{**catalog[0], "id": "fast"}, catalog[1]]
+    assert saved["default_model"] == "vision"
+    assert client.get("/api/v1/dsh/runtime-config", headers=headers).json() == saved
+    assert client.put(path, headers=headers, json={
+        **base, "model_configs": [{"id": "vision", "context_window": 0}], "expected_edit_token": current["edit_token"],
+    }).status_code == 409
+
+    legacy_request = {**base, "available_models": ["vision", "fast"], "context_window": 0, "max_tokens": 0}
+    reordered = client.put(path, headers=headers, json=legacy_request)
+    assert reordered.status_code == 200, reordered.text
+    assert reordered.json()["model_configs"] == saved["model_configs"][::-1]
+    assert reordered.json()["default_model"] == "vision"
+    assert client.put(path, headers=headers, json={**legacy_request, "context_window": 200_000}).status_code == 400
+
+    updated = client.put(path, headers=headers, json={
+        **base, "model_configs": [{"id": "vision", "context_window": 0}, {"id": "fast"}, {"id": "new"}],
+    })
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["model_configs"] == [
+        {**catalog[1], "context_window": 0}, {**catalog[0], "id": "fast"},
+        {"id": "new", "context_window": 0, "max_tokens": 0, "supports_vision": False},
+    ]
+    assert updated.json()["default_model"] == "vision"
+
+
+@pytest.mark.parametrize(("extra", "status"), [
+    ({"model_configs": [{"id": "m"}, {"id": " m"}]}, 400),
+    ({"model_configs": [{"id": "m", "context_window": 35_000}]}, 400),
+    ({"model_configs": [{"id": "m", "context_window": True}]}, 422),
+    ({"model_configs": [{"id": "m", "max_tokens": 12.5}]}, 422),
+    ({"model_configs": [{"id": "m", "supports_vision": "true"}]}, 422),
+    ({"model_configs": [{"id": "m"}], "default_model": "other"}, 400),
+    ({"model_configs": [{"id": "m"}], "available_models": []}, 400),
+])
+def test_model_catalog_rejects_invalid_edits(client, extra, status) -> None:
+    path = "/api/v1/agent-workspace/runtime-config"
+    headers = {"X-Agent-Bridge-User": "root"}
+    response = client.put(path, headers=headers, json={"idle_timeout_minutes": 120, **extra})
+    assert response.status_code == status, response.text
+    assert client.get(path, headers=headers).json()["model_configs"] == []

@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agent_bridge.agent_workspace.models import workspace_model
 from agent_bridge.dsh import process_tree
 
 
@@ -301,7 +302,7 @@ def test_runtime_context_window_roundtrip_and_validation(service) -> None:
     configure_runtime(service, context_window=262144)
     config = service.dsh_configs.get_runtime_config("root")
     assert config["context_window"] == 262144
-    assert service.dsh_configs.model_binding_for("groupa")["context_window"] == 262144
+    assert all(row["context_window"] == 262144 for row in service.dsh_configs.model_binding_for("groupa")["model_configs"])
 
     saved = service.dsh_configs.save_runtime_config(
         "root",
@@ -368,9 +369,9 @@ def test_runtime_max_tokens_roundtrip_and_validation(service) -> None:
     config = service.dsh_configs.get_runtime_config("root")
     assert config["max_tokens"] == 32768
     binding = service.dsh_configs.model_binding_for("groupa")
-    assert binding["max_tokens"] == 32768
+    assert [row["max_tokens"] for row in binding["model_configs"]] == [32768, 32768]
     # 两个字段互不影响
-    assert binding["context_window"] == 262144
+    assert [row["context_window"] for row in binding["model_configs"]] == [262144, 262144]
 
     saved = service.dsh_configs.save_runtime_config(
         "root",
@@ -429,7 +430,7 @@ def test_runtime_token_limits_defaults_to_zero(service) -> None:
 
     from agent_bridge.dsh import injection
 
-    provider = injection.build_provider_entry(base_url="http://x/v1", models=["m1"])
+    provider = injection.build_provider_entry(base_url="http://x/v1", models=[workspace_model("m1")])
     assert provider["models"] == [{"id": "m1", "name": "m1"}]
 
 
@@ -466,13 +467,26 @@ def test_model_overlay_declares_token_limits_per_model(service, home, monkeypatc
     [("dsh", "web", "personal"), ("dsh", "web", "shared"), ("dsh", "terminal", "personal"),
      ("pi", "web", "personal"), ("pi", "web", "shared"), ("pi", "terminal", "personal")],
 )
-def test_workspace_startup_writes_model_vision(service, home, monkeypatch, agent, mode, scope) -> None:
+def test_workspace_startup_writes_per_model_config(service, home, monkeypatch, agent, mode, scope) -> None:
     from agent_bridge.agent_workspace.launcher import LinuxIdentity
     from agent_bridge.dsh import injection
 
     models = ["gpt-x", "gpt-y", "legacy"]
     configure_runtime(service, available_models=models)
     configure_runtime(service, available_models=models, model_vision={"gpt-x": True, "gpt-y": False})
+    before = service.dsh_configs.get_runtime_config("root")
+    service.dsh_configs.save_runtime_config(
+        "root", web_command=before["web_command"], idle_timeout_minutes=120, base_url=before["base_url"],
+        model_configs=[
+            workspace_model("gpt-x", context_window=200_000, max_tokens=32_768, supports_vision=True),
+            workspace_model("gpt-y", context_window=400_000, max_tokens=16_384, supports_vision=False),
+            {"id": "legacy"},
+        ],
+        default_model="gpt-y",
+    )
+    if scope == "personal":
+        service.dsh_configs.save_group_config("root", group_key="groupa", default_model="")
+    expected_default = "gpt-y" if scope == "personal" else "gpt-x"
     own_model = {"id": "gpt-y", "input": ["text", "image"]}
     identity = LinuxIdentity(user="groupa", uid=os.getuid(), gid=os.getgid(), home=home)
     adapter = service.workspace_runtime(agent, mode=mode).adapter
@@ -482,6 +496,7 @@ def test_workspace_startup_writes_model_vision(service, home, monkeypatch, agent
     if agent == "dsh":
         monkeypatch.setattr(injection, "read_profile_entries", lambda **kwargs: [
             {"id": "llm-pi-ai", "config": {"providers": {"own": {"models": [own_model]}}}},
+            {"id": "compressor", "name": "@deepseek-ai/dsh-compaction-basic", "config": {}},
         ])
     else:
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/" + name)
@@ -496,14 +511,49 @@ def test_workspace_startup_writes_model_vision(service, home, monkeypatch, agent
         assert str(path) in plan.command
         entries = injection.load_entry_list(path.read_text())
         providers = next(entry["config"]["providers"] for entry in entries if entry["id"] == "llm-pi-ai")
+        default = next(entry["config"] for entry in entries if entry["id"] == "agent-default-model")
+        assert default == {"provider": "agent-bridge", "model": expected_default}
+        policies = next(entry["config"]["modelPolicies"] for entry in entries if entry["id"] == "compressor")
+        assert [(rule["model"], rule["headroomTokens"]) for rule in policies] == [
+            ("gpt-x", 35_000 - 32_768), ("gpt-y", 60_000 - 16_384),
+        ]
     else:
         path = Path(plan.env["PI_CODING_AGENT_DIR"]) / "models.json"
         providers = json.loads(path.read_text())["providers"]
+        settings = json.loads(path.with_name("settings.json").read_text())
+        assert (settings["defaultProvider"], settings["defaultModel"]) == ("agent-bridge", expected_default)
+        assert settings["compaction"]["modelOverrides"] == {
+            "agent-bridge/gpt-x": {"reserveTokens": 35_000},
+            "agent-bridge/gpt-y": {"reserveTokens": 60_000},
+        }
     assert providers["own"]["models"] == [own_model]
     models = {model["id"]: model for model in providers["agent-bridge"]["models"]}
     assert models["gpt-x"]["input"] == ["text", "image"]
     assert models["gpt-y"]["input"] == ["text"]
-    assert "input" not in models["legacy"]
+    assert (models["gpt-x"]["contextWindow"], models["gpt-x"]["maxTokens"]) == (200_000, 32_768)
+    assert (models["gpt-y"]["contextWindow"], models["gpt-y"]["maxTokens"]) == (400_000, 16_384)
+    assert models["legacy"] == {"id": "legacy", "name": "legacy"}
+
+
+def test_model_defaults_block_removing_referenced_models(service) -> None:
+    from agent_bridge.core.domain import ValidationError
+
+    configure_runtime(service)
+
+    def save(ids, **kwargs):
+        return service.dsh_configs.save_runtime_config(
+            "root", web_command="", idle_timeout_minutes=120, model_configs=[{"id": key} for key in ids], **kwargs,
+        )
+
+    save(["gpt-x", "gpt-y"], default_model="gpt-y")
+    with pytest.raises(ValidationError, match="全局默认模型.*gpt-y"):
+        save(["gpt-x"])
+    with pytest.raises(ValidationError, match="groupa.*gpt-x"):
+        save(["gpt-y"])
+    service.dsh_configs.save_group_config("root", group_key="groupa", default_model="")
+    assert service.dsh_configs.model_binding_for("groupa")["default_model"] == "gpt-y"
+    save(["gpt-y"], default_model="")
+    assert service.dsh_configs.model_binding_for("groupa")["default_model"] == ""
 
 
 def test_config_endpoints_require_admin(service) -> None:
@@ -1743,6 +1793,35 @@ def test_model_vision_migration_preserves_existing_model_catalog(tmp_path) -> No
     )
     store.migrate_phase2()
     assert store.dsh_config.get_runtime_config()["model_vision"] == {"legacy": True}
+
+
+def test_legacy_model_limits_are_preserved_when_upgrading_and_saving(service) -> None:
+    store = service.dsh_configs._store
+    with store.connect() as conn:
+        conn.execute("ALTER TABLE dsh_runtime_config DROP COLUMN model_configs_json")
+        conn.execute("ALTER TABLE dsh_runtime_config DROP COLUMN default_model")
+        conn.execute(
+            """INSERT INTO dsh_runtime_config
+                (id, available_models_json, model_vision_json, context_window, max_tokens)
+                VALUES (1, ?, ?, 200000, 32768)""",
+            ('["gpt-x","legacy"]', '{"gpt-x":true}'),
+        )
+        conn.execute("INSERT INTO dsh_group_configs (group_key, default_model) VALUES ('groupa', 'legacy')")
+    store.migrate_phase2()
+    current = service.dsh_configs.get_runtime_config("root")
+    assert current["default_model"] == ""
+    assert current["model_configs"] == [
+        workspace_model("gpt-x", context_window=200_000, max_tokens=32_768, supports_vision=True),
+        workspace_model("legacy", context_window=200_000, max_tokens=32_768),
+    ]
+    assert service.dsh_configs.model_binding_for("groupa")["default_model"] == "legacy"
+    saved = service.dsh_configs.save_runtime_config(
+        "root", web_command="", idle_timeout_minutes=120, expected_edit_token=current["edit_token"],
+        model_configs=[{"id": "gpt-x", "max_tokens": 16_384}, {"id": "legacy"}],
+    )
+    store.migrate_phase2()
+    assert service.dsh_configs.get_runtime_config("root") == saved
+    assert [row["max_tokens"] for row in saved["model_configs"]] == [16_384, 32_768]
 
 
 def test_dsh_public_llm_config_backfilled_from_legacy_group_columns(tmp_path: Path) -> None:

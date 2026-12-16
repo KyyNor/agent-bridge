@@ -477,6 +477,9 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "context_window": "INTEGER NOT NULL DEFAULT 0",
             # 托管模型条目的单次输出上限（0 = 不声明，同上）。
             "max_tokens": "INTEGER NOT NULL DEFAULT 0",
+            # NULL 表示尚未保存新目录，读取时按旧值无损展开。
+            "model_configs_json": "TEXT",
+            "default_model": "TEXT NOT NULL DEFAULT ''",
         },
     )
     store._ensure_columns(conn, "dsh_group_configs", {"default_model": "TEXT NOT NULL DEFAULT ''"})

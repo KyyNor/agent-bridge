@@ -1456,6 +1456,15 @@ export interface DshGroupConfigUpdate {
   expected_edit_token?: string | null
 }
 
+export interface WorkspaceModelConfig {
+  id: string
+  /** 0 表示不声明，由 Agent 或模型目录决定。 */
+  context_window: number
+  max_tokens: number
+  /** null 仅用于保留旧模型沿用上游能力的行为。 */
+  supports_vision: boolean | null
+}
+
 export interface DshRuntimeConfig {
   web_command: string
   /** Pi 工作台启动命令模板（与 DSH 的 web_command 并列，组级配置共享）。 */
@@ -1464,13 +1473,8 @@ export interface DshRuntimeConfig {
   base_url: string
   resolved_base_url: string
   base_url_source: 'global' | 'public_model_config' | ''
-  available_models: string[]
-  /** 按模型 ID 声明图片输入。缺少的模型沿用上游能力。 */
-  model_vision: Record<string, boolean>
-  /** 托管模型条目的上下文长度（token）；0 = 不声明，沿用 CLI 各自默认。 */
-  context_window: number
-  /** 托管模型条目的单次输出上限（token）；0 = 不声明，沿用 CLI 各自默认。 */
-  max_tokens: number
+  model_configs: WorkspaceModelConfig[]
+  default_model: string
   updated_at: string | null
   edit_token: string
 }
@@ -1480,10 +1484,8 @@ export interface DshRuntimeConfigUpdate {
   pi_web_command?: string
   idle_timeout_minutes: number
   base_url: string
-  available_models: string[]
-  model_vision?: DshRuntimeConfig['model_vision']
-  context_window?: number
-  max_tokens?: number
+  model_configs: WorkspaceModelConfig[]
+  default_model: string
   expected_edit_token?: string | null
 }
 

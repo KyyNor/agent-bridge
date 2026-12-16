@@ -97,7 +97,8 @@ class DshAgentRuntimeResolver:
 
         binding = self._configs.model_binding_for(group_key)
         base_url = str(binding.get("base_url") or "")
-        available_models = [str(item) for item in binding.get("available_models") or []]
+        models = binding["model_configs"]
+        available_models = [item["id"] for item in models]
         if not base_url or not available_models:
             raise ValidationError(
                 f"小组 {group_key} 的 DSH 模型接入未就绪（Base URL 或可用模型列表为空），"
@@ -105,7 +106,7 @@ class DshAgentRuntimeResolver:
             )
         resolved_model = self._resolve_model(
             model=model,
-            group_default=str(binding.get("default_model") or ""),
+            group_default=str(binding.get("group_default_model") or ""),
             available=available_models,
         )
         if resolved_model not in available_models:
@@ -135,10 +136,8 @@ class DshAgentRuntimeResolver:
             dsh_binary=command,
             profile=ACP_PROFILE,
             base_url=base_url,
-            models=available_models,
+            models=[{**item, "supports_vision": None} for item in models],
             default_model=resolved_model,
-            context_window=int(binding.get("context_window") or 0),
-            max_tokens=int(binding.get("max_tokens") or 0),
             env={**os.environ, **resolved.process_env()},
             cwd=identity.home if identity.home.is_dir() else dsh_home,
             identity=identity,

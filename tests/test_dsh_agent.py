@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 import yaml
 
+from agent_bridge.agent_workspace.models import workspace_model
 from agent_bridge.agent_runtime.adapters.dsh import (
     MODEL_PATCH_FILENAME,
     AcpProcessExitedError,
@@ -751,7 +752,7 @@ def _stub_passwd(home: Path, *, uid: int | None = None, gid: int | None = None):
 def _default_binding() -> dict[str, Any]:
     return {
         "base_url": "https://gateway.example/v1",
-        "available_models": ["deepseek-flash", "deepseek-pro"],
+        "model_configs": [workspace_model("deepseek-flash"), workspace_model("deepseek-pro")],
         "default_model": "",
         "api_key": "secret",
     }
@@ -759,7 +760,7 @@ def _default_binding() -> dict[str, Any]:
 
 def test_resolver_builds_binding_and_model_overlay(tmp_path: Path) -> None:
     binding_data = _default_binding()
-    binding_data["default_model"] = "deepseek-pro"
+    binding_data["group_default_model"] = "deepseek-pro"
     configs = _StubConfigs(
         {"linux_user": "kyynor", "default_model": "deepseek-pro", "api_key": "secret"},
         binding_data,

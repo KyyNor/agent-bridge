@@ -150,8 +150,8 @@ class PiWorkspaceAdapter:
     ) -> WorkspaceLaunchPlan:
         config_dir = self.config_dir(identity, runtime_owner)
         base_url = str(model_binding.get("base_url") or "")
-        models = [str(item) for item in model_binding.get("available_models") or []]
-        default_model = str(model_binding.get("default_model") or "")
+        models = model_binding.get("model_configs", [])
+        default_model = str(model_binding.get("default_model") or "") if base_url else ""
 
         pi_injection.write_models(
             config_dir,
@@ -159,17 +159,13 @@ class PiWorkspaceAdapter:
             gid=identity.gid,
             base_url=base_url,
             models=models,
-            model_vision=model_binding.get("model_vision"),
-            context_window=int(model_binding.get("context_window") or 0),
-            max_tokens=int(model_binding.get("max_tokens") or 0),
         )
         pi_injection.write_settings(
             config_dir,
             uid=identity.uid,
             gid=identity.gid,
             default_model=default_model,
-            models=models,
-            context_window=int(model_binding.get("context_window") or 0),
+            models=models if base_url else (),
         )
         token = workspace.capability.token if (
             workspace is not None and workspace.capability is not None

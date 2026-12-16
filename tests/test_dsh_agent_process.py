@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_bridge.agent_workspace.models import workspace_model
 from agent_bridge.agent_runtime.adapters.dsh import DshCodingAgent
 from agent_bridge.agent_runtime.types import CodingAgentRequest, CodingAgentRunContext
 from agent_bridge.dsh import injection
@@ -66,7 +67,7 @@ class _TempDshRuntime:
             dsh_binary="dsh",
             profile="acp",
             base_url=_BASE_URL,
-            models=[resolved_model],
+            models=[workspace_model(resolved_model)],
             default_model=resolved_model,
             env={**os.environ, **process_env},
             cwd=self.dsh_home,

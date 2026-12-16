@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from agent_bridge.agent_workspace.models import workspace_model
+
 
 class FakeProcess:
     def __init__(self, pid: int) -> None:
@@ -116,7 +118,7 @@ def test_models_json_merges_managed_provider_and_keeps_user_entries(tmp_path) ->
         "somethingElse": {"keep": True},
     }
     payload = build_models_payload(
-        existing, base_url="https://models.example/v1", models=["m1", "m2"],
+        existing, base_url="https://models.example/v1", models=[workspace_model("m1"), workspace_model("m2")],
         api_key_env="AGENT_BRIDGE_PI_API_KEY",
     )
     providers = payload["providers"]
@@ -149,22 +151,22 @@ def test_models_json_injects_context_window_per_model() -> None:
     )
 
     declared = build_models_payload(
-        {}, base_url="https://models.example/v1", models=["m1", "m2"],
-        api_key_env="X", context_window=262144,
+        {}, base_url="https://models.example/v1", models=[workspace_model("m1", context_window=262144), workspace_model("m2", context_window=262144)],
+        api_key_env="X",
     )["providers"][MANAGED_PROVIDER_KEY]["models"]
     assert [item["contextWindow"] for item in declared] == [262144, 262144]
 
     # 0 = 不声明：沿用 pi 自身默认（provider-composer 回落到 128000），
     # 不能写 0——pi 的 models.json schema 与合成期都会拒绝非正数。
     undeclared = build_models_payload(
-        {}, base_url="https://models.example/v1", models=["m1"],
-        api_key_env="X", context_window=0,
+        {}, base_url="https://models.example/v1", models=[workspace_model("m1", context_window=0)],
+        api_key_env="X",
     )["providers"][MANAGED_PROVIDER_KEY]["models"]
     assert "contextWindow" not in undeclared[0]
 
     # 默认参数同样不写，保持未配置部署的既有产物不变。
     assert "contextWindow" not in build_models_payload(
-        {}, base_url="https://models.example/v1", models=["m1"], api_key_env="X",
+        {}, base_url="https://models.example/v1", models=[workspace_model("m1")], api_key_env="X",
     )["providers"][MANAGED_PROVIDER_KEY]["models"][0]
 
 
@@ -177,9 +179,7 @@ def test_models_json_context_window_reaches_disk(service, tmp_path) -> None:
         uid=os.getuid(),
         gid=os.getgid(),
         base_url="https://models.example/v1",
-        models=["m1"],
-        context_window=131072,
-        max_tokens=32768,
+        models=[workspace_model("m1", context_window=131072, max_tokens=32768)],
     )
     written = json.loads((tmp_path / "models.json").read_text(encoding="utf-8"))
     models = written["providers"][pi_injection.MANAGED_PROVIDER_KEY]["models"]
@@ -196,8 +196,8 @@ def test_models_json_omits_unset_limits_and_injects_each_independently() -> None
 
     def entry(**kwargs):
         payload = build_models_payload(
-            {}, base_url="https://models.example/v1", models=["m1"],
-            api_key_env="X", **kwargs,
+            {}, base_url="https://models.example/v1", models=[workspace_model("m1", **kwargs)],
+            api_key_env="X",
         )
         return payload["providers"][MANAGED_PROVIDER_KEY]["models"][0]
 
@@ -492,6 +492,23 @@ def test_settings_write_default_provider_with_model() -> None:
     }
 
 
+def test_clearing_managed_default_keeps_user_selection(tmp_path):
+    from agent_bridge.agent_workspace.pi_injection import write_settings
+
+    args = {"uid": os.getuid(), "gid": os.getgid()}
+    path = write_settings(tmp_path, **args, default_model="managed")
+    assert json.loads(path.read_text())["defaultModel"] == "managed"
+    write_settings(tmp_path, **args, default_model="")
+    assert json.loads(path.read_text()) == {}
+    path.write_text(json.dumps({"defaultProvider": "agent-bridge", "defaultModel": "manual"}))
+    write_settings(tmp_path, **args, default_model="")
+    assert json.loads(path.read_text())["defaultModel"] == "manual"
+    write_settings(tmp_path, **args, default_model="managed")
+    path.write_text(json.dumps({"defaultProvider": "agent-bridge", "defaultModel": "new-manual"}))
+    write_settings(tmp_path, **args, default_model="")
+    assert json.loads(path.read_text())["defaultModel"] == "new-manual"
+
+
 @pytest.mark.parametrize('terminal', [False, True])
 def test_launch_plan_writes_compaction_budget(service, tmp_path, monkeypatch, terminal):
     """Web 与终端均把公共窗口转换成实际 PI_CODING_AGENT_DIR 中的设置。"""
@@ -504,8 +521,8 @@ def test_launch_plan_writes_compaction_budget(service, tmp_path, monkeypatch, te
     plan = adapter.build_launch_plan(
         runtime_owner='user1', identity=identity, scope='personal', runtime_key='user1',
         port=48701, workspace=None, log_path=tmp_path / 'runtime.log',
-        model_binding={'base_url': 'http://models/v1', 'available_models': ['m'],
-                       'default_model': 'm', 'context_window': 200_000, 'max_tokens': 32_768},
+        model_binding={'base_url': 'http://models/v1', 'model_configs': [workspace_model('m', context_window=200_000, max_tokens=32_768)],
+                       'default_model': 'm'},
     )
     settings_path = Path(plan.env['PI_CODING_AGENT_DIR']) / 'settings.json'
     settings = json.loads(settings_path.read_text())

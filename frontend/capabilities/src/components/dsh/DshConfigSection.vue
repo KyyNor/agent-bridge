@@ -2,8 +2,9 @@
 import { computed, onMounted, ref } from 'vue'
 import { Plus, Trash2 } from '@lucide/vue'
 import { api } from '../../api/client'
-import type { AccessGroup, DshGroupConfig, DshRuntimeConfig, PiVersions } from '../../api/types'
+import type { AccessGroup, DshGroupConfig, DshRuntimeConfig, PiVersions, WorkspaceModelConfig } from '../../api/types'
 import { formatLocalDatetime } from '../../lib/time'
+import { modelConfigFor, validateWorkspaceModels } from '../../lib/workspaceModelConfig'
 import { Card, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
@@ -13,30 +14,26 @@ import PiVersionsList from './PiVersionsList.vue'
 
 const runtimeConfig = ref<DshRuntimeConfig | null>(null)
 
-function runtimeConfigForm(config: DshRuntimeConfig) {
-  const models = config.available_models
-  const savedVision = new Map(Object.entries(config.model_vision ?? {}))
-  const vision = new Map<string, boolean | undefined>(models.map(id => [id, savedVision.get(id)]))
+let nextRowKey = 0
+
+function newRow(id = '') {
+  return { key: nextRowKey++, id }
+}
+
+function runtimeConfigForm(config?: DshRuntimeConfig) {
+  const models = config?.model_configs ?? []
   return {
-    web_command: config.web_command,
-    pi_web_command: config.pi_web_command,
-    idle_timeout_minutes: config.idle_timeout_minutes,
-    base_url: config.base_url,
-    models: models.length ? [...models] : [''],
-    vision,
-    context_window: config.context_window ?? 0,
-    max_tokens: config.max_tokens ?? 0,
+    web_command: config?.web_command ?? '',
+    pi_web_command: config?.pi_web_command ?? '',
+    idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
+    base_url: config?.base_url ?? '',
+    default_model: config?.default_model ?? '',
+    rows: models.length ? models.map(({ id }) => newRow(id)) : [newRow()],
+    settings: new Map(models.map(model => [model.id, model])),
   }
 }
 
-// 上限 10M 只为挡住误输入（如把字节数当 token 数填），与服务端校验保持一致。
-function isTokenLimit(value: number) {
-  return Number.isInteger(value) && value >= 0 && value <= 10_000_000
-}
-const runtimeForm = ref({
-  web_command: '', pi_web_command: '', idle_timeout_minutes: 120, base_url: '',
-  models: [''], vision: new Map<string, boolean | undefined>(), context_window: 0, max_tokens: 0,
-})
+const runtimeForm = ref(runtimeConfigForm())
 const runtimeSaving = ref(false)
 const runtimeError = ref('')
 const runtimeMessage = ref('')
@@ -62,33 +59,22 @@ const configuredGroupKeys = computed(() => new Set(groupConfigs.value.map(item =
 const availableGroupOptions = computed(() =>
   groups.value.filter(group => group.status === 'active' && !configuredGroupKeys.value.has(group.group_key)),
 )
-const modelOptions = computed(() =>
-  runtimeConfig.value?.available_models?.length ? runtimeConfig.value.available_models : [],
-)
+const modelOptions = computed(() => runtimeConfig.value?.model_configs.map(model => model.id) ?? [])
 const idleTimeoutValid = computed(
   () => Number.isInteger(runtimeForm.value.idle_timeout_minutes) && runtimeForm.value.idle_timeout_minutes >= 1,
 )
-const modelRows = computed(() => {
-  const { models, vision } = runtimeForm.value
-  return models.map(id => {
-    const key = id.trim()
-    return { id, key, vision: vision.has(key) ? vision.get(key) : false }
-  })
-})
-const modelIds = computed(() => modelRows.value.map(model => model.key))
-const modelListError = computed(() => {
-  const ids = modelIds.value
-  if (ids.length > 1 && ids.includes('')) return '模型 ID 不能为空'
-  if (new Set(ids).size !== ids.length) return '模型 ID 不能重复'
-  return ''
-})
-// 0 表示不声明，由 DSH / Pi 沿用各自默认（DSH 262144、Pi 128000）。
-const contextWindowValid = computed(() =>
-  isTokenLimit(runtimeForm.value.context_window) &&
-  (runtimeForm.value.context_window === 0 || runtimeForm.value.context_window > 35000),
+const modelRows = computed(() =>
+  runtimeForm.value.rows.map(row => ({ ...row, config: modelConfigFor(row.id, runtimeForm.value.settings) })),
 )
-// 单次输出上限，同样 0 = 不声明（DSH 32768、Pi 16384）。
-const maxTokensValid = computed(() => isTokenLimit(runtimeForm.value.max_tokens))
+const modelIds = computed(() => [...new Set(modelRows.value.map(row => row.config.id).filter(Boolean))])
+const modelListError = computed(() => {
+  const validation = validateWorkspaceModels(modelRows.value.map(row => row.config), runtimeForm.value.default_model)
+  if (validation) return validation
+  const removed = new Set(modelOptions.value.filter(id => !modelIds.value.includes(id)))
+  const groups = groupConfigs.value.filter(group => removed.has(group.default_model))
+  return groups.length ? '请先更改这些小组的默认模型：' +
+    groups.map(group => `${group.group_key}（${group.default_model}）`).join('、') : ''
+})
 const defaultModelValid = computed(
   () => !groupForm.value.default_model || modelOptions.value.includes(groupForm.value.default_model),
 )
@@ -136,33 +122,31 @@ async function loadGroups() {
 }
 
 function addModelRow() {
-  runtimeForm.value.models.push('')
+  runtimeForm.value.rows.push(newRow())
 }
 
-function removeModelRow(index: number) {
-  const remaining = runtimeForm.value.models.filter((_, itemIndex) => itemIndex !== index)
-  runtimeForm.value.models = remaining.length ? remaining : ['']
+function removeModelRow(key: number) {
+  const rows = runtimeForm.value.rows.filter(row => row.key !== key)
+  runtimeForm.value.rows = rows.length ? rows : [newRow()]
+}
+
+function updateModel(model: WorkspaceModelConfig, updates: Partial<Omit<WorkspaceModelConfig, 'id'>>) {
+  runtimeForm.value.settings.set(model.id, { ...model, ...updates })
 }
 
 async function saveRuntimeConfig() {
-  if (!runtimeConfig.value || !idleTimeoutValid.value || modelListError.value || !contextWindowValid.value || !maxTokensValid.value) return
+  if (!runtimeConfig.value || !idleTimeoutValid.value || modelListError.value) return
   runtimeSaving.value = true
   runtimeError.value = ''
   runtimeMessage.value = ''
   try {
-    const visionEntries: [string, boolean][] = []
-    for (const model of modelRows.value) {
-      if (model.key && model.vision !== undefined) visionEntries.push([model.key, model.vision])
-    }
     const saved = await api.saveDshRuntimeConfig({
       web_command: runtimeForm.value.web_command,
       pi_web_command: runtimeForm.value.pi_web_command,
       idle_timeout_minutes: runtimeForm.value.idle_timeout_minutes,
       base_url: runtimeForm.value.base_url.trim(),
-      available_models: modelIds.value.filter(Boolean),
-      model_vision: Object.fromEntries(visionEntries),
-      context_window: runtimeForm.value.context_window,
-      max_tokens: runtimeForm.value.max_tokens,
+      model_configs: modelRows.value.map(row => row.config).filter(model => model.id),
+      default_model: runtimeForm.value.default_model,
       expected_edit_token: runtimeConfig.value.edit_token,
     })
     runtimeConfig.value = saved
@@ -280,74 +264,70 @@ async function saveGroupConfig() {
             <div v-else class="text-xs text-destructive">尚未配置 Base URL，DSH 将使用自身默认供应商</div>
           </div>
         </div>
-        <div class="grid grid-cols-[12rem_1fr] items-start gap-4">
-          <div class="pt-1 text-sm">可用模型 <span class="text-xs text-muted-foreground">(公共)</span></div>
-          <div class="space-y-2">
-            <div v-for="(model, index) in modelRows" :key="index" class="flex flex-wrap items-center gap-2">
+        <div class="space-y-2">
+          <div class="text-sm font-medium">可用模型</div>
+          <div class="hidden gap-2 px-2 text-xs text-muted-foreground lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_8rem_2rem]" aria-hidden="true">
+            <span>模型 ID</span><span>上下文长度</span><span>单次输出上限</span><span>图片输入</span>
+          </div>
+          <div
+            v-for="(row, index) in modelRows" :key="row.key"
+            class="grid grid-cols-2 items-center gap-2 rounded-md border p-2 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_8rem_2rem]"
+          >
+            <Input
+              v-model="runtimeForm.rows[index].id" class="col-span-2 min-w-0 font-mono text-xs lg:col-span-1"
+              :aria-label="`第 ${index + 1} 行模型 ID`" placeholder="模型 ID，如 deepseek-flash"
+            />
+            <label class="min-w-0 space-y-1 text-xs">
+              <span class="lg:sr-only">上下文长度</span>
               <Input
-                :model-value="model.id"
-                placeholder="模型 ID，如 deepseek-flash"
-                class="min-w-32 flex-1 font-mono text-xs"
-                @update:model-value="runtimeForm.models[index] = String($event || '')"
+                :model-value="row.config.context_window === 0 ? '' : row.config.context_window"
+                :disabled="!row.config.id" type="number" min="0" max="10000000" step="1" placeholder="沿用上游"
+                @update:model-value="updateModel(row.config, { context_window: Number($event) })"
               />
-              <label class="flex items-center gap-1.5 whitespace-nowrap text-xs">
-                <input
-                  type="checkbox"
-                  class="size-4 rounded"
-                  :checked="model.vision === true"
-                  :indeterminate.prop="model.vision === undefined"
-                  :disabled="!model.key"
-                  :aria-label="model.id ? model.id + ' 支持图片' : '支持图片'"
-                  @change="runtimeForm.vision.set(model.key, !model.vision)"
-                />
-                支持图片<span v-if="model.vision === undefined" class="text-muted-foreground">（沿用上游）</span>
-              </label>
-              <Button variant="outline" size="sm" aria-label="删除模型" :disabled="runtimeForm.models.length === 1 && !model.id" @click="removeModelRow(index)">
-                <Trash2 :size="14" />
-              </Button>
-            </div>
-            <div class="flex items-center gap-3">
-              <Button variant="outline" size="sm" @click="addModelRow()">
-                <Plus :size="14" class="mr-1" />添加模型
-              </Button>
-              <span v-if="modelListError" class="text-xs text-destructive">{{ modelListError }}</span>
-            </div>
+            </label>
+            <label class="min-w-0 space-y-1 text-xs">
+              <span class="lg:sr-only">单次输出上限</span>
+              <Input
+                :model-value="row.config.max_tokens === 0 ? '' : row.config.max_tokens"
+                :disabled="!row.config.id" type="number" min="0" max="10000000" step="1" placeholder="沿用上游"
+                @update:model-value="updateModel(row.config, { max_tokens: Number($event) })"
+              />
+            </label>
+            <label class="flex items-center gap-1.5 text-xs">
+              <input
+                type="checkbox" class="size-4 rounded" :disabled="!row.config.id"
+                :checked="row.config.supports_vision === true"
+                :indeterminate.prop="row.config.supports_vision === null"
+                :aria-label="`${row.config.id || '当前模型'}支持图片`"
+                @change="updateModel(row.config, { supports_vision: !row.config.supports_vision })"
+              />
+              {{ row.config.supports_vision === null ? '沿用上游' : '支持图片' }}
+            </label>
+            <Button
+              variant="outline" size="icon" class="size-8 justify-self-end"
+              :aria-label="`删除模型 ${row.config.id || index + 1}`" :disabled="modelRows.length === 1 && !row.config.id"
+              @click="removeModelRow(row.key)"
+            >
+              <Trash2 :size="14" />
+            </Button>
           </div>
+          <p class="text-xs text-muted-foreground">上下文长度和单次输出上限以 token 为单位，留空或填 0 沿用上游。</p>
+          <Button variant="outline" size="sm" :disabled="modelRows.length >= 200" @click="addModelRow()">
+            <Plus :size="14" class="mr-1" />添加模型
+          </Button>
         </div>
-        <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
-          <div class="text-sm">上下文长度 <span class="text-xs text-muted-foreground">(公共)</span></div>
-          <div class="space-y-1">
-            <Input
-              v-model.number="runtimeForm.context_window"
-              type="number"
-              min="0"
-              max="10000000"
-              placeholder="留空或填 0 表示不声明"
-              class="w-56 font-mono text-sm"
-            />
-            <div v-if="contextWindowValid" class="text-xs text-muted-foreground">
-              以 <code class="font-mono">contextWindow</code> 逐模型注入到上面列出的模型，DSH 与 Pi 同时生效；0 表示不声明，沿用各自默认（DSH 262144、Pi 128000）。显式配置时，总压缩预留为窗口的 15%，至少 35,000 tokens；新启动的 DSH、Pi 及 Pi Web 会话生效
-            </div>
-            <div v-else class="text-xs text-destructive">请输入 0 或 35001-10000000 的整数</div>
-          </div>
-        </div>
-        <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
-          <div class="text-sm">单次输出上限 <span class="text-xs text-muted-foreground">(公共)</span></div>
-          <div class="space-y-1">
-            <Input
-              v-model.number="runtimeForm.max_tokens"
-              type="number"
-              min="0"
-              max="10000000"
-              placeholder="留空或填 0 表示不声明"
-              class="w-56 font-mono text-sm"
-            />
-            <div v-if="maxTokensValid" class="text-xs text-muted-foreground">
-              以 <code class="font-mono">maxTokens</code> 逐模型注入，DSH 与 Pi 同时生效；0 表示不声明，沿用各自默认（DSH 32768、Pi 16384）
-            </div>
-            <div v-else class="text-xs text-destructive">请输入 0-10000000 的整数</div>
-          </div>
-        </div>
+        <label class="grid items-center gap-2 text-sm sm:grid-cols-[12rem_1fr]">
+          <span>全局默认模型</span>
+          <select v-model="runtimeForm.default_model" class="h-9 min-w-0 rounded-md border border-input bg-background px-3 text-sm">
+            <option value="">由 Agent 决定</option>
+            <option v-if="runtimeForm.default_model && !modelIds.includes(runtimeForm.default_model)" :value="runtimeForm.default_model" disabled>
+              {{ runtimeForm.default_model }}（已移除）
+            </option>
+            <option v-for="id in modelIds" :key="id" :value="id">{{ id }}</option>
+          </select>
+        </label>
+        <p class="text-xs text-muted-foreground">小组默认模型优先。保存后在下次启动 DSH 或 Pi 的 Web 和终端时应用。</p>
+        <p v-if="modelListError" role="alert" class="text-xs text-destructive">{{ modelListError }}</p>
         <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
           <div class="text-sm">空闲回收阈值 <span class="text-xs text-muted-foreground">(分钟)</span></div>
           <div class="flex items-center gap-3">
@@ -357,7 +337,7 @@ async function saveGroupConfig() {
           </div>
         </div>
         <div class="flex items-center gap-3">
-          <Button size="sm" :disabled="runtimeSaving || !idleTimeoutValid || !!modelListError || !contextWindowValid || !maxTokensValid" @click="saveRuntimeConfig()">
+          <Button size="sm" :disabled="runtimeSaving || !idleTimeoutValid || !!modelListError" @click="saveRuntimeConfig()">
             {{ runtimeSaving ? '保存中...' : '保存运行配置' }}
           </Button>
           <span v-if="runtimeError" class="text-xs text-destructive">{{ runtimeError }}</span>
@@ -401,7 +381,7 @@ async function saveGroupConfig() {
               <tr v-for="config in groupConfigs" :key="config.group_key" class="border-b border-border/60">
                 <td class="px-3 py-2 font-mono text-sm">{{ config.group_key }}</td>
                 <td class="px-3 py-2 font-mono text-xs">{{ config.linux_user }}</td>
-                <td class="px-3 py-2 font-mono text-xs">{{ config.default_model || '—' }}</td>
+                <td class="px-3 py-2 font-mono text-xs">{{ config.default_model || '沿用全局默认' }}</td>
                 <td class="px-3 py-2">
                   <StatusBadge :status="config.api_key_set ? 'enabled' : 'disabled'" :label="config.api_key_set ? '已配置' : '未配置'" />
                 </td>
@@ -445,7 +425,7 @@ async function saveGroupConfig() {
                   v-model="groupForm.default_model"
                   class="h-9 rounded-md border border-input bg-background px-3 font-mono text-xs"
                 >
-                  <option value="">不指定</option>
+                  <option value="">沿用全局默认</option>
                   <option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option>
                 </select>
                 <Input v-else v-model="groupForm.default_model" placeholder="请先在运行配置中添加可用模型" class="font-mono text-xs" />

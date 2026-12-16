@@ -438,11 +438,8 @@ class DshWorkspaceAdapter:
             dsh_binary=dsh_binary,
             profile=self.plugin_profile,
             base_url=str(binding.get("base_url") or ""),
-            models=[str(item) for item in binding.get("available_models") or []],
+            models=binding.get("model_configs", []),
             default_model=str(binding.get("default_model") or ""),
-            model_vision=binding.get("model_vision"),
-            context_window=int(binding.get("context_window") or 0),
-            max_tokens=int(binding.get("max_tokens") or 0),
             env=env,
             cwd=identity.home if identity.home.is_dir() else config_dir,
             identity=identity,
@@ -468,7 +465,7 @@ class DshWorkspaceAdapter:
             "DSH 模型覆盖文件已写入 path=%s provider=%s models=%d default_model=%s",
             path,
             injection.MANAGED_PROVIDER_KEY,
-            len(binding.get("available_models") or []),
+            len(binding.get("model_configs") or []),
             binding.get("default_model") or "-",
         )
         return path

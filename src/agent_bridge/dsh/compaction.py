@@ -7,6 +7,7 @@ import math
 from typing import Any
 
 from agent_bridge.agent_workspace.compaction import compaction_reserve
+from agent_bridge.agent_workspace.models import WorkspaceModel
 from agent_bridge.core.domain import ValidationError
 
 
@@ -21,9 +22,9 @@ _TUI_PRESET_PATCH = f"{_TUI}/preset-patch"
 _TUI_BUILTIN_PRESETS = ("standard", "ptc", "minimal", "cordis", "liangshen")
 
 
-def _merge_model_policies(config: dict[str, Any], models: list[str], policy: dict[str, Any]) -> None:
+def _merge_model_policies(config: dict[str, Any], overrides: dict[str, dict[str, Any]]) -> None:
     policies = config.setdefault("modelPolicies", [])
-    for model in models:
+    for model, policy in overrides.items():
         current = next(
             (p for p in policies if p.get("provider") == "agent-bridge" and p.get("model") == model),
             None,
@@ -46,7 +47,7 @@ def _active_profile_rows(entries: list[dict[str, Any]]) -> Iterator[dict[str, An
 
 
 def _tui_preset_patches(
-    entries: list[dict[str, Any]], models: list[str], policy: dict[str, Any]
+    entries: list[dict[str, Any]], model_policies: dict[str, dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """通过 TUI 的公开扩展点配置在 dump 之后注册的内置 preset。"""
     rows = list(_active_profile_rows(entries))
@@ -75,7 +76,7 @@ def _tui_preset_patches(
         config = deepcopy(overrides.get(preset, {}))
         if not isinstance(config, dict):
             raise ValidationError(f"DSH TUI 压缩配置注入失败：{preset} 的压缩器配置必须是映射")
-        _merge_model_policies(config, models, policy)
+        _merge_model_policies(config, model_policies)
         result.append({
             "id": f"agent-bridge-compaction-{preset}",
             "name": _TUI_PRESET_PATCH,
@@ -84,24 +85,30 @@ def _tui_preset_patches(
     return result
 
 
-def build_compaction_overlay(
-    entries: list[dict[str, Any]], *, models: list[str], context_window: int, max_tokens: int
-) -> list[dict[str, Any]]:
+def _model_policy(model: WorkspaceModel) -> dict[str, Any]:
+    context_window = model["context_window"]
+    max_tokens = model["max_tokens"]
     reserve = compaction_reserve(context_window)
-    if not reserve:
-        return []
     if max_tokens > reserve:
         logger.warning(
-            "DSH 输出上限超过压缩总预算，将提前压缩 context_window=%s max_tokens=%s reserve=%s",
-            context_window, max_tokens, reserve,
+            "DSH 输出上限超过压缩总预算，将提前压缩 model=%s context_window=%s max_tokens=%s reserve=%s",
+            model["id"], context_window, max_tokens, reserve,
         )
     # DSH 只把显式模型 maxTokens 作为默认输出预留；未声明时为 0。
-    policy = {
+    return {
         "thresholdRatio": math.nextafter((context_window - reserve) / context_window, math.inf),
         "headroomTokens": max(0, reserve - max_tokens),
         # 摘要上限独立声明，避免 headroom=0 导致插件拒绝加载。
         "maxTokens": min(reserve, 16_384),
     }
+
+
+def build_compaction_overlay(
+    entries: list[dict[str, Any]], *, models: list[WorkspaceModel]
+) -> list[dict[str, Any]]:
+    model_policies = {model["id"]: _model_policy(model) for model in models if model["context_window"]}
+    if not model_policies:
+        return []
     patches: list[dict[str, Any]] = []
 
     def update(row: dict[str, Any]) -> bool:
@@ -109,7 +116,7 @@ def build_compaction_overlay(
             return False
         changed = False
         if row.get("name") == _COMPRESSOR:
-            _merge_model_policies(row.setdefault("config", {}), models, policy)
+            _merge_model_policies(row.setdefault("config", {}), model_policies)
             changed = True
         config = row.get("config")
         children = config if row.get("group") and isinstance(config, list) else []
@@ -124,7 +131,7 @@ def build_compaction_overlay(
         row = deepcopy(entry)
         if update(row):
             patches.append({"id": row["id"], "config": row["config"]})
-    tui_patches = _tui_preset_patches(entries, models, policy)
+    tui_patches = _tui_preset_patches(entries, model_policies)
     if tui_patches:
         patches.append({"insert": tui_patches})
     if not patches:

@@ -26,6 +26,7 @@ from agent_bridge.agent_workspace import safe_files
 from agent_bridge.agent_workspace.compaction import compaction_reserve
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
 from agent_bridge.agent_workspace.launcher import LinuxIdentity
+from agent_bridge.agent_workspace.models import WorkspaceModel, model_declaration
 
 logger = logging.getLogger(__name__)
 
@@ -45,39 +46,19 @@ MCP_TOOL_TIMEOUT_MS = 300_000
 
 MODELS_FILENAME = "models.json"
 SETTINGS_FILENAME = "settings.json"
+DEFAULT_STATE_FILENAME = "agent-bridge-default-model.json"
 MCP_FILENAME = "mcp.json"
 
 
 # -- models.json --
 
 
-def _model_entry(
-    name: str, *, context_window: int, max_tokens: int, supports_vision: bool | None
-) -> dict[str, Any]:
-    """构造一条托管模型条目；两个上限字段都是「0 = 不声明」，故省略而非写 0。
-
-    ``models.json`` 是整份 schema 校验，``contextWindow`` / ``maxTokens``
-    ``<= 0`` 会让整个文件失效（连用户自有的 provider 一起丢失）。
-    """
-    entry: dict[str, Any] = {"id": name, "name": name}
-    if supports_vision is not None:
-        entry["input"] = ["text", "image"] if supports_vision else ["text"]
-    if context_window > 0:
-        entry["contextWindow"] = context_window
-    if max_tokens > 0:
-        entry["maxTokens"] = max_tokens
-    return entry
-
-
 def build_models_payload(
     existing: dict[str, Any],
     *,
     base_url: str,
-    models: list[str],
+    models: Sequence[WorkspaceModel],
     api_key_env: str,
-    model_vision: dict[str, bool] | None = None,
-    context_window: int = 0,
-    max_tokens: int = 0,
 ) -> dict[str, Any]:
     """合并托管 provider：``providers.agent-bridge``，保留用户自有 provider。
 
@@ -91,18 +72,12 @@ def build_models_payload(
         # 未配置接入时移除托管条目，避免留下指向空地址的死 provider。
         providers.pop(MANAGED_PROVIDER_KEY, None)
     else:
-        vision = model_vision or {}
         providers[MANAGED_PROVIDER_KEY] = {
             "baseUrl": base_url,
             "api": "openai-completions",
             # API Key 只经环境变量展开，不写入文件。
             "apiKey": "${" + api_key_env + "}",
-            "models": [
-                _model_entry(
-                    name, context_window=context_window, max_tokens=max_tokens, supports_vision=vision.get(name)
-                )
-                for name in models
-            ],
+            "models": [model_declaration(model) for model in models],
         }
     payload["providers"] = providers
     return payload
@@ -114,10 +89,7 @@ def write_models(
     uid: int,
     gid: int,
     base_url: str,
-    models: list[str],
-    model_vision: dict[str, bool] | None = None,
-    context_window: int = 0,
-    max_tokens: int = 0,
+    models: Sequence[WorkspaceModel],
 ) -> Path:
     """写入 ``models.json``；返回文件路径。"""
     path = config_dir / MODELS_FILENAME
@@ -126,9 +98,6 @@ def write_models(
         base_url=base_url,
         models=models,
         api_key_env=PI_API_KEY_ENV,
-        model_vision=model_vision,
-        context_window=context_window,
-        max_tokens=max_tokens,
     )
     write_managed_json(path, payload, uid=uid, gid=gid, label="Pi models")
     return path
@@ -138,9 +107,10 @@ def write_models(
 
 
 def build_settings_payload(
-    existing: dict[str, Any], *, default_model: str, models: Sequence[str] = (), context_window: int = 0
+    existing: dict[str, Any], *, default_model: str, models: Sequence[WorkspaceModel] = (),
+    previous_managed_default: str = "",
 ) -> dict[str, Any]:
-    """写入组级默认模型，保留其余用户设置。
+    """写入工作台默认模型，保留其余用户设置。
 
     pi 解析默认模型需要 ``defaultProvider`` + ``defaultModel`` **成对**（见
     ``pi-coding-agent`` 的 ``findInitialModel``：先按 CLI 参数，再按 session，
@@ -152,7 +122,17 @@ def build_settings_payload(
     if default_model:
         payload["defaultModel"] = default_model
         payload["defaultProvider"] = MANAGED_PROVIDER_KEY
-    reserve = compaction_reserve(context_window)
+    elif (
+        previous_managed_default
+        and payload.get("defaultProvider") == MANAGED_PROVIDER_KEY
+        and payload.get("defaultModel") == previous_managed_default
+    ):
+        payload.pop("defaultProvider")
+        payload.pop("defaultModel", None)
+    reserves = {
+        model["id"]: compaction_reserve(model["context_window"])
+        for model in models if model["context_window"]
+    }
     compaction = deepcopy(payload.get("compaction") or {})
     overrides = compaction.get("modelOverrides", {})
     for key in list(overrides):
@@ -160,11 +140,11 @@ def build_settings_payload(
             overrides[key].pop("reserveTokens", None)
             if not overrides[key]:
                 del overrides[key]
-    if reserve:
+    if reserves:
         compaction["enabled"] = True
-        for model in models:
-            overrides.setdefault(f"{MANAGED_PROVIDER_KEY}/{model}", {})["reserveTokens"] = reserve
-    if overrides or "modelOverrides" in compaction or reserve:
+        for model_id, reserve in reserves.items():
+            overrides.setdefault(f"{MANAGED_PROVIDER_KEY}/{model_id}", {})["reserveTokens"] = reserve
+    if overrides or "modelOverrides" in compaction or reserves:
         compaction["modelOverrides"] = overrides
     if compaction:
         payload["compaction"] = compaction
@@ -172,14 +152,23 @@ def build_settings_payload(
 
 
 def write_settings(
-    config_dir: Path, *, uid: int, gid: int, default_model: str, models: Sequence[str] = (), context_window: int = 0
+    config_dir: Path, *, uid: int, gid: int, default_model: str, models: Sequence[WorkspaceModel] = ()
 ) -> Path:
     """写入 ``settings.json``；返回文件路径。"""
     path = config_dir / SETTINGS_FILENAME
+    state_path = config_dir / DEFAULT_STATE_FILENAME
+    state = _read_json(state_path)
+    previous = state.get("default_model", "")
     payload = build_settings_payload(
-        _read_json(path), default_model=default_model, models=models, context_window=context_window
+        _read_json(path), default_model=default_model, models=models,
+        previous_managed_default=previous if isinstance(previous, str) else "",
     )
+    # 只撤销自己写入且未被修改的选择，不清除用户自行选中的同一供应商模型。
+    if default_model and default_model != previous:
+        write_managed_json(state_path, {"default_model": default_model}, uid=uid, gid=gid, label="Pi default model")
     write_managed_json(path, payload, uid=uid, gid=gid, label="Pi settings")
+    if not default_model and previous:
+        write_managed_json(state_path, {}, uid=uid, gid=gid, label="Pi default model")
     return path
 
 

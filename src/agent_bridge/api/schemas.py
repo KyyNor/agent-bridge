@@ -40,6 +40,13 @@ class DshGroupConfigUpdateRequest(BaseModel):
     expected_edit_token: str | None = None
 
 
+class WorkspaceModelUpdate(BaseModel):
+    id: str = Field(min_length=1, max_length=256)
+    context_window: int = Field(default=0, strict=True, ge=0, le=10_000_000)
+    max_tokens: int = Field(default=0, strict=True, ge=0, le=10_000_000)
+    supports_vision: StrictBool | None = None
+
+
 class DshRuntimeConfigUpdateRequest(BaseModel):
     web_command: str = Field(default="", max_length=1024)
     # Pi 工作台的启动命令模板（与 web_command 并列；组级配置两种 Agent 共享）。
@@ -48,7 +55,9 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     pi_web_command: str | None = Field(default=None, max_length=1024)
     idle_timeout_minutes: int = Field(ge=1, le=43200)
     base_url: str = Field(default="", max_length=2048)
-    available_models: list[str] = Field(default_factory=list, max_length=200)
+    model_configs: list[WorkspaceModelUpdate] | None = Field(default=None, max_length=200)
+    default_model: str | None = Field(default=None, max_length=256)
+    available_models: list[str] | None = Field(default=None, max_length=200)
     # 缺省保留现有设置。对象内缺少的模型沿用上游的图片输入能力。
     model_vision: dict[str, StrictBool] | None = Field(default=None, max_length=200)
     # 托管模型条目的上下文长度（token）。0 表示不声明，由 DSH / Pi 沿用各自
