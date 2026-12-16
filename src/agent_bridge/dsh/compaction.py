@@ -6,7 +6,7 @@ import logging
 import math
 from typing import Any
 
-from agent_bridge.agent_workspace.compaction import compaction_reserve
+from agent_bridge.agent_workspace.compaction import compaction_reserve, effective_context_window
 from agent_bridge.agent_workspace.models import WorkspaceModel
 from agent_bridge.core.domain import ValidationError
 
@@ -86,9 +86,15 @@ def _tui_preset_patches(
 
 
 def _model_policy(model: WorkspaceModel) -> dict[str, Any]:
-    context_window = model["context_window"]
+    configured_window = model["context_window"]
+    context_window = effective_context_window(configured_window)
     max_tokens = model["max_tokens"]
     reserve = compaction_reserve(context_window)
+    if context_window != configured_window:
+        logger.warning(
+            "DSH 上下文窗口低于最小兼容值，注入时抬升 model=%s context_window=%s effective=%s",
+            model["id"], configured_window, context_window,
+        )
     if max_tokens > reserve:
         logger.warning(
             "DSH 输出上限超过压缩总预算，将提前压缩 model=%s context_window=%s max_tokens=%s reserve=%s",

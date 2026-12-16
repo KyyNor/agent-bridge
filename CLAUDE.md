@@ -231,7 +231,7 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
   服务、路由与代理按 `agent` 参数分发，**不写中心 `if/elif`**。
 
 配置分层（两种 Agent 共享，`dsh/config.py`）：`DshConfigService` 负责全局运行配置
-（DSH/Pi 各自的启动命令模板、空闲阈值、公共 Base URL、可用模型与上下文/输出上限）与组级配置
+（DSH/Pi 各自的启动命令模板、空闲阈值、公共 Base URL、自动获取的可选模型目录与单次输出上限）与组级配置
 （`linux_user` / `default_model` / `api_key`）的校验、脱敏与 edit_token 并发保护。
 组级 Linux 用户映射在两种 Agent 间共享，不重复配置。
 
@@ -350,8 +350,11 @@ DSH 专属语义（`dsh/`）：
   不改写 profile 文件）。代价：DSH 配置编辑器拒绝修改被命令行覆盖层接管的行，
   注入期间这两行在 DSH 设置界面中只读。API Key 只经 `AGENT_BRIDGE_DSH_API_KEY`
   环境变量传递，不落盘。
-- **托管压缩总预算**：显式窗口采用 `max(ceil(context_window × 15%), 35000)`，
-  窗口必须大于 35000；0 沿用上游。公共计算在 `agent_workspace/compaction.py`，
+- **托管压缩总预算**：显式窗口采用 `max(ceil(context_window × 15%), 35000)`，0 沿用上游。
+  保存不再拒绝 ≤35000 的窗口：DSH `compaction-basic` 加载要求 `thresholdRatio > 默认 retainRatio(0.16)`
+  且压力预算为正，窗口 ≤35000 时 35000 预留无法成立，因此注入侧统一把显式窗口抬升至
+  `MIN_MANAGED_CONTEXT_WINDOW=41667`（`ceil(35000 / 0.84)`），Pi 与 DSH 使用同一抬升窗口与 35000 预留；
+  0 仍不声明。公共计算在 `agent_workspace/compaction.py`，
   DSH 按模型扣除输出预留后设置额外余量，并在 `dsh/compaction.py` 合并实际 preset
   内的压缩器；Pi Web/终端写按模型的 `compaction.modelOverrides`。DSH ACP 同样接入。
   TUI 运行期注册的内置 preset 通过 `@deepseek-harness-tui/dsh-tui/preset-patch`
@@ -362,8 +365,18 @@ DSH 专属语义（`dsh/`）：
 - **模型目录按 ID 保存**。`dsh_runtime_config.model_configs_json` 保存模型 ID、上下文长度、
   单次输出上限、图片输入。升级前的旧行按模型展开全局上限和原图片开关，首次保存写入目录。
   旧 API 可读取兼容字段，不能用旧全局上限覆盖已分开的逐模型值。编辑令牌覆盖完整目录和全局默认模型。
+  模型列表通过管理接口 `POST /api/v1/agent-workspace/runtime-config/models`（别名 `/api/v1/dsh/runtime-config/models`）
+  从 OpenAI 兼容端点自动获取；临时 `api_key` 只用于本次请求，不持久化、不写日志或异常；
+  Base URL 拒绝凭据/查询串/片段，日志仅记录 scheme+host+path。
+  上下文依次解析 `context_window` / `context_length` / `max_input_tokens` / `max_model_len`，
+  缺失时兜底管理接口 `/api/models/details`（保留路径前缀）与单模型 `/models/{id}`（保留斜杠，
+  仅接受匹配 ID 或无 ID 响应）；兜底受 30s 总预算与 20 次单模型查询上限约束，均无则 0；
+  图片输入只解析输入侧模态（`->` 左侧），拿不到不设置。省略 `base_url` 沿用已保存配置
+  （缺省回落公共配置），显式空串直接回落公共配置；响应回显 `base_url` 与 `base_url_source`。
+  前端不再手工添加模型或编辑上下文，仅编辑单次输出上限与图片输入。
 - DSH 与 Pi 共用 `WorkspaceModel` 和逐模型声明。上限为 0 省略该键，不能改用 DSH
-  `defaultContextWindow`，因为同名内置模型会抢先匹配。上限须为整数，窗口非零须大于 35000。
+  `defaultContextWindow`，因为同名内置模型会抢先匹配。上限须为整数；
+  `model_declaration` 对非零窗口应用最小兼容窗口抬升（见上），0 不声明。
   图片输入只用于工作台，`true` 写文本和图片，`false` 写纯文本，未设置的旧模型省略 `input`。
   新模型默认关闭图片。缺省字段不改该模型的已保存值。
 - 工作台下次启动时用小组默认模型，未配置则用全局默认，两者均不设置则由 Agent 决定。

@@ -1489,6 +1489,29 @@ export interface DshRuntimeConfigUpdate {
   expected_edit_token?: string | null
 }
 
+/** 拉取工作台模型列表的临时连接参数；api_key 仅本次使用，不保存。 */
+export interface WorkspaceModelFetchRequest {
+  base_url?: string
+  api_key?: string
+}
+
+/** 模型端点返回的单个模型及自动解析到的元数据。 */
+export interface WorkspaceModelFetchItem {
+  id: string
+  context_window: number
+  context_source: string
+  max_output_tokens?: number
+  supports_vision?: boolean
+}
+
+export type WorkspaceModelBaseUrlSource = 'form' | 'saved' | 'public_model_config'
+
+export interface WorkspaceModelFetchResult {
+  base_url: string
+  base_url_source: WorkspaceModelBaseUrlSource
+  models: WorkspaceModelFetchItem[]
+}
+
 /** 工作台可选的 Coding Agent 后端标识（`/agent-workspace/*` 的 `agent` 参数）。 */
 export type WorkspaceAgent = 'dsh' | 'pi'
 

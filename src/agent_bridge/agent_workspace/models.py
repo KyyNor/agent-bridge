@@ -2,6 +2,8 @@
 
 from typing import TypedDict
 
+from agent_bridge.agent_workspace.compaction import effective_context_window
+
 
 class WorkspaceModel(TypedDict):
     id: str
@@ -22,7 +24,7 @@ def model_declaration(model: WorkspaceModel) -> dict[str, object]:
     vision = model["supports_vision"]
     if vision is not None:
         entry["input"] = ["text", "image"] if vision else ["text"]
-    if window := model["context_window"]:
+    if window := effective_context_window(model["context_window"]):
         entry["contextWindow"] = window
     if output := model["max_tokens"]:
         entry["maxTokens"] = output

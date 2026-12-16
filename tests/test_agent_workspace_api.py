@@ -266,7 +266,7 @@ def test_workspace_models_round_trip_and_legacy_put_preserves_distinct_limits(cl
 
 @pytest.mark.parametrize(("extra", "status"), [
     ({"model_configs": [{"id": "m"}, {"id": " m"}]}, 400),
-    ({"model_configs": [{"id": "m", "context_window": 35_000}]}, 400),
+    ({"model_configs": [{"id": "m", "context_window": -1}]}, 422),
     ({"model_configs": [{"id": "m", "context_window": True}]}, 422),
     ({"model_configs": [{"id": "m", "max_tokens": 12.5}]}, 422),
     ({"model_configs": [{"id": "m", "supports_vision": "true"}]}, 422),

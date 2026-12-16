@@ -70,6 +70,18 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     expected_edit_token: str | None = None
 
 
+class WorkspaceModelFetchRequest(BaseModel):
+    """自动获取工作台模型列表的临时连接参数。
+
+    ``api_key`` 只用于单次拉取，不持久化；这里刻意不加长度/格式约束，
+    避免 FastAPI 422 响应把提交的密钥原样回显到错误详情里。
+    """
+
+    # None = 请求未携带（沿用已保存配置）；空字符串 = 显式回落到公共模型配置。
+    base_url: str | None = Field(default=None, max_length=2048)
+    api_key: str | None = None
+
+
 class DshWorkspaceAuthorizeRequest(BaseModel):
     """选择能力平面；留空表示进入不带任何 MCP 的工作台。
 
