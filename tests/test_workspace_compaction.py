@@ -5,7 +5,12 @@ import math
 import pytest
 
 from agent_bridge.agent_workspace.models import workspace_model
-from agent_bridge.agent_workspace.compaction import compaction_reserve
+from agent_bridge.agent_workspace.compaction import (
+    MIN_MANAGED_CONTEXT_WINDOW,
+    compaction_reserve,
+    effective_context_window,
+)
+from agent_bridge.agent_workspace.models import model_declaration
 from agent_bridge.agent_workspace.pi_injection import build_settings_payload
 from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh.compaction import build_compaction_overlay
@@ -13,15 +18,35 @@ from agent_bridge.dsh.config import normalize_context_window
 from agent_bridge.dsh.injection import dump_entry_list, load_entry_list
 
 
-@pytest.mark.parametrize(('window', 'reserve'), [(0, 0), (200_000, 35_000), (233_333, 35_000), (233_334, 35_001), (1_000_000, 150_000)])
+@pytest.mark.parametrize(('window', 'reserve'), [
+    (0, 0), (1, 35_000), (32_000, 35_000), (35_000, 35_000),
+    (200_000, 35_000), (233_333, 35_000), (233_334, 35_001), (1_000_000, 150_000),
+])
 def test_reserve_boundary(window, reserve):
     assert compaction_reserve(window) == reserve
 
 
-@pytest.mark.parametrize('window', [1, 34_999, 35_000])
-def test_small_window_rejected_at_config_boundary(window):
-    with pytest.raises(ValidationError, match='35000'):
-        normalize_context_window(window)
+@pytest.mark.parametrize('window', [1, 8_000, 34_999, 35_000, 41_666])
+def test_small_window_is_saved_and_lifted_for_injection(window):
+    assert normalize_context_window(window) == window
+    assert effective_context_window(window) == MIN_MANAGED_CONTEXT_WINDOW
+
+
+def test_small_context_window_uses_reserve_35000_and_dsh_compatible_policy():
+    entries = profile_entries()
+    patches = build_compaction_overlay(
+        entries, models=[workspace_model('m', context_window=8_000, max_tokens=2_048)]
+    )
+    policy = patches[0]['config']['plugins'][1]['config'][0]['config']['modelPolicies'][1]
+    assert policy['headroomTokens'] == 35_000 - 2_048
+    assert policy['thresholdRatio'] > 0.16
+    assert policy['maxTokens'] == 16_384
+    declaration = model_declaration(workspace_model('m', context_window=8_000, max_tokens=2_048))
+    assert declaration['contextWindow'] == MIN_MANAGED_CONTEXT_WINDOW
+    settings = build_settings_payload(
+        {}, default_model='m', models=[workspace_model('m', context_window=8_000, max_tokens=2_048)]
+    )
+    assert settings['compaction']['modelOverrides']['agent-bridge/m'] == {'reserveTokens': 35_000}
 
 
 def profile_entries():

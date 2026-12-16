@@ -17,7 +17,6 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-from agent_bridge.agent_workspace.compaction import compaction_reserve
 from agent_bridge.agent_workspace.models import WorkspaceModel, workspace_model
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
@@ -26,6 +25,7 @@ from agent_bridge.agent_workspace.pi_versions import (
 from agent_bridge.core.domain import ValidationError, require_admin_user
 from agent_bridge.core.editing import attach_edit_token, require_edit_token
 from agent_bridge.core.timeutil import utc_iso
+from agent_bridge.dsh.model_fetch import fetch_workspace_models
 
 logger = logging.getLogger(__name__)
 
@@ -123,10 +123,12 @@ def normalize_token_limit(value: int | None, *, label: str) -> int:
 
 
 def normalize_context_window(value: int | None) -> int:
-    """校验上下文长度；0 表示不声明（沿用 CLI 自身默认）。"""
-    result = normalize_token_limit(value, label="上下文长度")
-    compaction_reserve(result)
-    return result
+    """校验上下文长度；0 表示不声明（沿用 CLI 自身默认）。
+
+    小窗口不再在保存时拒绝：注入侧会按最小兼容窗口抬升并由托管压缩预留
+    35000 tokens（见 ``agent_workspace/compaction.py``）。
+    """
+    return normalize_token_limit(value, label="上下文长度")
 
 
 def normalize_max_tokens(value: int | None) -> int:
@@ -289,6 +291,31 @@ class DshConfigService:
     def runtime_config_for_runtime(self) -> dict[str, Any]:
         """runtime 服务读取入口：补齐默认值与 Base URL 回落，不附带 edit token。"""
         return self._resolve_runtime_config()
+
+    def fetch_models(
+        self,
+        actor: str,
+        *,
+        base_url: str = "",
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """从 OpenAI 兼容端点拉取模型列表，并解析上下文与图片元数据。
+
+        ``api_key`` 只用于本次拉取，不持久化、不写日志或异常信息。
+        """
+        require_admin_user(actor, self.admins)
+        supplied = normalize_base_url(base_url)
+        endpoint = supplied or normalize_base_url(str(self._resolve_runtime_config().get("base_url") or ""))
+        if not endpoint:
+            raise ValidationError("尚未配置 Base URL，请填写 Base URL 或先配置 Agent 工作台公共模型接入")
+        key = str(api_key or "").strip()
+        if len(key) > 4096:
+            raise ValidationError("API Key 过长")
+        if "\n" in key or "\r" in key:
+            raise ValidationError("API Key 格式不正确")
+        models = fetch_workspace_models(endpoint, api_key=key)
+        logger.info("工作台模型列表获取完成 base_url=%s count=%d actor=%s", endpoint, len(models), actor)
+        return {"base_url": endpoint, "models": models}
 
     def save_runtime_config(
         self,

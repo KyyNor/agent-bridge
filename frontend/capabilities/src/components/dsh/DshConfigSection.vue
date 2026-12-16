@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Plus, Trash2 } from '@lucide/vue'
+import { Trash2 } from '@lucide/vue'
 import { api } from '../../api/client'
 import type { AccessGroup, DshGroupConfig, DshRuntimeConfig, PiVersions, WorkspaceModelConfig } from '../../api/types'
 import { formatLocalDatetime } from '../../lib/time'
-import { modelConfigFor, validateWorkspaceModels } from '../../lib/workspaceModelConfig'
+import { configsFromFetchedModels, modelConfigFor, validateWorkspaceModels } from '../../lib/workspaceModelConfig'
 import { Card, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
@@ -28,7 +28,7 @@ function runtimeConfigForm(config?: DshRuntimeConfig) {
     idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
     base_url: config?.base_url ?? '',
     default_model: config?.default_model ?? '',
-    rows: models.length ? models.map(({ id }) => newRow(id)) : [newRow()],
+    rows: models.map(({ id }) => newRow(id)),
     settings: new Map(models.map(model => [model.id, model])),
   }
 }
@@ -37,6 +37,10 @@ const runtimeForm = ref(runtimeConfigForm())
 const runtimeSaving = ref(false)
 const runtimeError = ref('')
 const runtimeMessage = ref('')
+const modelFetching = ref(false)
+const modelFetchError = ref('')
+const modelFetchMessage = ref('')
+const modelFetchApiKey = ref('')
 const piVersions = ref<PiVersions | null>(null)
 
 const groupConfigs = ref<DshGroupConfig[]>([])
@@ -89,6 +93,8 @@ async function loadRuntimeConfig() {
     runtimeConfig.value = config
     runtimeForm.value = runtimeConfigForm(config)
     runtimeError.value = ''
+    modelFetchError.value = ''
+    modelFetchMessage.value = ''
   } catch (e: any) {
     runtimeConfig.value = null
     runtimeError.value = e.message || '无法加载工作台运行配置'
@@ -121,13 +127,29 @@ async function loadGroups() {
   }
 }
 
-function addModelRow() {
-  runtimeForm.value.rows.push(newRow())
+function removeModelRow(key: number) {
+  runtimeForm.value.rows = runtimeForm.value.rows.filter(row => row.key !== key)
 }
 
-function removeModelRow(key: number) {
-  const rows = runtimeForm.value.rows.filter(row => row.key !== key)
-  runtimeForm.value.rows = rows.length ? rows : [newRow()]
+async function fetchModelsFromEndpoint() {
+  if (modelFetching.value) return
+  modelFetching.value = true
+  modelFetchError.value = ''
+  modelFetchMessage.value = ''
+  try {
+    const result = await api.fetchDshRuntimeModels({
+      base_url: runtimeForm.value.base_url.trim(),
+      api_key: modelFetchApiKey.value.trim() || undefined,
+    })
+    runtimeForm.value.settings = configsFromFetchedModels(result.models, runtimeForm.value.settings)
+    runtimeForm.value.rows = result.models.map(model => newRow(model.id))
+    modelFetchApiKey.value = ''
+    modelFetchMessage.value = `已从端点获取 ${result.models.length} 个模型`
+  } catch (e: any) {
+    modelFetchError.value = e.message || '获取模型列表失败'
+  } finally {
+    modelFetching.value = false
+  }
 }
 
 function updateModel(model: WorkspaceModelConfig, updates: Partial<Omit<WorkspaceModelConfig, 'id'>>) {
@@ -265,56 +287,77 @@ async function saveGroupConfig() {
           </div>
         </div>
         <div class="space-y-2">
-          <div class="text-sm font-medium">可用模型</div>
-          <div class="hidden gap-2 px-2 text-xs text-muted-foreground lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_8rem_2rem]" aria-hidden="true">
-            <span>模型 ID</span><span>上下文长度</span><span>单次输出上限</span><span>图片输入</span>
+          <div class="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <div class="text-sm font-medium">可用模型</div>
+              <div class="mt-1 text-xs text-muted-foreground">
+                从当前 Base URL 的 OpenAI 兼容 <code class="font-mono">/models</code> 接口自动获取；上下文长度由端点元数据解析，不再手工填写
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <Input
+                v-model="modelFetchApiKey" type="password" autocomplete="off"
+                placeholder="本次拉取用 API Key（可选，不保存）"
+                class="h-8 w-60 font-mono text-xs"
+                aria-label="本次拉取模型列表用 API Key"
+              />
+              <Button variant="outline" size="sm" :disabled="modelFetching || !runtimeConfig" @click="fetchModelsFromEndpoint()">
+                {{ modelFetching ? '获取中...' : '从端点获取模型列表' }}
+              </Button>
+            </div>
           </div>
-          <div
-            v-for="(row, index) in modelRows" :key="row.key"
-            class="grid grid-cols-2 items-center gap-2 rounded-md border p-2 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_8rem_2rem]"
-          >
-            <Input
-              v-model="runtimeForm.rows[index].id" class="col-span-2 min-w-0 font-mono text-xs lg:col-span-1"
-              :aria-label="`第 ${index + 1} 行模型 ID`" placeholder="模型 ID，如 deepseek-flash"
-            />
-            <label class="min-w-0 space-y-1 text-xs">
-              <span class="lg:sr-only">上下文长度</span>
-              <Input
-                :model-value="row.config.context_window === 0 ? '' : row.config.context_window"
-                :disabled="!row.config.id" type="number" min="0" max="10000000" step="1" placeholder="沿用上游"
-                @update:model-value="updateModel(row.config, { context_window: Number($event) })"
-              />
-            </label>
-            <label class="min-w-0 space-y-1 text-xs">
-              <span class="lg:sr-only">单次输出上限</span>
-              <Input
-                :model-value="row.config.max_tokens === 0 ? '' : row.config.max_tokens"
-                :disabled="!row.config.id" type="number" min="0" max="10000000" step="1" placeholder="沿用上游"
-                @update:model-value="updateModel(row.config, { max_tokens: Number($event) })"
-              />
-            </label>
-            <label class="flex items-center gap-1.5 text-xs">
-              <input
-                type="checkbox" class="size-4 rounded" :disabled="!row.config.id"
-                :checked="row.config.supports_vision === true"
-                :indeterminate.prop="row.config.supports_vision === null"
-                :aria-label="`${row.config.id || '当前模型'}支持图片`"
-                @change="updateModel(row.config, { supports_vision: !row.config.supports_vision })"
-              />
-              {{ row.config.supports_vision === null ? '沿用上游' : '支持图片' }}
-            </label>
-            <Button
-              variant="outline" size="icon" class="size-8 justify-self-end"
-              :aria-label="`删除模型 ${row.config.id || index + 1}`" :disabled="modelRows.length === 1 && !row.config.id"
-              @click="removeModelRow(row.key)"
+          <p class="text-xs text-muted-foreground">
+            拉取用 API Key 仅用于本次请求，不保存、不写入日志；留空时不携带 Authorization。上下文长度仅展示，每个模型只可编辑单次输出上限与图片输入。
+          </p>
+          <div v-if="modelFetchError" role="alert" class="text-xs text-destructive">{{ modelFetchError }}</div>
+          <div v-else-if="modelFetchMessage" class="text-xs text-success">{{ modelFetchMessage }}</div>
+          <div v-if="!modelRows.length" class="rounded-md border border-dashed p-4 text-center text-xs text-muted-foreground">
+            暂无可用模型，请点击「从端点获取模型列表」
+          </div>
+          <template v-else>
+            <div class="hidden gap-2 px-2 text-xs text-muted-foreground lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_8rem_2rem]" aria-hidden="true">
+              <span>模型 ID</span><span>上下文长度（自动）</span><span>单次输出上限</span><span>图片输入</span>
+            </div>
+            <div
+              v-for="(row, index) in modelRows" :key="row.key"
+              class="grid grid-cols-2 items-center gap-2 rounded-md border p-2 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_8rem_2rem]"
             >
-              <Trash2 :size="14" />
-            </Button>
-          </div>
-          <p class="text-xs text-muted-foreground">上下文长度和单次输出上限以 token 为单位，留空或填 0 沿用上游。</p>
-          <Button variant="outline" size="sm" :disabled="modelRows.length >= 200" @click="addModelRow()">
-            <Plus :size="14" class="mr-1" />添加模型
-          </Button>
+              <div class="col-span-2 min-w-0 font-mono text-xs lg:col-span-1" :title="row.config.id">
+                <span class="block truncate">{{ row.config.id }}</span>
+                <span class="sr-only">{{ `第 ${index + 1} 行模型 ID` }}</span>
+              </div>
+              <div class="min-w-0 text-xs text-muted-foreground lg:text-foreground">
+                <span class="lg:sr-only">上下文长度：</span>
+                {{ row.config.context_window > 0 ? row.config.context_window.toLocaleString() : '由上游决定' }}
+              </div>
+              <label class="min-w-0 space-y-1 text-xs">
+                <span class="lg:sr-only">单次输出上限</span>
+                <Input
+                  :model-value="row.config.max_tokens === 0 ? '' : row.config.max_tokens"
+                  type="number" min="0" max="10000000" step="1" placeholder="沿用上游"
+                  :aria-label="`${row.config.id || '当前模型'}单次输出上限`"
+                  @update:model-value="updateModel(row.config, { max_tokens: Number($event) })"
+                />
+              </label>
+              <label class="flex items-center gap-1.5 text-xs">
+                <input
+                  type="checkbox" class="size-4 rounded"
+                  :checked="row.config.supports_vision === true"
+                  :indeterminate.prop="row.config.supports_vision === null"
+                  :aria-label="`${row.config.id || '当前模型'}支持图片`"
+                  @change="updateModel(row.config, { supports_vision: !row.config.supports_vision })"
+                />
+                {{ row.config.supports_vision === null ? '沿用上游' : '支持图片' }}
+              </label>
+              <Button
+                variant="outline" size="icon" class="size-8 justify-self-end"
+                :aria-label="`删除模型 ${row.config.id || index + 1}`" @click="removeModelRow(row.key)"
+              >
+                <Trash2 :size="14" />
+              </Button>
+            </div>
+          </template>
+          <p class="text-xs text-muted-foreground">上下文长度来自端点，不再手工配置；单次输出上限以 token 为单位，留空或填 0 沿用上游。</p>
         </div>
         <label class="grid items-center gap-2 text-sm sm:grid-cols-[12rem_1fr]">
           <span>全局默认模型</span>
@@ -345,7 +388,7 @@ async function saveGroupConfig() {
           <span v-else-if="runtimeConfig.updated_at" class="text-xs text-muted-foreground">更新于 {{ formatLocalDatetime(runtimeConfig.updated_at) }}</span>
         </div>
         <div class="text-xs text-muted-foreground">
-          公共模型接入与 API Key 对两种工作台同时生效；API Key 只经进程环境变量传递，不落盘。
+          公共模型接入对两种工作台同时生效；组级 API Key 只经进程环境变量传递，不落盘。
         </div>
 
         <div class="border-t border-border pt-4">
@@ -428,7 +471,7 @@ async function saveGroupConfig() {
                   <option value="">沿用全局默认</option>
                   <option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option>
                 </select>
-                <Input v-else v-model="groupForm.default_model" placeholder="请先在运行配置中添加可用模型" class="font-mono text-xs" />
+                <Input v-else v-model="groupForm.default_model" placeholder="请先在运行配置中获取可用模型" class="font-mono text-xs" />
                 <span v-if="!defaultModelValid" class="text-xs text-destructive">不在全局可用模型列表中</span>
               </div>
             </div>

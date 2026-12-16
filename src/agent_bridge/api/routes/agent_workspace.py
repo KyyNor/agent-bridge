@@ -27,6 +27,7 @@ from agent_bridge.api.schemas import (
     DshGroupConfigUpdateRequest,
     DshRuntimeConfigUpdateRequest,
     DshWorkspaceAuthorizeRequest,
+    WorkspaceModelFetchRequest,
 )
 
 
@@ -139,6 +140,16 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             expected_edit_token=payload.expected_edit_token,
         )
 
+    def fetch_runtime_models(
+        payload: WorkspaceModelFetchRequest,
+        current_actor: str = Depends(actor),
+    ) -> dict[str, Any]:
+        return service.dsh_configs.fetch_models(
+            current_actor,
+            base_url=payload.base_url,
+            api_key=payload.api_key,
+        )
+
     def get_pi_versions(current_actor: str = Depends(actor)) -> dict[str, Any]:
         """托管的 Pi 依赖版本清单（钉死精确版本，随 Agent Bridge 发布）。"""
         return {
@@ -158,6 +169,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         save_group_config=save_group_config,
         get_runtime_config=get_runtime_config,
         save_runtime_config=save_runtime_config,
+        fetch_runtime_models=fetch_runtime_models,
         get_pi_versions=get_pi_versions,
     )
 
@@ -196,6 +208,9 @@ def create_agent_workspace_routes(service, actor) -> APIRouter:
     )
     router.add_api_route("/runtime-config", handlers.get_runtime_config, methods=["GET"])
     router.add_api_route("/runtime-config", handlers.save_runtime_config, methods=["PUT"])
+    router.add_api_route(
+        "/runtime-config/models", handlers.fetch_runtime_models, methods=["POST"]
+    )
     router.add_api_route("/pi-versions", handlers.get_pi_versions, methods=["GET"])
     return router
 
@@ -221,4 +236,7 @@ def create_dsh_routes(service, actor) -> APIRouter:
     )
     router.add_api_route("/runtime-config", handlers.get_runtime_config, methods=["GET"])
     router.add_api_route("/runtime-config", handlers.save_runtime_config, methods=["PUT"])
+    router.add_api_route(
+        "/runtime-config/models", handlers.fetch_runtime_models, methods=["POST"]
+    )
     return router

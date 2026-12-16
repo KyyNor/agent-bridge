@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 
-from agent_bridge.agent_workspace.compaction import compaction_reserve
+from agent_bridge.agent_workspace.compaction import compaction_reserve, effective_context_window
 from agent_bridge.agent_workspace.models import workspace_model
 from agent_bridge.agent_workspace.pi_injection import build_settings_payload
 from agent_bridge.agent_workspace.terminal_adapter import TUI_PLUGIN_LIST
@@ -69,15 +69,16 @@ def compressors(entries):
 MODELS = [
     workspace_model('verify-text', context_window=200_000, max_tokens=32_768, supports_vision=False),
     workspace_model('verify-vision', context_window=1_000_000, max_tokens=65_536, supports_vision=True),
+    workspace_model('verify-small', context_window=8_000, max_tokens=2_048, supports_vision=False),
     workspace_model('verify-upstream'),
 ]
 
 
 def verify_budget(config):
     policies = {p['model']: p for p in config['modelPolicies'] if p['provider'] == 'agent-bridge'}
-    assert set(policies) == {'verify-text', 'verify-vision'}
+    assert set(policies) == {model['id'] for model in MODELS if model['context_window']}
     for model in MODELS:
-        window, output = model['context_window'], model['max_tokens']
+        window, output = effective_context_window(model['context_window']), model['max_tokens']
         if not window:
             continue
         policy = policies[model['id']]
@@ -137,7 +138,7 @@ def verify_dsh_runtime(command, *, env, root, entries, check_presets=False, prof
     assert data['defaultModel'] == {'provider': 'agent-bridge', 'model': 'verify-vision'}
     for expected, model in zip(MODELS[:2], data['models'], strict=True):
         assert model['id'] == expected['id']
-        assert model['context']['contextWindow'] == expected['context_window']
+        assert model['context']['contextWindow'] == effective_context_window(expected['context_window'])
         assert model['defaultMaxTokens'] == expected['max_tokens']
         assert ('image' in model['inputModalities']) == expected['supports_vision']
     return data['presets']
@@ -231,7 +232,7 @@ if (settings.reserveTokens !== expected || shouldCompact(boundary,window,setting
 console.log(`Pi: model=${modelId}, window=${window}, reserve=${settings.reserveTokens}, PASS`);
 '''.replace('SETTINGS', json.dumps((args.pi_root / 'dist/core/settings-manager.js').resolve().as_uri())).replace('COMPACTION', json.dumps((args.pi_root / 'dist/core/compaction/compaction.js').resolve().as_uri()))
         for model in MODELS:
-            window = model['context_window']
+            window = effective_context_window(model['context_window'])
             if window:
                 subprocess.run(['node', '--input-type=module', '-e', javascript,
                                 json.dumps([settings, model['id'], window, compaction_reserve(window)])],
