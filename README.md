@@ -213,16 +213,19 @@ linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链�
   小组默认模型优先。小组留空时使用全局默认模型，两处都留空时由 Agent 决定。
   删除还被小组引用的模型前，先更改小组默认模型。
 - **AI Vision 接入（全局）**：启用并填写 `ai_vision_url`、登录邮箱、登录密码（只写不回显，
-  响应只返回 `ai_vision_password_set`，用 `clear_ai_vision_password` 清除）、可选空间 ID
-  与采集模式（`full` / `privacy`）。启用后，Pi / DSH 的 Web 工作台、终端与工作流 ACP 启动前
-  会按需执行官方 `aiv connect pi|dsh`：宿主机需为目标 Linux 用户预装 `aiv` CLI（PATH 或
-  `~/.local/bin`，也可用 `AGENT_BRIDGE_AIVISION_BIN` 指定路径），账号登录态保存在该用户
-  HOME 的 `~/.aivision/config.json`。接入按配置指纹幂等（平台 URL、账号密码摘要、空间、
-  采集模式、DSH profile 与 `aiv` 版本）：首次、配置变化或本地登记缺失时才重新登录并接入，
-  已接入且未变化时每次启动只做本地检查，不重复下载/安装；失败只记日志不阻塞启动，下次启动
-  重试。清空 URL 或关闭启用后，下次启动会移除托管的原生登记（Pi settings 包条目与
-  `observ-pi.json`；DSH 托管 `cordis.patch.yml` 块与 `dsh plugin remove observ-dsh`），
-  保留其他用户配置。
+  响应只返回 `ai_vision_password_set`，用 `clear_ai_vision_password` 清除）、可选空间 ID 覆盖
+  与采集模式（`full` / `privacy`）。默认不填空间 ID：首次接入会按工作台归属用户自动查找
+  同名 AI Vision 空间（`Agent Bridge · <归属用户>`，个人工作台按业务用户、共享工作台按
+  Linux 用户），不存在则自动新建并复用，空间 ID 记入 0600 本地标记；显式填写时沿用指定
+  空间。启用后，Pi / DSH 的 Web 工作台、终端与工作流 ACP 启动前会按需执行官方
+  `aiv connect pi|dsh`：宿主机需为目标 Linux 用户预装 `aiv` CLI（PATH 或 `~/.local/bin`，
+  也可用 `AGENT_BRIDGE_AIVISION_BIN` 指定路径），账号登录态保存在该用户 HOME 的
+  `~/.aivision/config.json`。接入按配置指纹幂等（平台 URL、账号密码摘要、空间模式与解析到
+  的空间 ID、采集模式、DSH profile 与 `aiv` 版本）：首次、配置变化或本地登记缺失时才重新
+  登录并接入，已接入且未变化时每次启动只做本地检查，不重复下载/安装；失败只记日志不阻塞
+  启动，下次启动重试。清空 URL 或关闭启用后，下次启动会移除托管的原生登记（Pi settings
+  包条目与 `observ-pi.json`；DSH 托管 `cordis.patch.yml` 块与
+  `dsh plugin remove observ-dsh`），保留其他用户配置与远端空间。
 
 在「可用模型」里勾选对应模型的「支持图片」，例如只给同一网关下的视觉模型勾选。
 拉取后的模型清单可删除不需要的条目，但仍被小组默认模型引用的模型必须先改小组默认才能删除。

@@ -438,10 +438,10 @@ async function saveGroupConfig() {
               </div>
             </div>
             <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
-              <div class="text-sm">空间 ID <span class="text-xs text-muted-foreground">(可选)</span></div>
+              <div class="text-sm">空间 ID <span class="text-xs text-muted-foreground">(可选覆盖)</span></div>
               <div class="space-y-1">
-                <Input v-model="runtimeForm.ai_vision_space_id" placeholder="留空使用账号默认/个人空间" class="font-mono text-xs" />
-                <div class="text-xs text-muted-foreground">团队空间请填写 Space UUID；留空沿用账号登录后选中的空间。</div>
+                <Input v-model="runtimeForm.ai_vision_space_id" placeholder="留空按用户自动创建/复用空间" class="font-mono text-xs" />
+                <div class="text-xs text-muted-foreground">通常无需填写：留空时按当前工作台归属用户自动查找同名 AI Vision 空间并复用，不存在则自动新建（个人工作台按业务用户，共享工作台按 Linux 用户）。仅需强制指定已有空间时填写 Space UUID。</div>
               </div>
             </div>
             <div class="grid grid-cols-[12rem_1fr] items-center gap-4">

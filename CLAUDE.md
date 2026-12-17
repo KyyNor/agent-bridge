@@ -544,16 +544,29 @@ DSH 专属语义（`dsh/`）：
 
 管理员在「Agent 工作台 Runtime」全局配置中可启用 AI Vision 并填写平台 URL、登录邮箱、
 登录密码（只写不回显，响应仅 `ai_vision_password_set`，`clear_ai_vision_password` 清除）、
-可选空间 ID 与采集模式（`full`/`privacy`），存储于 `dsh_runtime_config` 的
-`ai_vision_*` 列。`aiv connect` 的账号模式需要先完成 `aiv auth login`（SpaceKey 只能查询/
+可选空间 ID 覆盖与采集模式（`full`/`privacy`），存储于 `dsh_runtime_config` 的
+`ai_vision_*` 列。默认不填写空间 ID：按工作台归属用户自动管理 AI Vision 空间——个人工作台按
+业务用户（`runtime_owner`），共享工作台按映射的 Linux 用户，工作流 ACP 按触发业务用户；空间名
+为确定性的 `Agent Bridge · <owner>`。首次接入先 `aiv space list` 解析 tabwriter 文本查找同名
+空间，没有才 `aiv space create --name ... --description ...`（创建失败或输出异常时复查列表以
+复用并发/重试产生的空间），再 `aiv space use <space-id>` 并 `aiv connect`；解析失败的列表输出
+按失败处理，不得误判“无空间”而新建。解析到的空间 ID 记入 0600 标记
+（`space_mode`/`space_owner`/`space_name`/`space_id`/`resolved_space_id`）并纳入配置指纹。
+显式填写 `space_id` 时沿用覆盖行为（不 list/create，直接 `aiv space use`）。同一 Linux HOME
+的 `aiv` 账号 profile（`agent-bridge`）的选中空间是共享状态，登录→选空间→connect 按
+HOME+profile 串行执行，防止并发串空间。停用（清空 URL 或 `ai_vision_enabled=false`）只移除
+本地托管登记与标记，不删除远端空间也不清理账号 profile；重新启用自动模式会按名称复用原空间；
+切换账号/邮箱/密码或归属用户会重新解析或在新账号下新建对应空间。
+`aiv connect` 的账号模式需要先完成 `aiv auth login`（SpaceKey 只能查询/
 铸令牌，不能创建 Agent；网页一次性安装授权也不适合无人值守），因此启用时要求三项齐全；
 `aiv` CLI 须已在宿主机 PATH 或目标用户 `~/.local/bin`（可用 `AGENT_BRIDGE_AIVISION_BIN`
 指定绝对路径），缺失时告警跳过。
 接入逻辑集中在 `agent_workspace/ai_vision.py`：每次 Pi/DSH 启动只做本地指纹与登记核验
 （标记文件 `<配置目录>/.agent-bridge-ai-vision-<agent>-<block>.json`，0600，只含密码摘要
-不含明文），配置未变且本地登记完整即跳过；首次、配置指纹变化（URL、邮箱、密码摘要、
-空间、采集模式、profiles、`aiv` 版本）或本地登记缺失时才以目标 Linux 用户身份执行
-`aiv auth login --password-stdin`（密码只经 stdin）、`aiv space use`（有空间时）与
+不含明文），配置未变且本地登记完整即跳过（自动模式命中指纹时无需再联网 list）；首次、
+配置指纹变化（URL、邮箱、密码摘要、空间模式/归属/解析到的空间 ID、采集模式、profiles、
+`aiv` 版本）或本地登记缺失时才以目标 Linux 用户身份执行
+`aiv auth login --password-stdin`（密码只经 stdin）、自动空间解析或 `aiv space use` 与
 `aiv connect <pi|dsh> --config-dir ... [--profiles ...] --collection-mode ...
 --profile agent-bridge`。重复接入会重新下载插件并调用宿主包管理器，**禁止每次启动无条件
 执行**；失败只记日志不阻塞启动、不写成功标记，下次启动自动重试。Pi/DSH 的账号会话分别
