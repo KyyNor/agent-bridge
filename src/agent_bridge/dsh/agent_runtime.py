@@ -22,6 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh import injection
+from agent_bridge.agent_workspace import ai_vision
 from agent_bridge.agent_workspace.launcher import LinuxIdentity, resolve_linux_identity
 
 logger = logging.getLogger(__name__)
@@ -75,13 +76,16 @@ class DshAgentRuntimeResolver:
     """按业务用户解析 group 级 DSH 配置并准备用户级配置目录。"""
 
     def __init__(
-        self, *, configs: Any, access: Any, passwd_lookup: Any = None, config_reader: Any = None
+        self, *, configs: Any, access: Any, passwd_lookup: Any = None, config_reader: Any = None,
+        launcher: Any = None,
     ) -> None:
         self._configs = configs
         self._access = access
         self._passwd_lookup = passwd_lookup
         # 读取 DSH 生效配置的入口（默认 ``dsh --dump-config``），测试可替换。
         self._config_reader = config_reader
+        # AI Vision 接入使用的降权命令执行器（默认 PopenDshLauncher）。
+        self._launcher = launcher
 
     def resolve_execution(
         self, actor: str | None, owner_group_key: str | None, *, model: str | None = None
@@ -144,6 +148,18 @@ class DshAgentRuntimeResolver:
             config_reader=self._config_reader,
         )
         resolved = replace(resolved, model_overlay=tuple(overlay or ()))
+        # 工作流 ACP 同样在启动前按管理员配置按需接入 AI Vision（覆盖 acp profile）。
+        ai_vision.ensure_for_configs(
+            configs=self._configs,
+            launcher=self._launcher,
+            agent="dsh",
+            block_key="acp",
+            profiles=("acp",),
+            identity=identity,
+            config_dir=dsh_home,
+            binary_hint=command,
+            label=actor or "",
+        )
         logger.info(
             "DSH agent 执行绑定已解析 actor=%s group=%s linux_user=%s model=%s dsh_home=%s",
             actor,

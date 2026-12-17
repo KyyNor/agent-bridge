@@ -137,6 +137,13 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             model_vision=payload.model_vision,
             context_window=payload.context_window,
             max_tokens=payload.max_tokens,
+            ai_vision_enabled=payload.ai_vision_enabled,
+            ai_vision_url=payload.ai_vision_url,
+            ai_vision_email=payload.ai_vision_email,
+            ai_vision_password=payload.ai_vision_password,
+            clear_ai_vision_password=payload.clear_ai_vision_password,
+            ai_vision_space_id=payload.ai_vision_space_id,
+            ai_vision_collection_mode=payload.ai_vision_collection_mode,
             expected_edit_token=payload.expected_edit_token,
         )
 

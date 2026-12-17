@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from agent_bridge.agent_workspace import process_tree
+from agent_bridge.agent_workspace import ai_vision, process_tree
 from agent_bridge.agent_workspace.adapter import WorkspaceLaunchPlan
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
 from agent_bridge.agent_workspace.launcher import (
@@ -88,6 +88,9 @@ class DshWorkspaceAdapter:
     #: 就绪探测路径。通用 runtime 的 ``_probe_port`` 直接读该属性，
     #: 缺失会在探测里抛 AttributeError 并被吞成 False，导致永远等不到就绪。
     probe_path = "/"
+    #: AI Vision 接入作用域：标记文件与 ``aiv connect dsh --profiles`` 的 profile 列表。
+    ai_vision_block_key = "web"
+    ai_vision_profiles: tuple[str, ...] = ("web",)
 
     def __init__(
         self,
@@ -136,13 +139,14 @@ class DshWorkspaceAdapter:
             model_binding,
             mark=process_tree.runtime_mark_value(scope, runtime_key),
         )
+        dsh_binary = dsh_binary_from_command(str(runtime_config.get("web_command") or ""))
         # 插件必须先于 web 进程安装完毕：运行中的 DSH 不会热加载 profile 变更，
         # 后装插件只会在下次重启后出现（首访竞态）。
         self._install_plugins(
             runtime_owner,
             identity=identity,
             config_dir=config_dir,
-            dsh_binary=dsh_binary_from_command(str(runtime_config.get("web_command") or "")),
+            dsh_binary=dsh_binary,
             specs=plugins.read_plugin_list(),
         )
         # 模型覆盖必须在插件安装之后读取生效配置：首装会初始化 web profile。
@@ -151,7 +155,7 @@ class DshWorkspaceAdapter:
             identity,
             model_binding,
             env=env,
-            dsh_binary=dsh_binary_from_command(str(runtime_config.get("web_command") or "")),
+            dsh_binary=dsh_binary,
         )
         memory_overlay = None
         if self._memory is not None:
@@ -159,6 +163,12 @@ class DshWorkspaceAdapter:
                 config_dir=config_dir, identity=identity, workspace=workspace, env=env,
                 mcp_url=self.mcp_url, harness="dsh", launcher=self._launcher,
             )
+        self._sync_ai_vision(
+            identity=identity,
+            config_dir=config_dir,
+            binary_hint=dsh_binary,
+            label=runtime_owner,
+        )
         command = build_dsh_command(
             str(runtime_config.get("web_command") or ""),
             port,
@@ -222,6 +232,27 @@ class DshWorkspaceAdapter:
             config_dir = str(state.get("config_dir") or "")
             if config_dir:
                 remove_mcp_overlay(workspace_overlay_path(Path(config_dir)))
+
+    def _sync_ai_vision(
+        self,
+        *,
+        identity: LinuxIdentity,
+        config_dir: Path,
+        binary_hint: str = "",
+        label: str = "",
+    ) -> None:
+        """按管理员配置准备 AI Vision 接入（按需执行，失败不阻塞启动）。"""
+        ai_vision.ensure_for_configs(
+            configs=self._configs,
+            launcher=self._launcher,
+            agent=self.slug,
+            block_key=self.ai_vision_block_key,
+            profiles=self.ai_vision_profiles,
+            identity=identity,
+            config_dir=config_dir,
+            binary_hint=binary_hint,
+            label=label or identity.user,
+        )
 
     # -- 插件首装 --
 

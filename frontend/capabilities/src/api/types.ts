@@ -1463,6 +1463,13 @@ export interface DshRuntimeConfig {
   base_url_source: 'global' | 'public_model_config' | ''
   model_configs: WorkspaceModelConfig[]
   default_model: string
+  /** AI Vision 可观测平台接入（Pi / DSH 启动时按需自动接入）。 */
+  ai_vision_enabled: boolean
+  ai_vision_url: string
+  ai_vision_email: string
+  ai_vision_password_set: boolean
+  ai_vision_space_id: string
+  ai_vision_collection_mode: 'full' | 'privacy'
   updated_at: string | null
   edit_token: string
 }
@@ -1474,6 +1481,14 @@ export interface DshRuntimeConfigUpdate {
   base_url: string
   model_configs: WorkspaceModelConfig[]
   default_model: string
+  ai_vision_enabled?: boolean
+  ai_vision_url?: string
+  ai_vision_email?: string
+  /** 留空保持不变；显式清除需同时传 clear_ai_vision_password。 */
+  ai_vision_password?: string | null
+  clear_ai_vision_password?: boolean
+  ai_vision_space_id?: string
+  ai_vision_collection_mode?: 'full' | 'privacy'
   expected_edit_token?: string | null
 }
 

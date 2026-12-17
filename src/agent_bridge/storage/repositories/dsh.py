@@ -106,7 +106,9 @@ class DshConfigRepository:
                 """
                 SELECT web_command, pi_web_command, idle_timeout_minutes, base_url,
                        available_models_json, model_vision_json, context_window, max_tokens,
-                       model_configs_json, default_model, updated_at
+                       model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
+                       ai_vision_email, ai_vision_password, ai_vision_space_id,
+                       ai_vision_collection_mode, updated_at
                 FROM dsh_runtime_config WHERE id = 1
                 """
             ).fetchone()
@@ -122,6 +124,12 @@ class DshConfigRepository:
                 "max_tokens": 0,
                 "model_configs": None,
                 "default_model": "",
+                "ai_vision_enabled": 0,
+                "ai_vision_url": "",
+                "ai_vision_email": "",
+                "ai_vision_password": "",
+                "ai_vision_space_id": "",
+                "ai_vision_collection_mode": "full",
                 "updated_at": None,
             }
         config = dict(row)
@@ -149,6 +157,12 @@ class DshConfigRepository:
         max_tokens: int = 0,
         model_configs: list[WorkspaceModel] | None = None,
         default_model: str = "",
+        ai_vision_enabled: bool = False,
+        ai_vision_url: str = "",
+        ai_vision_email: str = "",
+        ai_vision_password: str = "",
+        ai_vision_space_id: str = "",
+        ai_vision_collection_mode: str = "full",
     ) -> dict[str, Any]:
         updated_at = utc_iso()
         with self._connect() as conn:
@@ -157,9 +171,11 @@ class DshConfigRepository:
                 INSERT INTO dsh_runtime_config (
                   id, web_command, pi_web_command, idle_timeout_minutes, base_url,
                   available_models_json, model_vision_json, context_window, max_tokens,
-                  model_configs_json, default_model, updated_at
+                  model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
+                  ai_vision_email, ai_vision_password, ai_vision_space_id,
+                  ai_vision_collection_mode, updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
@@ -171,6 +187,12 @@ class DshConfigRepository:
                   max_tokens = excluded.max_tokens,
                   model_configs_json = excluded.model_configs_json,
                   default_model = excluded.default_model,
+                  ai_vision_enabled = excluded.ai_vision_enabled,
+                  ai_vision_url = excluded.ai_vision_url,
+                  ai_vision_email = excluded.ai_vision_email,
+                  ai_vision_password = excluded.ai_vision_password,
+                  ai_vision_space_id = excluded.ai_vision_space_id,
+                  ai_vision_collection_mode = excluded.ai_vision_collection_mode,
                   updated_at = excluded.updated_at
                 """,
                 (
@@ -184,6 +206,12 @@ class DshConfigRepository:
                     max_tokens,
                     json.dumps(model_configs, ensure_ascii=False) if model_configs is not None else None,
                     default_model,
+                    1 if ai_vision_enabled else 0,
+                    ai_vision_url,
+                    ai_vision_email,
+                    ai_vision_password,
+                    ai_vision_space_id,
+                    ai_vision_collection_mode,
                     updated_at,
                 ),
             )

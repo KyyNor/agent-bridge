@@ -617,6 +617,12 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
   max_tokens INTEGER NOT NULL DEFAULT 0,
   model_configs_json TEXT,
   default_model TEXT NOT NULL DEFAULT '',
+  ai_vision_enabled INTEGER NOT NULL DEFAULT 0,
+  ai_vision_url TEXT NOT NULL DEFAULT '',
+  ai_vision_email TEXT NOT NULL DEFAULT '',
+  ai_vision_password TEXT NOT NULL DEFAULT '',
+  ai_vision_space_id TEXT NOT NULL DEFAULT '',
+  ai_vision_collection_mode TEXT NOT NULL DEFAULT 'full',
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS model_evaluation_runs (

@@ -480,6 +480,13 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             # NULL 表示尚未保存新目录，读取时按旧值无损展开。
             "model_configs_json": "TEXT",
             "default_model": "TEXT NOT NULL DEFAULT ''",
+            # AI Vision 接入（管理员配置；密码只在内部读取与原值快照中使用）。
+            "ai_vision_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "ai_vision_url": "TEXT NOT NULL DEFAULT ''",
+            "ai_vision_email": "TEXT NOT NULL DEFAULT ''",
+            "ai_vision_password": "TEXT NOT NULL DEFAULT ''",
+            "ai_vision_space_id": "TEXT NOT NULL DEFAULT ''",
+            "ai_vision_collection_mode": "TEXT NOT NULL DEFAULT 'full'",
         },
     )
     store._ensure_columns(conn, "dsh_group_configs", {"default_model": "TEXT NOT NULL DEFAULT ''"})

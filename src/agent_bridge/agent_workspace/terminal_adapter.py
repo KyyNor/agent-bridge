@@ -60,6 +60,8 @@ class DshTerminalAdapter(TerminalAdapter, DshWorkspaceAdapter):
     plugin_profile = "tui"
     mark_env = "AGENT_BRIDGE_DSH_TERMINAL_RUNTIME"
     port_base = 48600
+    ai_vision_block_key = "tui"
+    ai_vision_profiles: tuple[str, ...] = ("tui",)
 
     def config_dir(self, identity, runtime_owner):
         return ensure_user_config_dir(identity, ".config", "agent-bridge", "dsh-terminal", owner_name=runtime_owner)
@@ -96,6 +98,7 @@ class DshTerminalAdapter(TerminalAdapter, DshWorkspaceAdapter):
                 config_dir=config_dir, identity=identity, workspace=workspace, env=env,
                 mcp_url=self.mcp_url, harness="dsh", launcher=self._launcher,
             )
+        self._sync_ai_vision(identity=identity, config_dir=config_dir, binary_hint=binary, label=runtime_owner)
         command = [binary, "--profile", self.plugin_profile]
         for patch in (model_overlay, overlay, memory_overlay):
             if patch is not None:
@@ -109,6 +112,7 @@ class PiTerminalAdapter(TerminalAdapter, PiWorkspaceAdapter):
     display_name = "Pi Agent 终端"
     mark_env = "AGENT_BRIDGE_PI_TERMINAL_RUNTIME"
     port_base = 48700
+    ai_vision_block_key = "tui"
 
     def config_dir(self, identity, runtime_owner):
         return ensure_user_config_dir(identity, ".config", "agent-bridge", "pi-terminal", owner_name=runtime_owner)
