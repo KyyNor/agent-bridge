@@ -37,7 +37,7 @@ from typing import Any
 
 import httpx
 
-from agent_bridge.agent_workspace import pi_injection, pi_versions
+from agent_bridge.agent_workspace import ai_vision, pi_injection, pi_versions
 from agent_bridge.agent_workspace.pi_versions import normalize_pi_web_command
 from agent_bridge.agent_workspace import process_tree
 from agent_bridge.agent_workspace.adapter import WorkspaceLaunchPlan
@@ -103,6 +103,8 @@ class PiWorkspaceAdapter:
     # 未启用密码时 pi-web 的首页直接可达；启用密码时首页 307 到 /login，
     # 两者都是 <500，故以 /api/home 作为就绪探测更明确。
     probe_path = "/api/home"
+    #: AI Vision 接入作用域：Web 与终端使用不同的隔离配置目录与标记名。
+    ai_vision_block_key = "web"
 
     def __init__(self, *, configs, launcher=None, mcp_url: str, memory=None) -> None:
         self._configs = configs
@@ -149,6 +151,9 @@ class PiWorkspaceAdapter:
         log_path: Path,
     ) -> WorkspaceLaunchPlan:
         config_dir = self.config_dir(identity, runtime_owner)
+        # AI Vision 接入（若启用）先于托管 settings 写入：``pi install`` 可能重写
+        # settings.json，随后由 pi_injection 合并托管条目时会保留其 packages 登记。
+        self._sync_ai_vision(identity=identity, config_dir=config_dir, label=runtime_owner)
         base_url = str(model_binding.get("base_url") or "")
         models = model_binding.get("model_configs", [])
         default_model = str(model_binding.get("default_model") or "") if base_url else ""
@@ -211,6 +216,19 @@ class PiWorkspaceAdapter:
             probe_path=self.probe_path,
             display_name=self.display_name,
             auth_secret=password,
+        )
+
+    def _sync_ai_vision(self, *, identity: LinuxIdentity, config_dir: Path, label: str = "") -> None:
+        """按管理员配置准备 AI Vision 接入（按需执行，失败不阻塞启动）。"""
+        ai_vision.ensure_for_configs(
+            configs=self._configs,
+            launcher=self._launcher,
+            agent=self.slug,
+            block_key=self.ai_vision_block_key,
+            profiles=(),
+            identity=identity,
+            config_dir=config_dir,
+            label=label or identity.user,
         )
 
     def needs_proxy_auth(self) -> bool:

@@ -67,6 +67,16 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     # 单次输出上限（token），语义与取值校验同 context_window；0 = 不声明
     # （DSH 32768、Pi 16384）。
     max_tokens: int | None = Field(default=None, ge=0, le=10_000_000)
+    # AI Vision 接入配置。除密码外语义同 pi_web_command：None = 未携带，保留
+    # 已保存值；密码只写不回显（响应仅返回 ai_vision_password_set），且刻意不加
+    # 长度/格式约束，避免 422 响应把提交的密码回显到错误详情里。
+    ai_vision_enabled: bool | None = None
+    ai_vision_url: str | None = Field(default=None, max_length=2048)
+    ai_vision_email: str | None = Field(default=None, max_length=320)
+    ai_vision_password: str | None = None
+    clear_ai_vision_password: bool = False
+    ai_vision_space_id: str | None = Field(default=None, max_length=128)
+    ai_vision_collection_mode: str | None = Field(default=None, max_length=16)
     expected_edit_token: str | None = None
 
 

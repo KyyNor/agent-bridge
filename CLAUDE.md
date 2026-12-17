@@ -496,6 +496,38 @@ DSH 专属语义（`dsh/`）：
   隔离：成员的个人签发/撤销（含进入/停止另一 scope）不会使共享 capability
   失效，反之亦然。个人 capability 仍是 24 小时 TTL。
 
+### AI Vision 接入（Pi / DSH）
+
+管理员在「Agent 工作台 Runtime」全局配置中可启用 AI Vision 并填写平台 URL、登录邮箱、
+登录密码（只写不回显，响应仅 `ai_vision_password_set`，`clear_ai_vision_password` 清除）、
+可选空间 ID 与采集模式（`full`/`privacy`），存储于 `dsh_runtime_config` 的
+`ai_vision_*` 列。`aiv connect` 的账号模式需要先完成 `aiv auth login`（SpaceKey 只能查询/
+铸令牌，不能创建 Agent；网页一次性安装授权也不适合无人值守），因此启用时要求三项齐全；
+`aiv` CLI 须已在宿主机 PATH 或目标用户 `~/.local/bin`（可用 `AGENT_BRIDGE_AIVISION_BIN`
+指定绝对路径），缺失时告警跳过。
+接入逻辑集中在 `agent_workspace/ai_vision.py`：每次 Pi/DSH 启动只做本地指纹与登记核验
+（标记文件 `<配置目录>/.agent-bridge-ai-vision-<agent>-<block>.json`，0600，只含密码摘要
+不含明文），配置未变且本地登记完整即跳过；首次、配置指纹变化（URL、邮箱、密码摘要、
+空间、采集模式、profiles、`aiv` 版本）或本地登记缺失时才以目标 Linux 用户身份执行
+`aiv auth login --password-stdin`（密码只经 stdin）、`aiv space use`（有空间时）与
+`aiv connect <pi|dsh> --config-dir ... [--profiles ...] --collection-mode ...
+--profile agent-bridge`。重复接入会重新下载插件并调用宿主包管理器，**禁止每次启动无条件
+执行**；失败只记日志不阻塞启动、不写成功标记，下次启动自动重试。Pi/DSH 的账号会话分别
+保存在各自 Linux 用户 HOME 的 `~/.aivision/config.json`，接入产物保留在各自隔离配置目录
+（DSH_HOME / PI_CODING_AGENT_DIR），不进数据目录。
+接入钩子覆盖全部现有启动入口：`PiWorkspaceAdapter.build_launch_plan`（Pi Web 与终端共用，
+但终端块键为 `tui`）、`DshWorkspaceAdapter.build_launch_plan`（web profile）、
+`DshTerminalAdapter.build_launch_plan`（tui profile）与 `DshAgentRuntimeResolver.resolve_execution`
+（ACP profile）。同一 DSH_HOME 的 web/tui/acp 通过不同块键/标记隔离，按需只重接缺失或变化
+的 profile。Pi 接入在托管 `settings.json` 写入之前执行，避免 `pi install` 覆盖托管设置；
+DSH 接入在模型覆盖解析之后执行，不改变现有模型/MCP/记忆覆盖层语义。新增 Agent 启动入口
+必须调用 `ai_vision.ensure_for_configs`，不得在中心服务写 `if/elif`。
+停用（清空 URL 或 `ai_vision_enabled=false`）时，下次启动按官方停采指引只移除 AI Vision
+托管登记：Pi 过滤掉 `aivision/pi/versions` 下的包条目并删除 `observ-pi.json`；DSH 移除
+`cordis.patch.yml` 的 `AIVISION-OBSERV-DSH` 托管块并尽力执行
+`dsh plugin --profile <p> remove observ-dsh`，随后仅在其他块标记不存在时删除
+`aivision/<agent>`；其他用户插件与配置必须保留。不得把切换 Privacy 当作停采。
+
 ## 工作流
 
 工作流是受 Pydantic 校验的结构化 DAG，不再执行 `workflow.js`：

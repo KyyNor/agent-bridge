@@ -1,0 +1,778 @@
+"""Pi / DSH 启动前的 AI Vision 接入准备。
+
+AI Vision（https://antgroup.github.io/ai-vision/）提供 ``aiv connect pi|dsh``
+自动接入：首次接入会从平台下载并校验采集插件，写入宿主原生登记
+（Pi 的 ``settings.json`` 包条目与 ``observ-pi.json``；DSH 各 profile 的
+``cordis.patch.yml`` 托管块与 ``observ-dsh.json``），并把上报凭据保存在对应
+配置目录的 ``aivision/<agent>/`` 下。插件运行期会用保存的 Agent 凭据自动刷新
+短期上报令牌，因此**不需要每次启动都执行 ``aiv connect``**：
+
+- 管理员在全局运行配置中启用 AI Vision 并填写平台 URL、账号、空间等；
+- 每次 Pi/DSH 启动（Web 工作台、终端、工作流 ACP）只做本地指纹与登记状态检查；
+  指纹覆盖平台 URL、账号密码摘要、空间、采集模式、DSH profiles 与 ``aiv`` CLI
+  版本，配置变化或本地登记缺失时才重新执行登录与 ``aiv connect``；
+- 接入失败只记录告警，不阻塞 Pi/DSH 正常启动，下次启动自动重试；
+- 清空 URL 或关闭启用时，下次启动按官方“停采/卸载”指引只移除 AI Vision 的
+  托管登记（不删除宿主其他插件或用户配置），停止继续采集。
+
+凭据与配置隔离沿用工作台模型：``aiv`` 登录态保存在目标 Linux 用户的
+``~/.aivision/config.json``（0600），接入产物写在各自的隔离配置目录
+（DSH_HOME / PI_CODING_AGENT_DIR），不进入 Agent Bridge 数据目录。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from agent_bridge.agent_workspace import safe_files
+from agent_bridge.agent_workspace.launcher import LinuxIdentity
+from agent_bridge.core.timeutil import utc_iso
+
+logger = logging.getLogger(__name__)
+
+# ``aiv`` 账号 profile 名：固定名避免覆盖用户自己的 profile。
+ACCOUNT_PROFILE = "agent-bridge"
+# 可选指定 aiv 可执行文件的绝对路径（默认在目标用户 PATH 与 ~/.local/bin 中查找）。
+AIV_BIN_ENV = "AGENT_BRIDGE_AIVISION_BIN"
+# 每个配置目录的接入状态标记（0600，归属目标 Linux 用户）。
+MARKER_PREFIX = ".agent-bridge-ai-vision-"
+MARKER_SCHEMA_VERSION = 1
+# 管理命令超时：登录/空间切换短，connect 包含插件下载与宿主包管理器安装。
+AUTH_TIMEOUT_SECONDS = 60.0
+CONNECT_TIMEOUT_SECONDS = 240.0
+CLEANUP_TIMEOUT_SECONDS = 60.0
+VERSION_TIMEOUT_SECONDS = 15.0
+
+# DSH 的 observ-dsh 托管块标记（与 AI Vision 安装器一致）。
+DSH_OBSERV_MARK_BEGIN = "# AIVISION-OBSERV-DSH-BEGIN"
+DSH_OBSERV_MARK_END = "# AIVISION-OBSERV-DSH-END"
+_DSH_PATCH_HEADER = (
+    "# Your patch layer for this dsh profile, applied after every bundle layer:\n"
+    "# a top-level YAML array of loader patch entries (id-targeted config\n"
+    "# overrides, disables, and insert lists; `!!js` expressions allowed).\n"
+)
+
+_LOCKS_GUARD = threading.Lock()
+_CONFIG_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_SECRET_PATTERN = re.compile(r"aiv-(?:agent|install)-[A-Za-z0-9._-]+")
+
+
+@dataclass(frozen=True)
+class AiVisionSettings:
+    """管理端保存的 AI Vision 接入配置（密码只在内存中用于登录）。"""
+
+    enabled: bool = False
+    url: str = ""
+    email: str = ""
+    password: str = ""
+    space_id: str = ""
+    collection_mode: str = "full"
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "AiVisionSettings":
+        payload = raw if isinstance(raw, dict) else {}
+        mode = str(payload.get("collection_mode") or "full").strip().lower()
+        return cls(
+            enabled=bool(payload.get("enabled")),
+            url=str(payload.get("url") or "").strip().rstrip("/"),
+            email=str(payload.get("email") or "").strip(),
+            password=str(payload.get("password") or ""),
+            space_id=str(payload.get("space_id") or "").strip(),
+            collection_mode=mode if mode in {"full", "privacy"} else "full",
+        )
+
+    @property
+    def active(self) -> bool:
+        return bool(self.enabled and self.url and self.email and self.password)
+
+
+def _config_lock(agent: str, config_dir: Path) -> threading.Lock:
+    key = (agent, str(config_dir))
+    with _LOCKS_GUARD:
+        lock = _CONFIG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CONFIG_LOCKS[key] = lock
+        return lock
+
+
+def _marker_path(config_dir: Path, agent: str, block_key: str) -> Path:
+    return Path(config_dir) / f"{MARKER_PREFIX}{agent}-{block_key}.json"
+
+
+def _safe_tail(text: str, limit: int = 500) -> str:
+    """日志尾部：单行、截断并遮蔽形如上报/安装令牌的值。"""
+    cleaned = _SECRET_PATTERN.sub("[redacted]", str(text or ""))
+    cleaned = " | ".join(line.strip() for line in cleaned.splitlines() if line.strip())
+    return cleaned[-limit:]
+
+
+def _build_env(
+    identity: LinuxIdentity, *, agent: str, config_dir: Path, binary_hint: str = ""
+) -> dict[str, str]:
+    """构造 ``aiv`` 一次性命令环境：目标用户身份、隔离配置目录与优先 PATH。"""
+    env = os.environ.copy()
+    env["HOME"] = str(identity.home)
+    env["USER"] = identity.user
+    env["LOGNAME"] = identity.user
+    if agent == "dsh":
+        env["DSH_HOME"] = str(config_dir)
+    elif agent == "pi":
+        env["PI_CODING_AGENT_DIR"] = str(config_dir)
+    # aiv CLI 官方安装到 ~/.local/bin；宿主 dsh/pi 二进制所在目录也优先。
+    path_entries = [str(identity.home / ".local" / "bin")]
+    if binary_hint:
+        parent = os.path.dirname(binary_hint)
+        if parent and parent != ".":
+            path_entries.append(parent)
+    inherited = env.get("PATH") or os.defpath
+    env["PATH"] = os.pathsep.join([*path_entries, inherited])
+    return env
+
+
+def _resolve_aiv_binary(env: dict[str, str], which: Callable[..., str | None]) -> str | None:
+    """查找可执行的 aiv CLI；显式路径无效时继续查 PATH，全部缺失返回 None。"""
+    configured = os.environ.get(AIV_BIN_ENV, "").strip()
+    if configured and os.path.isfile(configured) and os.access(configured, os.X_OK):
+        return configured
+    return which("aiv", path=env.get("PATH"))
+
+
+def _runner_supports_stdin(runner: Callable[..., Any]) -> bool:
+    try:
+        return "stdin_text" in inspect.signature(runner).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _run(
+    runner: Callable[..., Any],
+    *,
+    command: list[str],
+    env: dict[str, str],
+    cwd: Path,
+    identity: LinuxIdentity,
+    timeout_seconds: float,
+    stdin_text: str | None = None,
+) -> tuple[int, str, float]:
+    started = time.monotonic()
+    if stdin_text is not None:
+        if not _runner_supports_stdin(runner):
+            raise RuntimeError("当前 launcher 不支持通过 stdin 传递秘密")
+        code, output = runner(
+            command=command,
+            env=env,
+            cwd=cwd,
+            identity=identity,
+            timeout_seconds=timeout_seconds,
+            stdin_text=stdin_text,
+        )
+    else:
+        code, output = runner(
+            command=command,
+            env=env,
+            cwd=cwd,
+            identity=identity,
+            timeout_seconds=timeout_seconds,
+        )
+    return int(code), str(output or ""), time.monotonic() - started
+
+
+def _pi_package_path(package: Any, config_dir: Path) -> Path | None:
+    """解析 Pi ``settings.json.packages`` 条目对应的本地路径（与安装器一致）。"""
+    source = package.get("source") if isinstance(package, dict) else package
+    if not isinstance(source, str) or not source:
+        return None
+    path = Path(source).expanduser()
+    if not path.is_absolute() and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", source):
+        return None
+    return (path if path.is_absolute() else config_dir / path).resolve()
+
+
+def _telemetry_enabled(config: dict[str, Any], ingest_path: Path) -> bool:
+    configured = config.get("ingestConfig")
+    if config.get("enableTelemetry") is not True or not isinstance(configured, str):
+        return False
+    try:
+        return Path(configured).expanduser().resolve() == ingest_path.resolve()
+    except OSError:
+        return False
+
+
+def _installation_present(agent: str, config_dir: Path, profiles: tuple[str, ...]) -> bool:
+    """本地核验 AI Vision 产物与宿主原生登记是否就位（不访问网络）。"""
+    config_dir = Path(config_dir)
+    managed = config_dir / "aivision" / agent
+    installation = safe_files.read_managed_json(managed / "installation.json", label="AI Vision 安装记录")
+    ingest = safe_files.read_managed_json(managed / "ingest.json", label="AI Vision 接入凭据")
+    if not installation or not ingest:
+        return False
+    installed = installation.get("installed_path")
+    if not isinstance(installed, str) or not installed or not Path(installed).is_dir():
+        return False
+    if agent == "pi":
+        config = safe_files.read_managed_json(config_dir / "observ-pi.json", label="AI Vision Pi 配置")
+        if not _telemetry_enabled(config, managed / "ingest.json"):
+            return False
+        settings = safe_files.read_managed_json(config_dir / "settings.json", label="Pi settings")
+        packages = settings.get("packages")
+        if not isinstance(packages, list):
+            return False
+        expected = Path(installed).resolve()
+        return any(_pi_package_path(item, config_dir) == expected for item in packages)
+    if agent == "dsh":
+        config = safe_files.read_managed_json(managed / "observ-dsh.json", label="AI Vision DSH 配置")
+        if not _telemetry_enabled(config, managed / "ingest.json"):
+            return False
+        for profile in profiles:
+            text = safe_files.read_text_secure(
+                config_dir / "profiles" / profile / "cordis.patch.yml",
+                label="DSH profile patch",
+            )
+            if not text or "observ-dsh" not in text:
+                return False
+        return True
+    return False
+
+
+def _fingerprint(
+    *,
+    agent: str,
+    block_key: str,
+    settings: AiVisionSettings,
+    profiles: tuple[str, ...],
+    aiv_version: str,
+) -> str:
+    payload = {
+        "schema": MARKER_SCHEMA_VERSION,
+        "agent": agent,
+        "block": block_key,
+        "url": settings.url,
+        "email": settings.email,
+        # 只用摘要参与指纹，不把密码写入标记文件。
+        "password_sha256": hashlib.sha256(settings.password.encode("utf-8")).hexdigest(),
+        "space_id": settings.space_id,
+        "collection_mode": settings.collection_mode,
+        "profiles": list(profiles),
+        "aiv_version": aiv_version,
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _strip_dsh_managed_block(text: str) -> tuple[str, bool]:
+    """移除 install-profile 写入的 observ-dsh 托管块；保留其余自定义补丁。"""
+    begin = text.find(DSH_OBSERV_MARK_BEGIN)
+    end = text.find(DSH_OBSERV_MARK_END)
+    if begin < 0 or end < begin:
+        return text, False
+    updated = text[:begin] + text[end + len(DSH_OBSERV_MARK_END):]
+    updated = re.sub(r"\n{3,}", "\n\n", updated)
+    body = "\n".join(line for line in updated.splitlines() if not line.startswith("#")).strip()
+    if body in {"", "[]"}:
+        updated = _DSH_PATCH_HEADER + "\n[]\n"
+    return updated, True
+
+
+def _other_markers_exist(config_dir: Path, agent: str, current: Path) -> bool:
+    pattern = f"{MARKER_PREFIX}{agent}-*.json"
+    for candidate in config_dir.glob(pattern):
+        if candidate != current and not candidate.is_symlink():
+            return True
+    return False
+
+
+class AiVisionConnector:
+    """按配置把目标配置目录接入 AI Vision（幂等、失败不抛出）。"""
+
+    def __init__(self, *, launcher: Any, which: Callable[..., str | None] | None = None) -> None:
+        self._launcher = launcher
+        self._which = which
+
+    def sync(
+        self,
+        settings: AiVisionSettings,
+        *,
+        agent: str,
+        block_key: str,
+        identity: LinuxIdentity,
+        config_dir: Path,
+        profiles: tuple[str, ...] = (),
+        binary_hint: str = "",
+        label: str = "",
+    ) -> bool:
+        """同步接入状态；任何失败只记录日志并返回 False，不阻塞宿主启动。"""
+        try:
+            return self._sync(
+                settings,
+                agent=agent,
+                block_key=block_key,
+                identity=identity,
+                config_dir=Path(config_dir),
+                profiles=tuple(profiles),
+                binary_hint=binary_hint,
+                label=label,
+            )
+        except Exception:
+            logger.warning(
+                "AI Vision 接入准备异常（不阻塞启动）agent=%s user=%s config_dir=%s",
+                agent,
+                label or identity.user,
+                config_dir,
+                exc_info=True,
+            )
+            return False
+
+    def _sync(
+        self,
+        settings: AiVisionSettings,
+        *,
+        agent: str,
+        block_key: str,
+        identity: LinuxIdentity,
+        config_dir: Path,
+        profiles: tuple[str, ...],
+        binary_hint: str,
+        label: str,
+    ) -> bool:
+        if agent not in {"pi", "dsh"}:
+            return False
+        marker_path = _marker_path(config_dir, agent, block_key)
+        with _config_lock(agent, config_dir):
+            marker = safe_files.read_managed_json(marker_path, label="AI Vision 接入状态")
+            if not settings.enabled or not settings.url:
+                if marker:
+                    self._cleanup(
+                        agent=agent,
+                        block_key=block_key,
+                        identity=identity,
+                        config_dir=config_dir,
+                        profiles=profiles,
+                        binary_hint=binary_hint,
+                        label=label,
+                        marker_path=marker_path,
+                    )
+                return False
+            if not settings.email or not settings.password:
+                logger.warning(
+                    "AI Vision 已启用但缺少登录邮箱或密码，跳过接入 agent=%s user=%s config_dir=%s",
+                    agent,
+                    label or identity.user,
+                    config_dir,
+                )
+                return False
+            runner = getattr(self._launcher, "run_once", None)
+            if runner is None:
+                from agent_bridge.agent_workspace.launcher import PopenDshLauncher
+
+                runner = PopenDshLauncher().run_once
+            env = _build_env(identity, agent=agent, config_dir=config_dir, binary_hint=binary_hint)
+            which = self._which or shutil.which
+            aiv_bin = _resolve_aiv_binary(env, which)
+            if not aiv_bin:
+                logger.warning(
+                    "未找到可执行的 aiv CLI（已检查 %s、PATH 与目标用户 ~/.local/bin），"
+                    "跳过 AI Vision 接入 agent=%s user=%s config_dir=%s（不阻塞启动）",
+                    AIV_BIN_ENV,
+                    agent,
+                    label or identity.user,
+                    config_dir,
+                )
+                return False
+            cwd = identity.home if identity.home.is_dir() else config_dir
+            code, output, elapsed = _run(
+                runner,
+                command=[aiv_bin, "--version"],
+                env=env,
+                cwd=cwd,
+                identity=identity,
+                timeout_seconds=VERSION_TIMEOUT_SECONDS,
+            )
+            if code != 0:
+                logger.warning(
+                    "aiv CLI 版本检查失败 agent=%s user=%s exit=%s 耗时=%.1fs 输出=%s",
+                    agent,
+                    label or identity.user,
+                    code,
+                    elapsed,
+                    _safe_tail(output),
+                )
+                return False
+            version = next((line.strip() for line in output.splitlines() if line.strip()), "")
+            fingerprint = _fingerprint(
+                agent=agent,
+                block_key=block_key,
+                settings=settings,
+                profiles=profiles,
+                aiv_version=version,
+            )
+            if marker.get("fingerprint") == fingerprint and _installation_present(agent, config_dir, profiles):
+                logger.info(
+                    "AI Vision 已接入且配置未变化，跳过 agent=%s user=%s config_dir=%s provider=%s",
+                    agent,
+                    label or identity.user,
+                    config_dir,
+                    block_key,
+                )
+                return True
+            reason = "配置变化" if marker.get("fingerprint") and marker.get("fingerprint") != fingerprint else "首次接入或登记缺失"
+            logger.info(
+                "AI Vision 开始接入 agent=%s user=%s config_dir=%s endpoint=%s space=%s "
+                "collection_mode=%s profiles=%s reason=%s",
+                agent,
+                label or identity.user,
+                config_dir,
+                settings.url,
+                settings.space_id or "(default)",
+                settings.collection_mode,
+                ",".join(profiles) or "-",
+                reason,
+            )
+            login_code, login_output, login_elapsed = _run(
+                runner,
+                command=[
+                    aiv_bin,
+                    "auth",
+                    "login",
+                    "--endpoint",
+                    settings.url,
+                    "--email",
+                    settings.email,
+                    "--password-stdin",
+                    "--profile",
+                    ACCOUNT_PROFILE,
+                ],
+                env=env,
+                cwd=cwd,
+                identity=identity,
+                timeout_seconds=AUTH_TIMEOUT_SECONDS,
+                stdin_text=settings.password + "\n",
+            )
+            if login_code != 0:
+                logger.warning(
+                    "AI Vision 登录失败 agent=%s user=%s endpoint=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                    agent,
+                    label or identity.user,
+                    settings.url,
+                    login_code,
+                    login_elapsed,
+                    _safe_tail(login_output),
+                )
+                return False
+            if settings.space_id:
+                space_code, space_output, space_elapsed = _run(
+                    runner,
+                    command=[
+                        aiv_bin,
+                        "space",
+                        "use",
+                        settings.space_id,
+                        "--profile",
+                        ACCOUNT_PROFILE,
+                    ],
+                    env=env,
+                    cwd=cwd,
+                    identity=identity,
+                    timeout_seconds=AUTH_TIMEOUT_SECONDS,
+                )
+                if space_code != 0:
+                    logger.warning(
+                        "AI Vision 选择空间失败 agent=%s user=%s space=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                        agent,
+                        label or identity.user,
+                        settings.space_id,
+                        space_code,
+                        space_elapsed,
+                        _safe_tail(space_output),
+                    )
+                    return False
+            connect_command = [
+                aiv_bin,
+                "connect",
+                agent,
+                "--profile",
+                ACCOUNT_PROFILE,
+                "--config-dir",
+                str(config_dir),
+                "--collection-mode",
+                settings.collection_mode,
+            ]
+            if agent == "dsh":
+                connect_command.extend(["--profiles", ",".join(profiles or ("web",))])
+            connect_code, connect_output, connect_elapsed = _run(
+                runner,
+                command=connect_command,
+                env=env,
+                cwd=cwd,
+                identity=identity,
+                timeout_seconds=CONNECT_TIMEOUT_SECONDS,
+            )
+            if connect_code != 0:
+                logger.warning(
+                    "AI Vision 接入命令失败 agent=%s user=%s config_dir=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                    agent,
+                    label or identity.user,
+                    config_dir,
+                    connect_code,
+                    connect_elapsed,
+                    _safe_tail(connect_output),
+                )
+                return False
+            if not _installation_present(agent, config_dir, profiles):
+                logger.warning(
+                    "AI Vision connect 返回成功但本地登记核验未通过 agent=%s user=%s config_dir=%s（下次启动重试）",
+                    agent,
+                    label or identity.user,
+                    config_dir,
+                )
+                return False
+            ingest = safe_files.read_managed_json(
+                config_dir / "aivision" / agent / "ingest.json", label="AI Vision 接入凭据"
+            )
+            marker_payload = {
+                "schema": MARKER_SCHEMA_VERSION,
+                "agent": agent,
+                "block_key": block_key,
+                "fingerprint": fingerprint,
+                "profiles": list(profiles),
+                "endpoint": settings.url,
+                "space_id": str(ingest.get("space_id") or settings.space_id),
+                "agent_uuid": str(ingest.get("agent_uuid") or ""),
+                "collection_mode": settings.collection_mode,
+                "aiv_version": version,
+                "connected_at": utc_iso(),
+            }
+            safe_files.write_managed_json_atomic(
+                marker_path,
+                marker_payload,
+                uid=identity.uid,
+                gid=identity.gid,
+                label="AI Vision 接入状态",
+            )
+            logger.info(
+                "AI Vision 接入完成 agent=%s user=%s config_dir=%s endpoint=%s agent_uuid=%s "
+                "space_id=%s profiles=%s 耗时=%.1fs",
+                agent,
+                label or identity.user,
+                config_dir,
+                settings.url,
+                marker_payload["agent_uuid"] or "-",
+                marker_payload["space_id"] or "-",
+                ",".join(profiles) or "-",
+                connect_elapsed,
+            )
+            return True
+
+    def _cleanup(
+        self,
+        *,
+        agent: str,
+        block_key: str,
+        identity: LinuxIdentity,
+        config_dir: Path,
+        profiles: tuple[str, ...],
+        binary_hint: str,
+        label: str,
+        marker_path: Path,
+    ) -> None:
+        """停用 AI Vision：只移除托管的原生登记与托管文件，保留用户其他配置。"""
+        logger.info(
+            "AI Vision 已停用，移除托管接入登记 agent=%s user=%s config_dir=%s",
+            agent,
+            label or identity.user,
+            config_dir,
+        )
+        if agent == "pi":
+            self._cleanup_pi(identity=identity, config_dir=config_dir)
+        elif agent == "dsh":
+            self._cleanup_dsh(
+                identity=identity,
+                config_dir=config_dir,
+                profiles=profiles or (block_key,),
+                binary_hint=binary_hint,
+                label=label,
+            )
+        safe_files.unlink_if_exists(marker_path, label="AI Vision 接入状态")
+        if not _other_markers_exist(config_dir, agent, marker_path):
+            self._remove_managed_dir(config_dir, agent, label=label)
+
+    def _cleanup_pi(self, *, identity: LinuxIdentity, config_dir: Path) -> None:
+        settings_path = config_dir / "settings.json"
+        if settings_path.exists() and not settings_path.is_symlink():
+            payload = safe_files.read_managed_json(settings_path, label="Pi settings")
+            packages = payload.get("packages")
+            if isinstance(packages, list):
+                versions_dir = (config_dir / "aivision" / "pi" / "versions").resolve()
+                kept: list[Any] = []
+                removed = 0
+                for item in packages:
+                    resolved = _pi_package_path(item, config_dir)
+                    if resolved is not None and resolved.is_relative_to(versions_dir):
+                        removed += 1
+                        continue
+                    kept.append(item)
+                if removed:
+                    payload["packages"] = kept
+                    safe_files.write_managed_json_atomic(
+                        settings_path,
+                        payload,
+                        uid=identity.uid,
+                        gid=identity.gid,
+                        label="Pi settings",
+                    )
+                    logger.info(
+                        "AI Vision 已从 Pi settings.json 移除托管包条目 path=%s count=%d",
+                        settings_path,
+                        removed,
+                    )
+        safe_files.unlink_if_exists(config_dir / "observ-pi.json", label="AI Vision Pi 配置")
+
+    def _cleanup_dsh(
+        self,
+        *,
+        identity: LinuxIdentity,
+        config_dir: Path,
+        profiles: tuple[str, ...],
+        binary_hint: str,
+        label: str,
+    ) -> None:
+        env = _build_env(identity, agent="dsh", config_dir=config_dir, binary_hint=binary_hint)
+        dsh_bin: str | None = binary_hint or None
+        if dsh_bin and not os.path.isabs(dsh_bin):
+            dsh_bin = (self._which or shutil.which)("dsh", path=env.get("PATH"))
+        elif dsh_bin and not (os.path.isfile(dsh_bin) and os.access(dsh_bin, os.X_OK)):
+            dsh_bin = None
+        runner = getattr(self._launcher, "run_once", None)
+        cwd = identity.home if identity.home.is_dir() else config_dir
+        for profile in profiles:
+            patch = config_dir / "profiles" / profile / "cordis.patch.yml"
+            text = safe_files.read_text_secure(patch, label="DSH profile patch")
+            if text is not None:
+                updated, changed = _strip_dsh_managed_block(text)
+                if changed:
+                    safe_files.write_text_secure(
+                        patch,
+                        updated,
+                        uid=identity.uid,
+                        gid=identity.gid,
+                        label="DSH profile patch",
+                    )
+                    logger.info("AI Vision 已移除 DSH profile 托管块 path=%s", patch)
+            if runner is None or not dsh_bin:
+                continue
+            try:
+                code, output, elapsed = _run(
+                    runner,
+                    command=[dsh_bin, "plugin", "--profile", profile, "remove", "observ-dsh"],
+                    env=env,
+                    cwd=cwd,
+                    identity=identity,
+                    timeout_seconds=CLEANUP_TIMEOUT_SECONDS,
+                )
+                if code != 0:
+                    logger.warning(
+                        "AI Vision 移除 DSH profile 插件失败（托管块已清理）user=%s profile=%s exit=%s 耗时=%.1fs 输出=%s",
+                        label or identity.user,
+                        profile,
+                        code,
+                        elapsed,
+                        _safe_tail(output),
+                    )
+            except Exception:
+                logger.warning(
+                    "AI Vision 移除 DSH profile 插件异常（托管块已清理）user=%s profile=%s",
+                    label or identity.user,
+                    profile,
+                    exc_info=True,
+                )
+
+    @staticmethod
+    def _remove_managed_dir(config_dir: Path, agent: str, *, label: str) -> None:
+        """删除托管目录 ``aivision/<agent>``；拒绝跟随或删除软链路径。"""
+        parent = config_dir / "aivision"
+        managed = parent / agent
+        if parent.is_symlink() or managed.is_symlink():
+            logger.warning(
+                "AI Vision 托管目录是软链，跳过清理 user=%s path=%s",
+                label or "-",
+                managed,
+            )
+            return
+        try:
+            if managed.is_dir():
+                shutil.rmtree(managed)
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError:
+            logger.warning(
+                "AI Vision 托管目录清理失败 user=%s path=%s", label or "-", managed, exc_info=True
+            )
+
+
+def ensure_ai_vision(
+    settings: dict[str, Any] | AiVisionSettings | None,
+    *,
+    agent: str,
+    block_key: str,
+    identity: LinuxIdentity,
+    config_dir: Path,
+    profiles: tuple[str, ...] = (),
+    launcher: Any = None,
+    binary_hint: str = "",
+    label: str = "",
+) -> bool:
+    """跨 Agent 的统一入口：按管理配置准备指定配置目录的 AI Vision 接入。"""
+    resolved = settings if isinstance(settings, AiVisionSettings) else AiVisionSettings.from_dict(settings)
+    return AiVisionConnector(launcher=launcher).sync(
+        resolved,
+        agent=agent,
+        block_key=block_key,
+        identity=identity,
+        config_dir=config_dir,
+        profiles=profiles,
+        binary_hint=binary_hint,
+        label=label,
+    )
+
+
+def ensure_for_configs(
+    *,
+    configs: Any,
+    launcher: Any,
+    agent: str,
+    block_key: str,
+    identity: LinuxIdentity,
+    config_dir: Path,
+    profiles: tuple[str, ...] = (),
+    binary_hint: str = "",
+    label: str = "",
+) -> bool:
+    """从配置服务读取 AI Vision 配置并执行准备；配置服务不支持时静默跳过。"""
+    getter = getattr(configs, "ai_vision_config_for_runtime", None)
+    if not callable(getter):
+        return False
+    raw = getter()
+    if not isinstance(raw, dict):
+        return False
+    return ensure_ai_vision(
+        raw,
+        agent=agent,
+        block_key=block_key,
+        identity=identity,
+        config_dir=config_dir,
+        profiles=profiles,
+        launcher=launcher,
+        binary_hint=binary_hint,
+        label=label,
+    )

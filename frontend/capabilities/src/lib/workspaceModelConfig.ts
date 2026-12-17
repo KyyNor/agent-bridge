@@ -25,6 +25,11 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
     idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
     base_url: config?.base_url ?? '',
     default_model: config?.default_model ?? '',
+    ai_vision_enabled: config?.ai_vision_enabled ?? false,
+    ai_vision_url: config?.ai_vision_url ?? '',
+    ai_vision_email: config?.ai_vision_email ?? '',
+    ai_vision_space_id: config?.ai_vision_space_id ?? '',
+    ai_vision_collection_mode: config?.ai_vision_collection_mode ?? 'full',
     models,
   }
 }

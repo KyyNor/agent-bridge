@@ -143,6 +143,7 @@ class DshCommandRunner(Protocol):
         cwd: Path,
         identity: LinuxIdentity,
         timeout_seconds: float,
+        stdin_text: str | None = None,
     ) -> tuple[int, str]: ...
 
 
@@ -191,11 +192,14 @@ class PopenDshLauncher:
         cwd: Path,
         identity: LinuxIdentity,
         timeout_seconds: float,
+        stdin_text: str | None = None,
     ) -> tuple[int, str]:
         """同步执行一次性命令并等待结束，返回 ``(退出码, 输出尾部)``。
 
         超时按退出码 124 返回（与 ``timeout(1)`` 约定一致）；输出只保留
-        最近 4000 字符，供结构化日志定位失败原因。
+        最近 4000 字符，供结构化日志定位失败原因。``stdin_text`` 非空时经
+        stdin 传入（例如 ``aiv auth login --password-stdin``），不经命令行参数
+        或环境变量，避免密码出现在进程列表或日志中。
         """
         demotion = self._demotion_kwargs(identity)
 
@@ -204,16 +208,19 @@ class PopenDshLauncher:
                 return value.decode("utf-8", errors="replace")
             return str(value or "")
 
+        stdin_kwargs: dict[str, object] = (
+            {"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}
+        )
         try:
             result = subprocess.run(
                 command,
                 cwd=str(cwd),
                 env=env,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 errors="replace",
                 timeout=timeout_seconds,
+                **stdin_kwargs,
                 **demotion,
             )
         except subprocess.TimeoutExpired as exc:

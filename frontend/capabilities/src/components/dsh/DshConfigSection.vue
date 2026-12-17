@@ -40,6 +40,8 @@ const runtimeForm = ref(runtimeConfigForm())
 const runtimeSaving = ref(false)
 const runtimeError = ref('')
 const runtimeMessage = ref('')
+const aiVisionPassword = ref('')
+const aiVisionClearPassword = ref(false)
 const modelFetching = ref(false)
 const modelFetchError = ref('')
 const modelFetchMessage = ref('')
@@ -83,6 +85,13 @@ const modelListError = computed(() => workspaceModelListError(
 const defaultModelValid = computed(
   () => !groupForm.value.default_model || modelOptions.value.includes(groupForm.value.default_model),
 )
+const aiVisionValid = computed(() => {
+  const form = runtimeForm.value
+  if (!form.ai_vision_enabled) return true
+  const passwordReady = Boolean(aiVisionPassword.value)
+    || (Boolean(runtimeConfig.value?.ai_vision_password_set) && !aiVisionClearPassword.value)
+  return Boolean(form.ai_vision_url.trim() && form.ai_vision_email.trim() && passwordReady)
+})
 
 onMounted(async () => {
   await Promise.all([loadRuntimeConfig(), loadGroupConfigs(), loadGroups(), loadPiVersions()])
@@ -93,6 +102,8 @@ async function loadRuntimeConfig() {
     const config = await api.getDshRuntimeConfig()
     runtimeConfig.value = config
     runtimeForm.value = runtimeConfigForm(config)
+    aiVisionPassword.value = ''
+    aiVisionClearPassword.value = false
     runtimeError.value = ''
     modelFetchError.value = ''
     modelFetchMessage.value = ''
@@ -157,7 +168,7 @@ function updateModel(model: WorkspaceModelConfig, updates: Partial<Omit<Workspac
 }
 
 async function saveRuntimeConfig() {
-  if (!runtimeConfig.value || !idleTimeoutValid.value || modelListError.value) return
+  if (!runtimeConfig.value || !idleTimeoutValid.value || modelListError.value || !aiVisionValid.value) return
   runtimeSaving.value = true
   runtimeError.value = ''
   runtimeMessage.value = ''
@@ -169,10 +180,19 @@ async function saveRuntimeConfig() {
       base_url: runtimeForm.value.base_url.trim(),
       model_configs: modelRows.value.map(row => row.config).filter(model => model.id),
       default_model: runtimeForm.value.default_model,
+      ai_vision_enabled: runtimeForm.value.ai_vision_enabled,
+      ai_vision_url: runtimeForm.value.ai_vision_url.trim(),
+      ai_vision_email: runtimeForm.value.ai_vision_email.trim(),
+      ai_vision_password: aiVisionPassword.value || null,
+      clear_ai_vision_password: aiVisionClearPassword.value,
+      ai_vision_space_id: runtimeForm.value.ai_vision_space_id.trim(),
+      ai_vision_collection_mode: runtimeForm.value.ai_vision_collection_mode,
       expected_edit_token: runtimeConfig.value.edit_token,
     })
     runtimeConfig.value = saved
     runtimeForm.value = runtimeConfigForm(saved)
+    aiVisionPassword.value = ''
+    aiVisionClearPassword.value = false
     runtimeMessage.value = '运行配置已保存，下次启动工作台时生效'
   } catch (e: any) {
     runtimeError.value = e.message || '保存失败'
@@ -371,6 +391,74 @@ async function saveGroupConfig() {
         </label>
         <p class="text-xs text-muted-foreground">小组默认模型优先。保存后在下次启动 DSH 或 Pi 的 Web 和终端时应用。</p>
         <p v-if="modelListError" role="alert" class="text-xs text-destructive">{{ modelListError }}</p>
+        <div class="border-t border-border pt-4">
+          <div class="mb-3">
+            <div class="text-sm font-medium">AI Vision 接入</div>
+            <div class="mt-1 text-xs text-muted-foreground">
+              启用后，新启动或重启的 Pi / DSH（Web 工作台、终端与工作流 ACP）会按需执行 <code class="font-mono">aiv connect</code> 接入 AI Vision 可观测平台；已接入且配置未变化时不会重复安装。宿主机需为目标 Linux 用户预装 <code class="font-mono">aiv</code> CLI（PATH 或 <code class="font-mono">~/.local/bin</code>）。
+            </div>
+          </div>
+          <div class="space-y-3">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="runtimeForm.ai_vision_enabled" type="checkbox" class="h-4 w-4" />
+              启用 AI Vision 自动接入
+            </label>
+            <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+              <div class="text-sm">平台 URL</div>
+              <div class="space-y-1">
+                <Input v-model="runtimeForm.ai_vision_url" placeholder="https://vision.example.com" class="font-mono text-xs" />
+                <div class="text-xs text-muted-foreground">AI Vision 平台 Web 地址；清空 URL 或关闭启用后，下次启动会移除托管的采集登记。</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+              <div class="text-sm">登录邮箱</div>
+              <div class="space-y-1">
+                <Input v-model="runtimeForm.ai_vision_email" placeholder="you@example.com" autocomplete="off" class="font-mono text-xs" />
+                <div class="text-xs text-muted-foreground">用于在目标 Linux 用户下执行 <code class="font-mono">aiv auth login</code>（账号会话保存在该用户 HOME 的 <code class="font-mono">~/.aivision</code>）。</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+              <div class="text-sm">登录密码</div>
+              <div class="space-y-1">
+                <div class="flex items-center gap-3">
+                  <Input
+                    v-model="aiVisionPassword"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="留空保持不变"
+                    class="font-mono text-xs"
+                    :disabled="aiVisionClearPassword"
+                  />
+                  <StatusBadge :status="runtimeConfig.ai_vision_password_set ? 'enabled' : 'disabled'" :label="runtimeConfig.ai_vision_password_set ? '已配置' : '未配置'" />
+                  <label v-if="runtimeConfig.ai_vision_password_set" class="flex items-center gap-2 text-xs text-muted-foreground">
+                    <input v-model="aiVisionClearPassword" type="checkbox" class="h-4 w-4" />清除
+                  </label>
+                </div>
+                <div class="text-xs text-muted-foreground">密码只保存服务端且不回显；仅通过 stdin 传给 <code class="font-mono">aiv auth login --password-stdin</code>。</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+              <div class="text-sm">空间 ID <span class="text-xs text-muted-foreground">(可选)</span></div>
+              <div class="space-y-1">
+                <Input v-model="runtimeForm.ai_vision_space_id" placeholder="留空使用账号默认/个人空间" class="font-mono text-xs" />
+                <div class="text-xs text-muted-foreground">团队空间请填写 Space UUID；留空沿用账号登录后选中的空间。</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+              <div class="text-sm">采集模式</div>
+              <div class="space-y-1">
+                <select v-model="runtimeForm.ai_vision_collection_mode" class="h-9 min-w-0 rounded-md border border-input bg-background px-3 text-sm">
+                  <option value="full">Full（采集输入输出与工具内容）</option>
+                  <option value="privacy">Privacy（本地脱敏内容，保留结构与用量）</option>
+                </select>
+                <div class="text-xs text-muted-foreground">切换模式后会按新配置重新接入；历史数据不受影响。</div>
+              </div>
+            </div>
+            <p v-if="runtimeConfig.ai_vision_enabled && !aiVisionValid" role="alert" class="text-xs text-destructive">
+              启用 AI Vision 需要填写平台 URL、登录邮箱，并设置或保留登录密码。
+            </p>
+          </div>
+        </div>
         <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
           <div class="text-sm">空闲回收阈值 <span class="text-xs text-muted-foreground">(分钟)</span></div>
           <div class="flex items-center gap-3">
@@ -380,7 +468,7 @@ async function saveGroupConfig() {
           </div>
         </div>
         <div class="flex items-center gap-3">
-          <Button size="sm" :disabled="runtimeSaving || !idleTimeoutValid || !!modelListError" @click="saveRuntimeConfig()">
+          <Button size="sm" :disabled="runtimeSaving || !idleTimeoutValid || !!modelListError || !aiVisionValid" @click="saveRuntimeConfig()">
             {{ runtimeSaving ? '保存中...' : '保存运行配置' }}
           </Button>
           <span v-if="runtimeError" class="text-xs text-destructive">{{ runtimeError }}</span>

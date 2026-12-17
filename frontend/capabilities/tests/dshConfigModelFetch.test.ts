@@ -30,6 +30,12 @@ function runtimeConfig(): DshRuntimeConfig {
     base_url_source: 'global',
     model_configs: [model],
     default_model: 'saved-model',
+    ai_vision_enabled: true,
+    ai_vision_url: 'https://vision.example',
+    ai_vision_email: 'admin@example.com',
+    ai_vision_password_set: true,
+    ai_vision_space_id: 'space-1',
+    ai_vision_collection_mode: 'privacy',
     updated_at: null,
     edit_token: 'edit-1',
   }
@@ -42,12 +48,22 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
   assert.equal(form.default_model, 'saved-model')
   assert.deepEqual(form.models, [model])
   assert.notEqual(form.models[0], config.model_configs[0])
+  assert.equal(form.ai_vision_enabled, true)
+  assert.equal(form.ai_vision_url, 'https://vision.example')
+  assert.equal(form.ai_vision_email, 'admin@example.com')
+  assert.equal(form.ai_vision_space_id, 'space-1')
+  assert.equal(form.ai_vision_collection_mode, 'privacy')
   assert.deepEqual(workspaceRuntimeFormFromConfig(), {
     web_command: '',
     pi_web_command: '',
     idle_timeout_minutes: 120,
     base_url: '',
     default_model: '',
+    ai_vision_enabled: false,
+    ai_vision_url: '',
+    ai_vision_email: '',
+    ai_vision_space_id: '',
+    ai_vision_collection_mode: 'full',
     models: [],
   })
 })
@@ -98,6 +114,10 @@ test('配置页接入自动获取接口与共享表单/校验逻辑', () => {
   assert.match(client, /fetchDshRuntimeModels:[\s\S]*?\/agent-workspace\/runtime-config\/models/)
   const component = readSrc('src/components/dsh/DshConfigSection.vue')
   assert.match(component, /api\.fetchDshRuntimeModels\(/)
+  assert.match(component, /ai_vision_enabled/)
+  assert.match(component, /ai_vision_password/)
+  assert.match(component, /ai_vision_collection_mode/)
+  assert.match(client, /saveDshRuntimeConfig/)
   assert.match(component, /workspaceModelFetchPayload\(/)
   assert.match(component, /workspaceModelListError\(/)
   assert.doesNotMatch(component, /添加模型/)

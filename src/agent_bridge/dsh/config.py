@@ -101,6 +101,53 @@ def normalize_models(values: list[str] | None) -> list[str]:
     return models
 
 
+def normalize_ai_vision_url(value: Any) -> str:
+    """校验 AI Vision 平台 URL：空串表示未配置/停用，非空时须为无凭据查询的 http(s)。"""
+    cleaned = str(value or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValidationError("AI Vision URL 必须是 http 或 https 的完整地址")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValidationError("AI Vision URL 不能包含用户名或密码")
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValidationError("AI Vision URL 不能包含查询参数或片段")
+    return cleaned
+
+
+def normalize_ai_vision_email(value: Any) -> str:
+    email = str(value or "").strip()
+    if not email:
+        return ""
+    if len(email) > 320 or "@" not in email or any(ch in email for ch in "\r\n\t"):
+        raise ValidationError("AI Vision 登录邮箱格式不正确")
+    return email
+
+
+def normalize_ai_vision_password(value: Any) -> str:
+    password = str(value or "")
+    if len(password) > 4096:
+        raise ValidationError("AI Vision 密码过长")
+    if "\n" in password or "\r" in password:
+        raise ValidationError("AI Vision 密码不能包含换行")
+    return password
+
+
+def normalize_ai_vision_space_id(value: Any) -> str:
+    space_id = str(value or "").strip()
+    if len(space_id) > 128 or any(ch.isspace() or ord(ch) < 32 for ch in space_id):
+        raise ValidationError("AI Vision 空间 ID 格式不正确")
+    return space_id
+
+
+def normalize_ai_vision_collection_mode(value: Any) -> str:
+    mode = str(value or "").strip().lower() or "full"
+    if mode not in {"full", "privacy"}:
+        raise ValidationError("AI Vision 采集模式必须是 full 或 privacy")
+    return mode
+
+
 def normalize_token_limit(value: int | None, *, label: str) -> int:
     """校验「token 数量」型配置；0 表示不声明（沿用 CLI 自身默认）。
 
@@ -355,6 +402,13 @@ class DshConfigService:
         max_tokens: int | None = None,
         model_configs: list[dict[str, Any]] | None = None,
         default_model: str | None = None,
+        ai_vision_enabled: bool | None = None,
+        ai_vision_url: str | None = None,
+        ai_vision_email: str | None = None,
+        ai_vision_password: str | None = None,
+        clear_ai_vision_password: bool = False,
+        ai_vision_space_id: str | None = None,
+        ai_vision_collection_mode: str | None = None,
         expected_edit_token: str | None = None,
     ) -> dict[str, Any]:
         require_admin_user(actor, self.admins)
@@ -401,6 +455,33 @@ class DshConfigService:
                 ]
                 if in_use:
                     raise ValidationError(f"请先更改这些小组的默认模型：{'、'.join(in_use)}")
+            current_ai = current["ai_vision"]
+            resolved_ai_enabled = (
+                current_ai["enabled"] if ai_vision_enabled is None else bool(ai_vision_enabled)
+            )
+            resolved_ai_url = (
+                current_ai["url"] if ai_vision_url is None else normalize_ai_vision_url(ai_vision_url)
+            )
+            resolved_ai_email = (
+                current_ai["email"] if ai_vision_email is None else normalize_ai_vision_email(ai_vision_email)
+            )
+            resolved_ai_space = (
+                current_ai["space_id"] if ai_vision_space_id is None
+                else normalize_ai_vision_space_id(ai_vision_space_id)
+            )
+            resolved_ai_mode = (
+                current_ai["collection_mode"] if ai_vision_collection_mode is None
+                else normalize_ai_vision_collection_mode(ai_vision_collection_mode)
+            )
+            if clear_ai_vision_password and ai_vision_password:
+                raise ValidationError("不能同时设置和清除 AI Vision 密码")
+            resolved_ai_password = current_ai["password"]
+            if clear_ai_vision_password:
+                resolved_ai_password = ""
+            elif ai_vision_password is not None and str(ai_vision_password) != "":
+                resolved_ai_password = normalize_ai_vision_password(ai_vision_password)
+            if resolved_ai_enabled and not (resolved_ai_url and resolved_ai_email and resolved_ai_password):
+                raise ValidationError("启用 AI Vision 接入前必须填写 URL、登录邮箱和登录密码")
             saved = self._repo.save_runtime_config(
                 web_command=cleaned_command,
                 pi_web_command=cleaned_pi_command,
@@ -412,13 +493,23 @@ class DshConfigService:
                 max_tokens=_legacy_limit({row["max_tokens"] for row in catalog}, empty_output),
                 model_configs=catalog,
                 default_model=cleaned_default,
+                ai_vision_enabled=resolved_ai_enabled,
+                ai_vision_url=resolved_ai_url,
+                ai_vision_email=resolved_ai_email,
+                ai_vision_password=resolved_ai_password,
+                ai_vision_space_id=resolved_ai_space,
+                ai_vision_collection_mode=resolved_ai_mode,
             )
         resolved = self._resolve_runtime_config_from(saved)
         logger.info(
-            "DSH 运行配置已保存 web_command=%s idle_timeout_minutes=%s models=%d actor=%s",
+            "DSH 运行配置已保存 web_command=%s idle_timeout_minutes=%s models=%d "
+            "ai_vision_enabled=%s ai_vision_url=%s ai_vision_password_set=%s actor=%s",
             cleaned_command,
             cleaned_timeout,
             len(resolved["available_models"]),
+            resolved["ai_vision"]["enabled"],
+            resolved["ai_vision"]["url"] or "-",
+            bool(resolved["ai_vision"]["password"]),
             actor,
         )
         return attach_edit_token(
@@ -479,6 +570,18 @@ class DshConfigService:
                 for model_id in normalize_models(raw.get("available_models"))
             ]
         models = _model_configs(catalog)
+        ai_vision = {
+            "enabled": bool(raw.get("ai_vision_enabled")),
+            "url": str(raw.get("ai_vision_url") or "").strip().rstrip("/"),
+            "email": str(raw.get("ai_vision_email") or "").strip(),
+            "password": str(raw.get("ai_vision_password") or ""),
+            "space_id": str(raw.get("ai_vision_space_id") or "").strip(),
+            "collection_mode": (
+                str(raw.get("ai_vision_collection_mode") or "full").strip().lower()
+                if str(raw.get("ai_vision_collection_mode") or "full").strip().lower() in {"full", "privacy"}
+                else "full"
+            ),
+        }
         return {
             "web_command": command,
             "pi_web_command": pi_command,
@@ -492,8 +595,13 @@ class DshConfigService:
             "max_tokens": _legacy_limit({row["max_tokens"] for row in models}, normalize_max_tokens(raw.get("max_tokens"))),
             "model_configs": models,
             "default_model": str(raw.get("default_model") or ""),
+            "ai_vision": ai_vision,
             "updated_at": raw.get("updated_at"),
         }
+
+    def ai_vision_config_for_runtime(self) -> dict[str, Any]:
+        """runtime 启动准备入口：返回含密码原值的 AI Vision 配置（不进入公开响应）。"""
+        return dict(self._resolve_runtime_config()["ai_vision"])
 
     @staticmethod
     def _public_runtime_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -510,6 +618,12 @@ class DshConfigService:
             "max_tokens": int(config.get("max_tokens") or 0),
             "model_configs": config["model_configs"],
             "default_model": config["default_model"],
+            "ai_vision_enabled": bool(config["ai_vision"]["enabled"]),
+            "ai_vision_url": str(config["ai_vision"]["url"]),
+            "ai_vision_email": str(config["ai_vision"]["email"]),
+            "ai_vision_password_set": bool(config["ai_vision"]["password"]),
+            "ai_vision_space_id": str(config["ai_vision"]["space_id"]),
+            "ai_vision_collection_mode": str(config["ai_vision"]["collection_mode"]),
             "updated_at": config.get("updated_at"),
         }
 
@@ -527,6 +641,13 @@ class DshConfigService:
             "max_tokens": int(config.get("max_tokens") or 0),
             "model_configs": config["model_configs"],
             "default_model": config["default_model"],
+            "ai_vision_enabled": bool(config["ai_vision"]["enabled"]),
+            "ai_vision_url": str(config["ai_vision"]["url"]),
+            "ai_vision_email": str(config["ai_vision"]["email"]),
+            # 快照必须包含秘密原值，以便发现其他页面对秘密的修改。
+            "ai_vision_password": str(config["ai_vision"]["password"]),
+            "ai_vision_space_id": str(config["ai_vision"]["space_id"]),
+            "ai_vision_collection_mode": str(config["ai_vision"]["collection_mode"]),
         }
 
     @classmethod
