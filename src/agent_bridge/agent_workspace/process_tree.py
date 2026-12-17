@@ -14,7 +14,8 @@ bash 工具、终端、agent 会话，Pi 的内置终端经 node-pty 派生 pty 
    脱离父链的孤儿。
 
 每种 Agent 使用独立的环境变量名（DSH 为 ``AGENT_BRIDGE_DSH_RUNTIME``，Pi 为
-``AGENT_BRIDGE_PI_RUNTIME``），否则回收一种 Agent 时会误杀另一种的进程。命名
+``AGENT_BRIDGE_PI_RUNTIME``，DSH Bots 为 ``AGENT_BRIDGE_DSHBOT_RUNTIME``），
+否则回收一种 Agent 时会误杀另一种的进程。命名
 约束：不得以后端自身的环境前缀开头（DSH 剥 ``DSH_``）、不得包含
 KEY/PASSWORD/SECRET/TOKEN（大小写不敏感），否则会被后端的环境清洗剥掉。
 
@@ -35,6 +36,10 @@ RUNTIME_MARK_ENV = "AGENT_BRIDGE_DSH_RUNTIME"
 # Pi runtime 进程标记的环境变量名。pi-coding-agent 不清洗继承环境，按
 # ``PI_CODING_AGENT_DIR`` 隔离即可。
 PI_RUNTIME_MARK_ENV = "AGENT_BRIDGE_PI_RUNTIME"
+# DSH Bots runtime 进程标记的环境变量名。不能复用 DSH 的标记，否则停止
+# DSH 会误杀同名用户的 dshbot 进程（反之亦然）；命名同样避开 DSH_ 前缀与
+# KEY/PASSWORD/SECRET/TOKEN。
+DSHBOT_RUNTIME_MARK_ENV = "AGENT_BRIDGE_DSHBOT_RUNTIME"
 
 _PS_TIMEOUT_SECONDS = 10.0
 

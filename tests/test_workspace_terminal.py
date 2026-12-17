@@ -141,7 +141,7 @@ def test_tui_lock_is_pinned_and_separate_from_web():
     import re
     specs = plugins.parse_plugin_list(TUI_PLUGIN_LIST.read_text())
     from agent_bridge.knowledge_management.memory.native import PACKAGE_SPEC
-    assert specs == ['@deepseek-harness-tui/dsh-tui@0.16.1', PACKAGE_SPEC]
+    assert specs == ['@deepseek-harness-tui/dsh-tui@0.21.3', PACKAGE_SPEC]
     assert all(re.fullmatch(r'.+@\d+\.\d+\.\d+(?:-[\w.]+)?', spec) for spec in specs)
     # 只有通用记忆插件共用，Web UI 插件仍不得进入 TUI。
     assert set(specs) & set(plugins.read_plugin_list()) == {PACKAGE_SPEC}

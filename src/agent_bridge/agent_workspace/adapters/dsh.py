@@ -116,6 +116,10 @@ class DshWorkspaceAdapter:
             identity, ".config", "dsh", owner_name=runtime_owner
         )
 
+    def plugin_specs(self) -> list[str]:
+        """本 adapter、安装前需要就位的受管插件名单。"""
+        return plugins.read_plugin_list()
+
     def build_launch_plan(
         self,
         *,
@@ -147,7 +151,7 @@ class DshWorkspaceAdapter:
             identity=identity,
             config_dir=config_dir,
             dsh_binary=dsh_binary,
-            specs=plugins.read_plugin_list(),
+            specs=self.plugin_specs(),
         )
         # 模型覆盖必须在插件安装之后读取生效配置：首装会初始化 web profile。
         model_overlay_path = self._write_model_overlay(

@@ -18,6 +18,7 @@ import {
   WORKSPACE_STATUS_LABELS,
   isWorkspaceAlive,
   workspaceAgentLabel,
+  workspaceAgentSupportsTerminal,
   workspaceEntryUrl,
   workspaceTitle,
 } from '../../lib/workspaceAgents'
@@ -59,6 +60,8 @@ const descriptor = computed(() => agents.value.find(item => item.agent === agent
 // 展示名优先取后端目录，取不到时用前端兜底文案。
 const agentLabel = computed(() => descriptor.value?.display_name || workspaceAgentLabel(agent.value))
 const sharedSupported = computed(() => descriptor.value ? descriptor.value.supports_shared : true)
+const terminalSupported = computed(() =>
+  descriptor.value ? descriptor.value.supports_terminal !== false : workspaceAgentSupportsTerminal(agent.value))
 
 const agentOptions = computed<Option<WorkspaceAgent>[]>(() => agents.value.map(item => ({
   value: item.agent,
@@ -95,9 +98,14 @@ watch(scope, () => {
 })
 watch(agent, () => {
   actionError.value = ''
+  // Agent 不支持网页终端时回落到 Web 工作台，避免进入必然失败的组合。
+  if (mode.value === 'terminal' && !terminalSupported.value && !webUnavailableReason) mode.value = 'web'
   // Agent 不支持小组共享时回落到个人范围，避免进入必然失败的组合。
   if (scope.value === 'shared' && !sharedSupported.value) scope.value = 'personal'
   else void loadRuntime()
+})
+watch(terminalSupported, () => {
+  if (mode.value === 'terminal' && !terminalSupported.value && !webUnavailableReason) mode.value = 'web'
 })
 
 onMounted(async () => {
@@ -105,6 +113,7 @@ onMounted(async () => {
   agent.value = preferred.agent
   scope.value = mode.value === 'terminal' ? 'personal' : preferred.scope
   await Promise.all([loadAgents(), loadProfiles(), loadRuntime()])
+  if (mode.value === 'terminal' && !terminalSupported.value && !webUnavailableReason) mode.value = 'web'
   loading.value = false
 })
 
@@ -127,6 +136,7 @@ function fallbackAgents(): WorkspaceAgentDescriptor[] {
     workspace_url: workspaceEntryUrl(item, 'personal'),
     shared_workspace_url: workspaceEntryUrl(item, 'shared'),
     supports_shared: true,
+    supports_terminal: workspaceAgentSupportsTerminal(item),
   }))
 }
 
@@ -239,10 +249,11 @@ async function stopRuntime() {
             <legend class="mb-2 text-sm font-medium">界面</legend>
             <div class="flex flex-wrap items-center gap-2">
               <Button variant="outline" :aria-pressed="mode === 'web'" class="aria-pressed:border-primary aria-pressed:bg-primary/5" :disabled="!!webUnavailableReason" :aria-describedby="webUnavailableReason ? 'workspace-web-unavailable' : undefined" @click="mode = 'web'">Web 工作台</Button>
-              <Button variant="outline" :aria-pressed="mode === 'terminal'" class="aria-pressed:border-primary aria-pressed:bg-primary/5" @click="mode = 'terminal'">网页终端</Button>
+              <Button variant="outline" :aria-pressed="mode === 'terminal'" class="aria-pressed:border-primary aria-pressed:bg-primary/5" :disabled="!terminalSupported" :aria-describedby="!terminalSupported ? 'workspace-terminal-unavailable' : undefined" @click="mode = 'terminal'">网页终端</Button>
               <p v-if="webUnavailableReason" id="workspace-web-unavailable" class="text-xs text-warning-soft-fg">{{ webUnavailableReason }}</p>
+              <p v-else-if="!terminalSupported" id="workspace-terminal-unavailable" class="text-xs text-muted-foreground">{{ agentLabel }} 暂不支持网页终端。</p>
             </div>
-            <p v-if="mode === 'terminal'" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
+            <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
           </fieldset>
         </div>
 

@@ -1,8 +1,10 @@
-"""Agent 工作台反向代理：``/agent-workspace[-pi]**`` → 当前用户的个人 runtime，
-``/agent-workspace[-pi]-shared/**`` → 当前用户所属 Linux 用户的共享 runtime。
+"""Agent 工作台反向代理：``/agent-workspace[-pi|-dshbot]**`` → 当前用户的个人
+runtime，``/agent-workspace[-pi|-dshbot]-shared/**`` → 当前用户所属 Linux 用户的
+共享 runtime。
 
 每个 Coding Agent 后端使用独立前缀（DSH 为 ``/agent-workspace``，Pi 为
-``/agent-workspace-pi``），前缀是代理判定 (agent, scope) 的唯一依据。
+``/agent-workspace-pi``，DSH Bots 为 ``/agent-workspace-dshbot``），前缀是代理
+判定 (agent, scope) 的唯一依据。
 
 复用 dashboard 代理的流式转发骨架（HTTP/SSE 逐块转发、断连检测、hop-by-hop
 头剥离），并补充 Workspace 必需的语义：
@@ -13,7 +15,7 @@
 - 未运行时兜底触发 ``ensure_running``（线程化，避免阻塞事件循环）；
 - HTTP/WebSocket 双通道；Host/Origin 改写为目标 origin，Location 统一重写回
   对应工作台前缀，浏览器地址保持 Agent Bridge 域名与端口；
-- DSH 前端以 ``<base href="/">`` 用根绝对路径请求资源、插件与 ``/api/**``，
+- DSH 系前端（0.2.2 渲染 ``<base href="./">``；旧版或部分插件仍用根绝对路径）请求资源、插件与 ``/api/**``，
   这些请求虽不在前缀下但属于工作台，按 ``workspace_escape_path`` 认领；
   scope 依据 Referer 的工作台前缀判定，嵌套文档（插件 studio 等根路径页面）
   的后续子资源按代理内短期记忆继续归属最近认领它的 scope；
@@ -49,6 +51,10 @@ from agent_bridge.api.dashboard_proxy import (
 from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable
 from agent_bridge.server_runtime.server_process import WS_MAX_MESSAGE_BYTES
 from agent_bridge.agent_workspace.adapters import ADAPTERS
+from agent_bridge.agent_workspace.adapters.dshbot import (
+    DSHBOT_PERSONAL_PROXY_PREFIX,
+    DSHBOT_SHARED_PROXY_PREFIX,
+)
 from agent_bridge.agent_workspace.adapters.pi import (
     PI_PERSONAL_PROXY_PREFIX as PI_PROXY_PREFIX,
     PI_SHARED_PROXY_PREFIX as PI_PROXY_SHARED_PREFIX,
@@ -58,6 +64,7 @@ from agent_bridge.agent_workspace.adapters.pi import (
 from agent_bridge.agent_workspace.cookies import dsh_session_cookie_name
 from agent_bridge.agent_workspace.scopes import (
     WORKSPACE_AGENT_DSH,
+    WORKSPACE_AGENT_DSHBOT,
     WORKSPACE_AGENT_PI,
 )
 from agent_bridge.dsh.workspace import (
@@ -87,6 +94,8 @@ RESERVED_PATH_PREFIXES = (
     "/agent-workspace-shared",
     "/agent-workspace-pi",
     "/agent-workspace-pi-shared",
+    "/agent-workspace-dshbot",
+    "/agent-workspace-dshbot-shared",
     "/static/capabilities",
     "/dashboard",
     "/memory-dashboard",
@@ -103,6 +112,10 @@ PROXY_PREFIXES_BY_AGENT = {
         "personal": PI_PROXY_PREFIX,
         "shared": PI_PROXY_SHARED_PREFIX,
     },
+    WORKSPACE_AGENT_DSHBOT: {
+        "personal": DSHBOT_PERSONAL_PROXY_PREFIX,
+        "shared": DSHBOT_SHARED_PROXY_PREFIX,
+    },
 }
 
 # 代理前缀 → (agent, scope)：个人与小组共享工作台各自独立路由目标。
@@ -111,10 +124,12 @@ PROXY_PREFIX_ROUTES = {
     WORKSPACE_PROXY_SHARED_PREFIX: (WORKSPACE_AGENT_DSH, WORKSPACE_SCOPE_SHARED),
     PI_PROXY_PREFIX: (WORKSPACE_AGENT_PI, WORKSPACE_SCOPE_PERSONAL),
     PI_PROXY_SHARED_PREFIX: (WORKSPACE_AGENT_PI, WORKSPACE_SCOPE_SHARED),
+    DSHBOT_PERSONAL_PROXY_PREFIX: (WORKSPACE_AGENT_DSHBOT, WORKSPACE_SCOPE_PERSONAL),
+    DSHBOT_SHARED_PROXY_PREFIX: (WORKSPACE_AGENT_DSHBOT, WORKSPACE_SCOPE_SHARED),
 }
 
 # 前缀按长度降序匹配：``/agent-workspace-pi-shared`` 必须先于
-# ``/agent-workspace-pi`` 命中，否则共享入口会被个人前缀抢先。
+# ``/agent-workspace-pi`` 命中，否则共享入口会被个人前缀抢先；dshbot 同理。
 _MATCHED_PREFIXES = sorted(PROXY_PREFIX_ROUTES, key=len, reverse=True)
 
 
@@ -152,7 +167,7 @@ def match_workspace_path(path: str, prefix: str = WORKSPACE_PROXY_PREFIX) -> str
 def match_workspace_route(path: str) -> tuple[str, str, str] | None:
     """匹配任一工作台前缀，返回 ``(agent, scope, 上游路径)``。
 
-    个人与小组共享、DSH 与 Pi 是同一浏览器中可同时打开的入口，前缀即代理判定
+    个人与小组共享、DSH / Pi / DSH Bots 是同一浏览器中可同时打开的入口，前缀即代理判定
     (agent, scope) 的唯一依据。共享前缀必须先于个人前缀匹配。
     """
     for prefix in _MATCHED_PREFIXES:
@@ -435,11 +450,11 @@ _WS_HANDSHAKE_HEADERS = {
 }
 
 
-def _forward_ws_headers(scope: Scope, target: str) -> list[tuple[str, str]]:
+def _forward_ws_headers(scope: Scope, target: str, adapter) -> list[tuple[str, str]]:
     """构造上游 WS 握手头：Host/Origin 指向目标，剥离握手与 hop-by-hop 头。
 
-    Cookie 收敛到 DSH 自己的范围（``_dsh_request_cookies``）：会话 Cookie 必须
-    透传给 DSH，但平台会话、统计等无关 Cookie 不进上游。
+    Cookie 收敛由 adapter 决定（DSH/DSHBOT 保留 ``dsh-*``、Pi 保留 ``pi_*``）：
+    会话 Cookie 必须透传给上游，但平台会话、统计等无关 Cookie 不进上游。
     """
     target_parts = urlsplit(target)
     target_origin = f"{target_parts.scheme}://{target_parts.netloc}"
@@ -449,7 +464,7 @@ def _forward_ws_headers(scope: Scope, target: str) -> list[tuple[str, str]]:
         if lower in HOP_BY_HOP_HEADERS or lower in _WS_HANDSHAKE_HEADERS:
             continue
         if lower == b"cookie":
-            cookies = _dsh_request_cookies(
+            cookies = adapter.filter_request_cookies(
                 bytes(value).decode("latin-1"), authority=target_parts.netloc
             )
             if cookies is None:
@@ -560,7 +575,9 @@ class AgentWorkspaceProxyMiddleware:
             )
             return
 
-        auth = self._workspace_auth(user_id, upstream_path, scope, workspace_scope)
+        auth = self._workspace_auth(
+            user_id, upstream_path, scope, workspace_scope, agent
+        )
         if auth is not None:
             auth_path, auth_query = auth
             await self._proxy_root_navigation(
@@ -573,6 +590,7 @@ class AgentWorkspaceProxyMiddleware:
                 auth_query=auth_query,
                 prefix=prefix,
                 workspace_scope=workspace_scope,
+                agent=agent,
             )
             return
 
@@ -644,7 +662,7 @@ class AgentWorkspaceProxyMiddleware:
                 return remembered[0], remembered[1], upstream_path
         # 兜底保持 DSH 既有语义：归到 (dsh, personal)。DSH 插件的嵌套文档（如
         # ``/ipollowork-design/studio/``）在认领记忆过期或服务重启后只能靠它继续
-        # 工作。Pi 不依赖这条兜底——pi-web 0.12.2 实测不会 pushState 到无前缀
+        # 工作。Pi 不依赖这条兜底——pi-web 0.22.2 实测不会 pushState 到无前缀
         # 路径，其请求总能经前缀 Referer 或认领记忆归属；若将来实测发现会，应为
         # Pi 单独设计归属规则，而不是改动 DSH 的兜底。
         default = (WORKSPACE_AGENT_DSH, WORKSPACE_SCOPE_PERSONAL)
@@ -680,18 +698,27 @@ class AgentWorkspaceProxyMiddleware:
         return route
 
     def _workspace_auth(
-        self, user_id: str, upstream_path: str, scope: Scope, workspace_scope: str
+        self,
+        user_id: str,
+        upstream_path: str,
+        scope: Scope,
+        workspace_scope: str,
+        agent: str = WORKSPACE_AGENT_DSH,
     ) -> tuple[str, str] | None:
-        """根导航需要补 DSH 启动 token 时返回该鉴权入口。
+        """根导航需要补 DSH 系启动 token 时返回该鉴权入口。
 
-        只在根导航（DSH 应用入口）补：其他路径必须已有会话 Cookie，浏览器带着
-        URL 里的 token 再次访问时也不再覆盖查询串。
+        只在根导航（DSH/DSHBOT 应用入口）补：其他路径必须已有会话 Cookie，
+        浏览器带着 URL 里的 token 再次访问时也不再覆盖查询串。
         """
         if upstream_path != "/" or str(scope.get("method", "GET")) not in {"GET", "HEAD"}:
             return None
         if "token=" in scope.get("query_string", b"").decode("latin-1"):
             return None
-        return self.service.dsh.workspace_auth(user_id, scope=workspace_scope)
+        runtime = _resolve_runtime_service(self.service, agent)
+        workspace_auth = getattr(runtime, "workspace_auth", None)
+        if not callable(workspace_auth):
+            return None
+        return workspace_auth(user_id, scope=workspace_scope)
 
     async def _perform_exchange(
         self,
@@ -731,24 +758,26 @@ class AgentWorkspaceProxyMiddleware:
         auth_query: str,
         prefix: str = WORKSPACE_PROXY_PREFIX,
         workspace_scope: str = WORKSPACE_SCOPE_PERSONAL,
+        agent: str = WORKSPACE_AGENT_DSH,
     ) -> None:
-        """服务端完成 DSH 首次鉴权：带 token 换取会话 Cookie 后转发最终页面。
+        """服务端完成 DSH 系首次鉴权：带 token 换取会话 Cookie 后转发最终页面。
 
         每次根导航都先尝试 ``GET /?token=…`` 换取（换取请求不带任何浏览器
         Cookie，见 ``_forward_headers_for_exchange``），成功后在服务端吞掉
         DSH 的 303、携带新鲜 Cookie follow 最终页面，浏览器直接拿到 200。
 
-        DSH 的启动 token 会随 Connection 重载静默轮换并重印横幅，状态里捕获
-        的入口可能已过期（交换 401）；因此换取失败时先重扫日志取最新 token
-        重试一次。仍换取不到（token 与浏览器会话双双失效）时改按原请求直接
-        代理、不带 token 查询：浏览器既有会话有效则照常 200，否则如实收到
+        DSH/DSHBOT 的启动 token 会随 Connection 重载静默轮换并重印横幅，状态里
+        捕获的入口可能已过期（交换 401）；因此换取失败时先重扫日志取最新
+        token 重试一次。仍换取不到（token 与浏览器会话双双失效）时改按原请求
+        直接代理、不带 token 查询：浏览器既有会话有效则照常 200，否则如实收到
         DSH 的 401。绝不把带 token 查询的响应回放给浏览器——DSH 对“已认证 +
         token 查询”只回去掉查询串的 303 且不下发 Set-Cookie，回放会让浏览器
-        在 ``/agent-workspace/`` 上无限重定向。
+        在工作台入口上无限重定向。
         """
         target_parts = urlsplit(target)
         authority = target_parts.netloc
-        adapter = self._adapter_for(WORKSPACE_AGENT_DSH)
+        adapter = self._adapter_for(agent)
+        runtime = _resolve_runtime_service(self.service, agent)
 
         exchange = await self._perform_exchange(
             scope, user_id=user_id, target=target, upstream_path=upstream_path, auth_query=auth_query
@@ -759,17 +788,20 @@ class AgentWorkspaceProxyMiddleware:
 
         pair = _session_cookie_pair(exchange.headers, authority)
         if pair is None:
-            try:
-                refreshed = await asyncio.to_thread(
-                    self.service.dsh.refresh_workspace_auth, user_id, scope=workspace_scope
-                )
-            except Exception as exc:
-                logger.warning(
-                    "DSH Workspace 重扫鉴权横幅失败 user=%s 原因=%s（沿用既有入口继续）",
-                    user_id,
-                    exc,
-                )
-                refreshed = None
+            refresh_auth = getattr(runtime, "refresh_workspace_auth", None)
+            refreshed = None
+            if callable(refresh_auth):
+                try:
+                    refreshed = await asyncio.to_thread(
+                        refresh_auth, user_id, scope=workspace_scope
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "DSH Workspace 重扫鉴权横幅失败 user=%s 原因=%s（沿用既有入口继续）",
+                        user_id,
+                        exc,
+                    )
+                    refreshed = None
             if refreshed is not None and refreshed[1] != auth_query:
                 logger.info(
                     "DSH Workspace 启动 token 已轮换 user=%s，使用最新鉴权入口重试换取", user_id
@@ -833,7 +865,9 @@ class AgentWorkspaceProxyMiddleware:
             query_override=follow_query,
             request_header_overrides={
                 "cookie": _merge_session_cookie(
-                    _dsh_request_cookies(_header_value(scope, "cookie"), authority=authority),
+                    adapter.filter_request_cookies(
+                        _header_value(scope, "cookie"), authority=authority
+                    ),
                     authority=authority,
                     pair=pair,
                 ),
@@ -907,7 +941,8 @@ class AgentWorkspaceProxyMiddleware:
         query = scope.get("query_string", b"").decode("latin-1")
         upstream_url = urlunsplit((scheme, target_parts.netloc, upstream_path, query, ""))
         subprotocols = [str(item) for item in scope.get("subprotocols", [])]
-        headers = _forward_ws_headers(scope, target)
+        adapter = self._adapter_for(agent)
+        headers = _forward_ws_headers(scope, target, adapter)
 
         try:
             async with connect(

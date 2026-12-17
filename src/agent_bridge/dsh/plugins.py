@@ -21,16 +21,25 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 
 import yaml
 
 logger = logging.getLogger(__name__)
 
-# 插件安装目标 profile：与 ``dsh web`` 前端一致。
+# 插件安装目标 profile：与 ``dsh web`` 前端一致。@kadaliao/dsh-bots 也需要
+# 带 sessionController 的 web profile，因此 DSH Bots 工作台在自己的独立
+# DSH_HOME 里同样使用 ``web`` profile。
 PLUGIN_PROFILE = "web"
 # 名单文件（包内、随版本发布）。
 PLUGIN_LIST_FILENAME = "dsh-plugins.txt"
+# DSH Bots 工作台专属插件名单（在通用 Web 插件名单之上追加）。
+BOT_PLUGIN_LIST_FILENAME = "dshbot-plugins.txt"
+# DSH Bots 工作台暂不安装的插件包（#55）：通用 DSH Web/TUI 名单中的条目
+# 保持原样，dshbot 组合只排除它们。
+DSHBOT_EXCLUDED_PACKAGES = ("@vectorize-io/hindsight-coding-agents",)
+_SPEC_PACKAGE_RE = re.compile(r"^(@[^/\s]+/[^@\s]+|[^@\s]+)")
 # 已安装 marker 文件（相对 DSH_HOME）。
 PLUGIN_MARKER_FILENAME = "agent-bridge-plugins.txt"
 # 依赖指纹状态文件（相对 DSH_HOME）；损坏或缺失视为需要重新校验/安装。
@@ -50,6 +59,16 @@ BLOCKED_BUILDS = ("node-pty",)
 
 def plugin_list_path() -> Path:
     return Path(__file__).parent / PLUGIN_LIST_FILENAME
+
+
+def bot_plugin_list_path() -> Path:
+    return Path(__file__).parent / BOT_PLUGIN_LIST_FILENAME
+
+
+def spec_package_name(spec: str) -> str:
+    """从精确 `name@version` spec 提取包名（支持 npm scope）。"""
+    match = _SPEC_PACKAGE_RE.match(spec.strip())
+    return match.group(1) if match else spec.strip()
 
 
 def profile_dir_for(dsh_home: Path, profile: str = PLUGIN_PROFILE) -> Path:
@@ -124,13 +143,34 @@ def parse_plugin_list(text: str) -> list[str]:
 
 def read_plugin_list() -> list[str]:
     """读取包内插件名单；文件缺失、为空或不可读时返回空列表（不安装）。"""
-    path = plugin_list_path()
+    return _read_plugin_list_file(plugin_list_path(), "DSH 插件名单")
+
+
+def read_bot_plugin_list() -> list[str]:
+    """读取 DSH Bots 专属插件名单；缺失或不可读时返回空列表。"""
+    return _read_plugin_list_file(bot_plugin_list_path(), "DSH Bots 插件名单")
+
+
+def read_bot_workspace_plugin_list() -> list[str]:
+    """DSH Bots 工作台的完整插件集：通用 Web 插件（排除指定包）+ Bots 专属插件。"""
+    specs = [
+        spec
+        for spec in read_plugin_list()
+        if spec_package_name(spec) not in DSHBOT_EXCLUDED_PACKAGES
+    ]
+    for spec in read_bot_plugin_list():
+        if spec not in specs:
+            specs.append(spec)
+    return specs
+
+
+def _read_plugin_list_file(path: Path, label: str) -> list[str]:
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return []
     except OSError as exc:
-        logger.warning("DSH 插件名单读取失败 path=%s 原因=%s", path, exc)
+        logger.warning("%s读取失败 path=%s 原因=%s", label, path, exc)
         return []
     return parse_plugin_list(text)
 

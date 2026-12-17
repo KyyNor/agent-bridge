@@ -30,16 +30,22 @@ def test_agents_catalog_requires_login(client) -> None:
     assert client.get("/api/v1/agent-workspace/agents").status_code == 401
 
 
-def test_agents_catalog_lists_both(client) -> None:
+def test_agents_catalog_lists_all(client) -> None:
     response = client.get(
         "/api/v1/agent-workspace/agents", headers={"X-Agent-Bridge-User": "user1"}
     )
     assert response.status_code == 200
     agents = {item["agent"]: item for item in response.json()["agents"]}
-    assert set(agents) == {"dsh", "pi"}
+    assert set(agents) == {"dsh", "pi", "dshbot"}
     assert agents["pi"]["workspace_url"] == "/agent-workspace-pi/"
     assert agents["pi"]["shared_workspace_url"] == "/agent-workspace-pi-shared/"
     assert agents["dsh"]["workspace_url"] == "/agent-workspace/"
+    assert agents["dshbot"]["workspace_url"] == "/agent-workspace-dshbot/"
+    assert agents["dshbot"]["shared_workspace_url"] == "/agent-workspace-dshbot-shared/"
+    assert agents["dshbot"]["supports_shared"] is True
+    assert agents["dshbot"]["supports_terminal"] is False
+    assert agents["dsh"]["supports_terminal"] is True
+    assert agents["pi"]["supports_terminal"] is True
 
 
 def test_dsh_alias_matches_generic_route(client) -> None:

@@ -30,7 +30,8 @@ def normalize_workspace_scope(value: object) -> str:
 # 工作台 Agent 标识：API 的 ``agent=`` 参数、状态与配置分组都用它。
 WORKSPACE_AGENT_DSH = "dsh"
 WORKSPACE_AGENT_PI = "pi"
-WORKSPACE_AGENTS = (WORKSPACE_AGENT_DSH, WORKSPACE_AGENT_PI)
+WORKSPACE_AGENT_DSHBOT = "dshbot"
+WORKSPACE_AGENTS = (WORKSPACE_AGENT_DSH, WORKSPACE_AGENT_PI, WORKSPACE_AGENT_DSHBOT)
 DEFAULT_WORKSPACE_AGENT = WORKSPACE_AGENT_DSH
 
 
@@ -38,5 +39,5 @@ def normalize_workspace_agent(value: object) -> str:
     """校验并归一化工作台 Agent 标识；非法值明确报错。"""
     agent = str(value or "").strip() or DEFAULT_WORKSPACE_AGENT
     if agent not in WORKSPACE_AGENTS:
-        raise ValidationError(f"工作台 Agent 不合法：{value!r}（只支持 dsh/pi）")
+        raise ValidationError(f"工作台 Agent 不合法：{value!r}（只支持 dsh/pi/dshbot）")
     return agent

@@ -124,6 +124,8 @@ Hindsight 独立部署，每个区块绑定数据库持久化随机 bank。`memo
 Pi Web/TUI 与 DSH Web/TUI 启动时注入官方固定 0.8.7 原生插件，不额外注入 MCP；
 DSH 的 web/tui 静态插件清单始终包含该包，安装不依赖记忆开关；关闭时由托管
 `disabled` 配置阻止采集与原生工具注册。Pi 与 DSH 使用同一 npm 包的不同 entry。
+DSH Bots 工作台按 #55 约定不安装 Hindsight 原生插件，不接入 `memory/native.py`；
+其平台记忆仍可经 Profile MCP 能力平面使用。
 通过独立配置关闭自动更新、seed、代码扫描和 Git 导入。插件会自动把 companion skill
 同步到目标 Linux HOME（Pi 的 `.pi/agent/skills`、DSH 的 `.agents/skills`）。
 `api/routes/memory_backend.py` 只放行 capability 绑定 bank 的必要 API；bank config
@@ -224,23 +226,55 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 不自动启动 Runtime」的约定。
 
 「Agent 工作台」托管多个 Coding Agent 的交互式 Web 实例，当前支持
-**DeepSeek Harness（DSH）** 与 **Pi Agent**。架构分两层：
+**DeepSeek Harness（DSH）**、**Pi Agent** 与 **DSH Bots**（`@kadaliao/dsh-bots`）。
+架构分两层：
 
 - `agent_workspace/` 是**通用 runtime**：进程生命周期、状态文件、端口分配、就绪探测、
   uid/gid 切换、进程树+环境标记回收、空闲回收、`recover`/`stop_all`、capability
   记账与 personal/shared 的 runtime key 解析。
 - 每种 Agent 实现 `WorkspaceAgentAdapter`（`agent_workspace/adapters/`）并注册到
   `ADAPTERS`：DSH 保留插件首装、`--patch` 模型/能力平面覆盖层、首访 token 捕获；
-  Pi 负责目录隔离、`models.json`/`settings.json`/`mcp.json` 合并、启动契约与鉴权。
-  服务、路由与代理按 `agent` 参数分发，**不写中心 `if/elif`**。
+  Pi 负责目录隔离、`models.json`/`settings.json`/`mcp.json` 合并、启动契约与鉴权；
+  DSH Bots 继承 DSH adapter，只替换独立 DSH_HOME、插件集、端口段、进程标记与
+  代理前缀。服务、路由与代理按 `agent` 参数分发，**不写中心 `if/elif`**。
 
-配置分层（两种 Agent 共享，`dsh/config.py`）：`DshConfigService` 负责全局运行配置
+配置分层（三种 Agent 共享，`dsh/config.py`）：`DshConfigService` 负责全局运行配置
 （DSH/Pi 各自的启动命令模板、空闲阈值、公共 Base URL、自动获取的可选模型目录与单次输出上限）与组级配置
 （`linux_user` / `default_model` / `api_key`）的校验、脱敏与 edit_token 并发保护。
-组级 Linux 用户映射在两种 Agent 间共享，不重复配置。
+组级 Linux 用户映射在三种 Agent 间共享，不重复配置。
 
 `dsh/` 是 DSH 专属包：`DshRuntimeService` 现在是通用 runtime + DSH adapter 的薄壳
-（并保留 DSH 首访 token 入口维护）；`injection.py` 负责把模型接入写进 DSH 原生配置。
+（并保留 DSH 首访 token 入口维护）；`injection.py` 负责把模型接入写进 DSH 原生配置；
+`DshBotRuntimeService` 通过类属性替换 adapter 与状态目录复用同一生命周期。
+`/api/v1/agent-workspace/agents` 返回每个 Agent 的 `supports_shared` 与
+`supports_terminal`；dshbot 仅 web（`supports_terminal=false`），前端据此禁用终端模式。
+
+### DSH Bots 工作台
+
+DSH Bots 入口与 DSH、Pi 并列，使用 `@kadaliao/dsh-bots@0.26.1` 作为 DSH Web 的
+Bot 功能层。它完整复用 DSH 的启动命令模板、模型与能力平面 `--patch`、首访
+token→Cookie 换取的代理流程以及进程/空闲回收，但必须隔离：
+
+- **独立 DSH_HOME**：`<linux home>/.config/dshbot/<runtime-owner>/`（个人 = 业务
+  用户，共享 = Linux 用户）。Bots 团队/会话/看板数据取自 DSH_HOME，因此与普通
+  DSH 工作台完全隔离；不得与 `dsh-plugins.txt` 的 DSH_HOME 混用。
+- **独立 profile 插件集**：Bots 是 DSH web profile 插件（依赖 web profile 的
+  `sessionController`），因此 dshbot 在自己的 DSH_HOME 里仍使用 shipped `web`
+  profile，但插件集由 `plugins.read_bot_workspace_plugin_list()` 生成：通用 Web
+  插件名单排除 `@vectorize-io/hindsight-coding-agents` + `dshbot-plugins.txt`
+  （目前只钉 `@kadaliao/dsh-bots@0.26.1`）。普通 `dsh-plugins.txt` 的 Hindsight
+  条目保持原样；dshbot 不安装 Hindsight 原生插件，不接入 `memory.native`。
+- **独立 runtime 维度**：状态/日志目录 `dshbot-runtimes`、端口 `48800-48849`、
+  进程标记 `AGENT_BRIDGE_DSHBOT_RUNTIME`、代理前缀个人
+  `/agent-workspace-dshbot/` 与共享 `/agent-workspace-dshbot-shared/`。前缀同样
+  进入 `RESERVED_PATH_PREFIXES` 与 `PROXY_PREFIX_ROUTES`；根导航 token 换取与
+  刷新按 agent 解析对应 runtime，不得固定读 `service.dsh`。
+- **仅 Web**：DSH Bots 不注册 `TERMINAL_ADAPTERS`，终端路由返回明确校验错误；
+  `workspace_runtime("dshbot", mode="terminal")` 不得返回其他 Agent 的终端。
+
+DSH 插件版本钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5`（不升 0.3.0）的最新版本：
+`dsh-better-sidebar@0.33.0`、task-board/skill-explorer `0.4.21` 等（0.35.x / 0.4.28
+要求 DSH ≥0.3.0，会被 DSH 0.2.2 的兼容性预检拒绝）。
 
 ### 网页终端
 
@@ -287,13 +321,16 @@ setsid/TIOCSCTTY 在独立 Python helper 中完成，禁止 preexec_fn；本机 
 DSH TUI 插件锁 `dsh/dsh-tui-plugins.txt` 与 Web 锁分开，profile=tui；适配器复用
 公共插件安装/指纹逻辑，但必需 TUI 插件缺失必须失败。社区 TUI 的 HOME/.dsh-tui
 偏好不能按 DSH_HOME 隔离，因此使用独立 HOME；模型与 MCP 仍复用公共覆盖层。
+TUI 插件版本同样钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5` 的
+`@deepseek-harness-tui/dsh-tui@0.21.3`，Hindsight 条目保持 0.8.7 不变。
 
 ### Pi Agent 工作台
 
 Pi 官方没有 Web 服务模式，界面由社区实现 `@agegr/pi-web` 提供，只依赖其公开启动
 契约（CLI 参数 + 环境变量），不 fork、不打补丁；版本钉死在包内
 `agent_workspace/pi-versions.txt`（精确版本，随版本发布，成对升级）。部署依赖
-Node ≥ 22.19；其内置终端依赖 node-pty，0.12.2 自带 linux-x64/arm64 预编译二进制。
+Node ≥ 22.19；版本清单为 `@agegr/pi-web@0.22.2`（对应 pi-coding-agent 1.10.0）；
+其内置终端依赖 node-pty，0.22.2 自带 linux-x64/arm64 预编译二进制。
 
 - **配置目录**：`<linux home>/.config/agent-bridge/pi/<runtime-owner>/`，经
   `PI_CODING_AGENT_DIR` 整体重定向（个人 = 业务用户，共享 = Linux 用户）。**刻意不放在
@@ -396,7 +433,8 @@ DSH 专属语义（`dsh/`）：
   `auth_query`）到状态文件：DSH 首次访问必须携带该 token 换取会话 Cookie，代理层
   用它完成首次导航（见 Workspace 代理）。
 - 插件首装（`dsh/plugins.py`）：名单内置于包内 `src/agent_bridge/dsh/dsh-plugins.txt`
-  （每行一个 spec、必须钉住精确版本，`#` 注释，随版本发布），**在 web 进程启动前**经
+  （每行一个 spec、必须钉住精确版本，`#` 注释，随版本发布；DSH Bots 另有
+  `dshbot-plugins.txt` 并在组合时排除 Hindsight），**在 web 进程启动前**经
   launcher 的 `run_once` 以目标 Linux 用户身份同步执行 `dsh plugin --profile web
   add <spec>` 装完（不携带组级 API Key；运行中的 DSH 不热加载 profile 变更，
   后装会出现首访无插件竞态）；成功条目记入 `<DSH_HOME>/agent-bridge-plugins.txt`
@@ -428,7 +466,9 @@ DSH 专属语义（`dsh/`）：
   `/api/v1/dsh/*` 作为 DSH 别名保留至少一个版本，语义等价于 `agent=dsh`。
 - Workspace 反向代理位于 `api/workspace_proxy.py`，路由键是 **(agent, scope)**：
   `/agent-workspace/**`（DSH 个人）、`/agent-workspace-shared/**`（DSH 共享）、
-  `/agent-workspace-pi/**`（Pi 个人）、`/agent-workspace-pi-shared/**`（Pi 共享）。
+  `/agent-workspace-pi/**`（Pi 个人）、`/agent-workspace-pi-shared/**`（Pi 共享）、
+  `/agent-workspace-dshbot/**`（DSH Bots 个人）、
+  `/agent-workspace-dshbot-shared/**`（DSH Bots 共享）。
   共享前缀必须先于个人前缀匹配（`/agent-workspace-pi-shared` 否则会被
   `/agent-workspace-pi` 抢先）。所有转发复用 dashboard 代理的
   `_proxy_stream_response` 骨架（`response_header_builder` /
@@ -443,20 +483,24 @@ DSH 专属语义（`dsh/`）：
   uvicorn 断连后每次 `receive()` 都不挂起、立即返回 disconnect（即使请求体早已
   缓冲完毕），对其 `continue` 会让循环永不让出事件循环，整个进程的 HTTP 服务与
   SIGTERM 处理随之冻结。`_read_body` 读到断开即返回 `None`，骨架不再请求上游。
-- DSH 前端按 `<base href="/">` 以根绝对路径请求资源、插件模块与 `/api/**`
-  （`/api/remote.mux` 是 WS 通道），因此 `workspace_escape_path` 会在前缀之外认领
-  这些请求：HTTP 依据 `Referer: …/agent-workspace…/…`（两个前缀分别归属
-  personal/shared scope），WebSocket 依据与请求 Host 同 authority 的 `Origin`
+- DSH 前端（0.2.2 渲染 `<base href="./">`；旧版或部分插件仍以根绝对路径请求）
+  会请求资源、插件模块与 `/api/**`（`/api/remote.mux` 是 WS 通道），因此
+  `workspace_escape_path` 会在前缀之外认领这些请求：HTTP 依据
+  `Referer: …/agent-workspace…/…`（各 Agent 与 personal/shared 前缀分别归属对应
+  (agent, scope)），WebSocket 依据与请求 Host 同 authority 的 `Origin`
   （Agent Bridge 自身没有 WS 端点，默认 personal）。工作台内的嵌套文档
   （插件 studio 等页面本身也服务在根路径下，如 `/ipollowork-design/studio/`）的
   子资源与接口请求，Referer 已不在工作台前缀下：代理维护“路径 → 最近认领
-  scope”的短期记忆（TTL 6h）继续归属，同 authority 且指向非保留路径的 Referer
-  兜底认领（外部站点因 authority 不同被排除）。
+  (agent, scope)”的短期记忆（TTL 6h）继续归属，同 authority 且指向非保留路径的
+  Referer 兜底认领（外部站点因 authority 不同被排除）。
   `RESERVED_PATH_PREFIXES`（`/api/v1`、`/agent-bridge`、`/agent-workspace`、
   `/agent-workspace-shared`、`/agent-workspace-pi`、`/agent-workspace-pi-shared`、
+  `/agent-workspace-dshbot`、`/agent-workspace-dshbot-shared`、
   `/static/capabilities`、`/dashboard`、`/memory-dashboard`、`/health`）永不参与
   逃逸路由。记忆键升级为「路径 → 最近认领的 (agent, scope)」，不同 Agent 的同
-  名嵌套路径互不串扰。
+  名嵌套路径互不串扰。根导航 token 换取与刷新按 `agent` 解析对应 runtime
+  （`workspace_auth`/`refresh_workspace_auth`），DSH 与 DSH Bots 共享协议实现但
+  不得固定读 `service.dsh`。
 - 上游 `Origin` 必须改写为目标 origin（DSH 的 `/api/**` 浏览器信任栅栏要求 Host
   为回环且 Origin 与之匹配）；会话 Cookie 原样透传（`Path=/`），不得收窄到
   `/agent-workspace`，否则根绝对路径请求与 WS 握手都拿不到会话。部分 DSH 插件

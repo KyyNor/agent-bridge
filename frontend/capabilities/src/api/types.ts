@@ -1516,7 +1516,7 @@ export interface WorkspaceModelFetchResult {
 }
 
 /** 工作台可选的 Coding Agent 后端标识（`/agent-workspace/*` 的 `agent` 参数）。 */
-export type WorkspaceAgent = 'dsh' | 'pi'
+export type WorkspaceAgent = 'dsh' | 'pi' | 'dshbot'
 
 /** 工作空间范围：个人独立实例，或同组共享实例。 */
 export type WorkspaceScope = 'personal' | 'shared'
@@ -1533,6 +1533,8 @@ export interface WorkspaceAgentDescriptor {
   /** 共享范围的浏览器入口前缀（含尾斜杠）。 */
   shared_workspace_url: string
   supports_shared: boolean
+  /** 是否提供网页终端（dshbot 仅提供 Web 工作台）。 */
+  supports_terminal?: boolean
 }
 
 /** 托管的 Pi 依赖版本清单（钉死精确版本，随 Agent Bridge 发布）。 */

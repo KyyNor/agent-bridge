@@ -22,10 +22,11 @@ Agent Bridge 是面向内部可信环境的 Agent 能力与知识管理平台。
   生命周期分开，便于未来替换 V2 client；运行时间轴会合并工具调用/结果和文本增量，同时保留
   原始事件用于诊断。
 - 通过结构化 DAG 编排 Agent、脚本、任务领取和 Markdown/HTML 产物。
-- 托管用户级「Agent 工作台」：支持 **DeepSeek Harness** 与 **Pi Agent** 两种
-  Coding Agent 的交互式工作台进程，按业务用户隔离、动态监听 `127.0.0.1` 端口、
-  以所属小组映射的 Linux 用户身份运行、长期空闲自动回收；公共 Base URL/模型与
-  组级默认模型、API Key 在每次启动时注入对应后端的原生配置。
+- 托管用户级「Agent 工作台」：支持 **DeepSeek Harness**、**Pi Agent** 与
+  **DSH Bots**（`@kadaliao/dsh-bots`）三种 Coding Agent 的交互式工作台进程，
+  按业务用户隔离、动态监听 `127.0.0.1` 端口、以所属小组映射的 Linux 用户身份
+  运行、长期空闲自动回收；公共 Base URL/模型与组级默认模型、API Key 在每次
+  启动时注入对应后端的原生配置。
 - 「Agent 工作台」页面按需在新标签页打开站内伪全屏工作台，由后端反代到当前
   登录用户自己的 runtime（HTTP/WebSocket/SSE，服务端完成首次鉴权，浏览器不接触
   动态端口与凭据），进入前可选择 Coding Agent、工作空间范围（个人/小组）与能力
@@ -88,16 +89,19 @@ uv run agent-bridge server stop
 ## Agent 工作台（Workspace Runtime）
 
 「Agent 工作台」可为每个业务用户托管交互式 Web 实例，当前支持
-**DeepSeek Harness（DSH）** 与 **Pi Agent** 两种 Coding Agent，并提供**个人**与
+**DeepSeek Harness（DSH）**、**Pi Agent** 与 **DSH Bots**（`@kadaliao/dsh-bots`，
+带人格、记忆、多会话与看板的 Bot 功能层）三种 Coding Agent，并提供**个人**与
 **小组共享**两种工作空间范围。实例按需启动、只在 `127.0.0.1` 上监听动态端口、
 以业务用户所属小组映射出的 Linux 用户身份运行；同一小组的多个业务用户共享
-Linux uid。两种范围的配置目录互相独立：
+Linux uid。各 Agent 与范围的配置目录互相独立：
 
 ```text
-DSH 个人：/home/<linux-user>/.config/dsh/<business-user>/
-DSH 小组：/home/<linux-user>/.config/dsh/<linux-user>/   # 同组业务用户共享
-Pi  个人：/home/<linux-user>/.config/agent-bridge/pi/<business-user>/
-Pi  小组：/home/<linux-user>/.config/agent-bridge/pi/<linux-user>/   # 同组共享
+DSH    个人：/home/<linux-user>/.config/dsh/<business-user>/
+DSH    小组：/home/<linux-user>/.config/dsh/<linux-user>/   # 同组业务用户共享
+Pi     个人：/home/<linux-user>/.config/agent-bridge/pi/<business-user>/
+Pi     小组：/home/<linux-user>/.config/agent-bridge/pi/<linux-user>/   # 同组共享
+DSH Bots 个人：/home/<linux-user>/.config/dshbot/<business-user>/
+DSH Bots 小组：/home/<linux-user>/.config/dshbot/<linux-user>/   # 同组共享（独立 DSH_HOME）
 ```
 
 浏览器入口前缀（地址栏始终是 Agent Bridge 域名）：
@@ -105,6 +109,7 @@ Pi  小组：/home/<linux-user>/.config/agent-bridge/pi/<linux-user>/   # 同组
 ```text
 DSH 个人：/agent-workspace/          DSH 小组：/agent-workspace-shared/
 Pi  个人：/agent-workspace-pi/        Pi  小组：/agent-workspace-pi-shared/
+DSH Bots 个人：/agent-workspace-dshbot/    DSH Bots 小组：/agent-workspace-dshbot-shared/
 ```
 
 ### 网页终端（Chrome 90）
@@ -123,7 +128,8 @@ Pi  个人：/agent-workspace-pi/        Pi  小组：/agent-workspace-pi-shared
 进入「Agent 工作台」后，先选择 Coding Agent 和界面，再选择工作空间范围与能力平面。
 Web 界面要求 Chrome 111+ 或同等
 浏览器能力。浏览器不满足要求时默认选择网页终端，模式按钮右侧显示原因。
-直接打开 Web 链接也会显示原因并提示使用终端。终端仅开放
+直接打开 Web 链接也会显示原因并提示使用终端。DSH Bots 仅提供 Web 工作台，
+网页终端按钮禁用并说明原因。终端仅开放
 个人范围，每种 Agent 每人一个会话，同时只允许一个页面连接；关闭或断线后保留
 120 秒，期间刷新可连接原进程并重放最近最多 512 KiB 输出。Agent 退出后终端不会
 自动重连：页面会显示退出码并提示关闭页面（可手动「重新连接」或「重新进入」）。
@@ -140,18 +146,19 @@ modern 与 legacy 构建都明确面向 Chrome 90（6.x 原始包含旧内核不
 `mode=web|terminal`（默认 web）；终端 WS 为 `/api/v1/agent-workspace/terminal/{agent}`，
 校验登录身份与同源 Origin，目标及凭据只从当前用户 runtime 状态取得。
 
-依赖：Python 的 POSIX PTY（无需 node-pty）、Node ≥22.19、可用的 `pi` 与 `dsh` CLI。
-DSH 按 npm `latest` 验证为 `@deepseek-ai/dsh@0.2.1-rc.2`；TUI 使用社区插件
-`@deepseek-harness-tui/dsh-tui@0.16.1`，单独锁在 `dsh/dsh-tui-plugins.txt`，启动前安装
+依赖：Python 的 POSIX PTY（无需 node-pty）、Node ≥22.19（DSH 0.2.2 要求
+Node ≥24.9.0）、可用的 `pi` 与 `dsh` CLI。
+DSH 验证版本为 `@deepseek-ai/dsh@0.2.2-rc.5`（不升 0.3.0）；TUI 使用社区插件
+`@deepseek-harness-tui/dsh-tui@0.21.3`，单独锁在 `dsh/dsh-tui-plugins.txt`，启动前安装
 到 `tui` profile。TUI 插件失败会拒绝启动、下次重试，Web 插件不会装进 TUI profile。
 社区 TUI 首次可能显示仅面向 DeepSeek 官方密钥的向导；已使用平台模型接入时按 Esc
 跳过，模型与能力平面已由平台配置，无需重复输入密钥。
 部署机可预先执行：
 
 ```bash
-npm install -g @deepseek-ai/dsh@0.2.1-rc.2
+npm install -g @deepseek-ai/dsh@0.2.2-rc.5
 # 平台以各 Linux 用户身份在自己的 DSH_HOME 安装；以下用于当前用户的独立 TUI：
-dsh plugin --profile tui add @deepseek-harness-tui/dsh-tui@0.16.1
+dsh plugin --profile tui add @deepseek-harness-tui/dsh-tui@0.21.3
 dsh --profile tui
 ```
 
@@ -164,7 +171,8 @@ dsh --profile tui
 ### Pi Agent
 
 Pi 官方没有 Web 服务模式，工作台界面由社区实现 `@agegr/pi-web` 提供，Agent Bridge
-只依赖其公开启动契约，不 fork、不打补丁；版本钉死在包内 `pi-versions.txt`。
+只依赖其公开启动契约，不 fork、不打补丁；版本钉死在包内 `pi-versions.txt`
+（`@agegr/pi-web@0.22.2`，对应 `@earendil-works/pi-coding-agent@1.10.0`）。
 
 部署依赖 **Node ≥ 22.19**。其内置终端依赖 node-pty，当前版本自带
 linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链。
@@ -274,9 +282,13 @@ Pi 将预留写入 `settings.json` 的
 用已安装的 DSH profile 合成器与 Pi 设置解析器验证。加 `--with-tui` 会在临时
 `DSH_HOME` 安装钉版 TUI 插件并检查五个运行期 preset。验证无需调用模型。
 
-插件首装：插件名单内置于包内（`src/agent_bridge/dsh/dsh-plugins.txt`，随版本
-发布；每行一个 spec，如 `@scope/name@0.4.8`，支持 `#` 注释；全部钉住精确
-版本以保证同一版本各部署插件集一致，升级插件即改版本号随版本部署）。插件在 **web 进程启动之前**
+插件首装：通用 Web 插件名单内置于包内（`src/agent_bridge/dsh/dsh-plugins.txt`，
+随版本发布；每行一个 spec，如 `@scope/name@0.4.21`，支持 `#` 注释；全部钉住精确
+版本以保证同一版本各部署插件集一致，升级插件即改版本号随版本部署）。DSH 0.2.2
+会按插件的 `engines.dsh` / `@deepseek-ai/dsh` peerDependencies 拒绝不兼容版本，
+因此名单钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5` 的最新版本（如 better-sidebar
+`0.33.0`、task-board/skill-explorer `0.4.21`；更新的 `0.35.x`/`0.4.28` 要求
+DSH ≥0.3.0）。插件在 **web 进程启动之前**
 以目标 Linux 用户身份逐个执行 `dsh plugin --profile web add <spec>` 安装完毕
 （运行中的 DSH 不会热加载 profile 变更，先启动后安装会出现首访无插件的竞态），
 成功条目记入 `<DSH_HOME>/agent-bridge-plugins.txt`；已就位的条目不会重装，
@@ -296,6 +308,21 @@ Pi 将预留写入 `settings.json` 的
 node-pty 的能力（如 dsh-better-sidebar 的终端）由插件自身降级并给出提示。
 内网若需要终端能力：把 node-pty 移出 `BLOCKED_BUILDS` 并预置 python3/make/g++
 与匹配 Node 版本的 headers（`nodedir` 或 `~/.cache/node-gyp/<版本>/`）。
+
+### DSH Bots
+
+「DSH Bots」入口与 DSH、Pi 并列，使用 `@kadaliao/dsh-bots@0.26.1` 作为 DSH Web
+的 Bot 功能层（创建 bot、bot 对话、看板、记忆等）。它复用 DSH 的全部基础设施
+（启动命令、模型 `--patch`、能力平面 `--patch`、首访 token 鉴权与进程回收），
+但使用独立 DSH_HOME（`<linux home>/.config/dshbot/<runtime-owner>/`，个人/小组
+共享语义与 DSH 一致）、独立状态目录 `dshbot-runtimes`、端口段 `48800-48849` 和
+进程标记 `AGENT_BRIDGE_DSHBOT_RUNTIME`，停止/回收与普通 DSH 工作台互不影响。
+Bots 作为 DSH `web` profile 插件安装（依赖 web profile 的 `sessionController`），
+安装前同样在 web 进程启动前以目标 Linux 用户执行；其插件集为通用 Web 插件名单
+（排除 `@vectorize-io/hindsight-coding-agents`）+ `src/agent_bridge/dsh/dshbot-plugins.txt`。
+按 #55 约定，dshbot 暂不安装 Hindsight 原生记忆插件；平台记忆工具仍可经所选
+Profile 的 MCP 能力平面使用。Bots 的团队、会话与看板数据落在其独立 DSH_HOME 下。
+dshbot 仅提供 Web 工作台，不注册网页终端。
 
 ### DSH Workspace 与能力平面
 
@@ -330,13 +357,13 @@ Host/Origin 指向目标，`Location` 重写回各自前缀。代理目标只能
 业务用户已登记的 runtime，不接受 URL 指定端口；代理命中即刷新空闲时间，
 未运行时自动按需启动。
 
-DSH 前端以 `<base href="/">` 用根绝对路径请求资源、插件模块、`/api/**` 与实时
-通道（`/api/remote.mux`），这些请求不在工作台前缀下：代理按 Referer
-（HTTP）与同源 Origin（WebSocket）把它们认领给对应范围的工作台（Referer 带
-哪个前缀就是哪个 scope；嵌套文档的子资源按“最近认领该路径的 scope”继续归
-属），`/api/v1/**`、`/agent-bridge/**` 等平台自身路径不受影响；上游 `Origin`
-改写为目标 origin，会话 Cookie 保持 `Path=/`，使前缀外的请求与 WS 握手同样
-携带会话。
+DSH 前端（DSH 0.2.2 渲染 `<base href="./">`，旧版或部分插件仍用根绝对路径）
+会请求资源、插件模块、`/api/**` 与实时通道（`/api/remote.mux`）；前缀外的请求由
+代理按 Referer（HTTP）与同源 Origin（WebSocket）认领给对应 `(agent, scope)` 的
+工作台（Referer 带哪个前缀就是哪个 agent/scope；嵌套文档的子资源按“最近认领该
+路径的 agent/scope”继续归属），`/api/v1/**`、`/agent-bridge/**` 等平台自身路径
+不受影响；上游 `Origin` 改写为目标 origin，会话 Cookie 保持 `Path=/`，使前缀外
+的请求与 WS 握手同样携带会话。
 
 DSH 的首次访问必须携带启动 token（``GET /?token=…`` 换取会话 Cookie，否则返回
 "authentication required"）：代理在服务端完成这次换取——每次根导航都用捕获的
@@ -379,7 +406,7 @@ export AGENT_BRIDGE_EVAL_AGENT_WORKER_IMAGE=agent-bridge-agent-worker:latest
 
 ## Profile 接入与 Claude 后端升级
 
-在 Agent 工作台中选择能力平面并启动 DSH 或 Pi。Understand Anything 技能安装至项目 `.agents/skills/`（旧 `.claude/skills/` 仅作为已有资源读取兼容），可用性 API 使用通用的 `agent_available` 字段。后台 Agent 和 Understand Anything 使用系统默认后端，工作流使用节点配置的后端。全新安装的默认后端为 DSH；运行前需完成组级模型接入和 Linux 身份配置，缺少配置时会明确报错。
+在 Agent 工作台中选择能力平面并启动 DSH、DSH Bots 或 Pi。Understand Anything 技能安装至项目 `.agents/skills/`（旧 `.claude/skills/` 仅作为已有资源读取兼容），可用性 API 使用通用的 `agent_available` 字段。后台 Agent 和 Understand Anything 使用系统默认后端，工作流使用节点配置的后端。全新安装的默认后端为 DSH；运行前需完成组级模型接入和 Linux 身份配置，缺少配置时会明确报错。
 
 Claude / Claude Code 执行后端和 SDK 已移除。升级读取旧 `server.toml` 时会隔离 `agents.claude`（包括以其他 slug 指定 `type = "claude"` 的旧条目），并在配置 API 与管理页提供迁移提示；原文件不会自动改写。旧的 `default = "claude"` 保留为停用状态，默认执行明确拒绝，不会自动换用其他后端。管理员必须在 Coding Agent 运行配置中明确选择 DSH、Pi、Codex 或 OpenCode 并保存。新配置和新执行请求中的 `claude` 都会被拒绝。
 
@@ -404,9 +431,10 @@ Agent Bridge 服务器访问。连接配置保存于 `data/memory/backend.json`�
 记忆区块、Profile 绑定和归属组规则保持一致。每个区块首次使用 Hindsight 时绑定一个
 随机且持久的 bank ID，不根据 cwd 选 bank。同一 Profile 的 Pi Web、Pi 终端、DSH Web
 和 DSH 终端共享该 bank。进入时必须选择已启用记忆的 Profile；不选或未绑定时不采集，
-也不注册原生记忆工具。运行中撤销绑定或变更归属后，网关立即拒绝读写。
+也不注册原生记忆工具。运行中撤销绑定或变更归属后，网关立即拒绝读写。DSH Bots
+工作台按 #55 约定不安装 Hindsight 原生插件，不参与原生记忆采集。
 
-四个入口在启动前以目标 Linux 身份安装官方
+四个入口（Pi Web、Pi 终端、DSH Web、DSH 终端）在启动前以目标 Linux 身份安装官方
 `@vectorize-io/hindsight-coding-agents@0.8.7`，需要 Node.js/npm 及 npm registry 网络。
 Pi 使用隔离目录的 `settings.json` extension。DSH 的 web/tui 静态插件清单均包含同一
 记忆包，无论是否启用记忆都按通用首装机制安装；关闭时通过托管 `disabled` 配置阻止

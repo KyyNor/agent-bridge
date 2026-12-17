@@ -80,6 +80,17 @@ test('legacy profile-only memory migrates to a dsh personal selection', () => {
   }
 })
 
+test('dshbot selection is remembered and legacy agents still fall back to dsh', () => {
+  const stub = installStorageStub({
+    [SELECTION_KEY]: JSON.stringify({ agent: 'dshbot', scope: 'shared', profileKey: '' }),
+  })
+  try {
+    assert.deepEqual(readPreferredSelection(), { agent: 'dshbot', scope: 'shared', profileKey: '' })
+  } finally {
+    stub.restore()
+  }
+})
+
 test('unrecognized agent in memory falls back to dsh', () => {
   const stub = installStorageStub({
     [SELECTION_KEY]: JSON.stringify({ agent: 'codex', scope: 'personal', profileKey: '' }),
