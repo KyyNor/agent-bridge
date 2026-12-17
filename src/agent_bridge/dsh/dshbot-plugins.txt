@@ -1,0 +1,11 @@
+# Agent Bridge 托管的 DSH Bots 工作台专属插件名单：随版本发布。
+#
+# DSH Bots 工作台在自己的独立 DSH_HOME 中复用 shipped `web` profile（Bots 依赖
+# web profile 的 sessionController），插件集 = dsh-plugins.txt 的通用 Web 插件
+#（排除 @vectorize-io/hindsight-coding-agents）+ 本清单。精确钉住版本，升级 =
+# 修改版本号并随版本发布；安装进度与依赖指纹按各自 DSH_HOME 隔离。
+#
+# 兼容基线：@deepseek-ai/dsh@0.2.2-rc.5；@kadaliao/dsh-bots@0.26.1 的 peer
+# 声明为 @deepseek-ai/dsh-tools >=0.1.0-rc.6 <0.3.0。
+# 按 #55 约定，dshbot 暂不安装 Hindsight 原生记忆插件。
+@kadaliao/dsh-bots@0.26.1

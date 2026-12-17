@@ -10,12 +10,20 @@ import type { WorkspaceAgent, WorkspaceRuntimeStatusKind, WorkspaceScope } from 
 /** 未显式选择时的默认 Coding Agent；与后端 `/agent-workspace/*` 的默认值一致。 */
 export const DEFAULT_WORKSPACE_AGENT: WorkspaceAgent = 'dsh'
 
-export const WORKSPACE_AGENTS: WorkspaceAgent[] = ['dsh', 'pi']
+export const WORKSPACE_AGENTS: WorkspaceAgent[] = ['dsh', 'pi', 'dshbot']
 
 /** Agent 目录的兜底展示名：后端 `/agent-workspace/agents` 不可用时使用。 */
 export const WORKSPACE_AGENT_LABELS: Record<WorkspaceAgent, string> = {
   dsh: 'DeepSeek Harness',
   pi: 'Pi Agent',
+  dshbot: 'DSH Bots',
+}
+
+/** Agent 是否提供网页终端（与后端 `/agent-workspace/agents` 的 supports_terminal 一致）。 */
+const WORKSPACE_TERMINAL_SUPPORT: Record<WorkspaceAgent, boolean> = {
+  dsh: true,
+  pi: true,
+  dshbot: false,
 }
 
 /**
@@ -25,6 +33,7 @@ export const WORKSPACE_AGENT_LABELS: Record<WorkspaceAgent, string> = {
 const WORKSPACE_ENTRY_URLS: Record<WorkspaceAgent, Record<WorkspaceScope, string>> = {
   dsh: { personal: '/agent-workspace/', shared: '/agent-workspace-shared/' },
   pi: { personal: '/agent-workspace-pi/', shared: '/agent-workspace-pi-shared/' },
+  dshbot: { personal: '/agent-workspace-dshbot/', shared: '/agent-workspace-dshbot-shared/' },
 }
 
 export const WORKSPACE_STATUS_LABELS: Record<WorkspaceRuntimeStatusKind, string> = {
@@ -38,7 +47,12 @@ export const WORKSPACE_STATUS_LABELS: Record<WorkspaceRuntimeStatusKind, string>
 
 /** 归一化外部输入的 Agent 标识；未知值回落为默认 Agent。 */
 export function normalizeWorkspaceAgent(value: unknown): WorkspaceAgent {
-  return value === 'pi' ? 'pi' : DEFAULT_WORKSPACE_AGENT
+  return value === 'pi' ? 'pi' : value === 'dshbot' ? 'dshbot' : DEFAULT_WORKSPACE_AGENT
+}
+
+/** Agent 是否提供网页终端。 */
+export function workspaceAgentSupportsTerminal(agent: WorkspaceAgent): boolean {
+  return WORKSPACE_TERMINAL_SUPPORT[normalizeWorkspaceAgent(agent)]
 }
 
 /** 归一化工作空间范围；未知值回落为 personal。 */

@@ -411,9 +411,20 @@ class AgentBridgeService:
             access=self.access,
             admins=admins,
         )
+        from agent_bridge.agent_workspace.dshbot_service import DshBotRuntimeService
+
+        # DSH Bots 不安装 Hindsight 原生记忆插件（#55 约定），因此不接管
+        # memory.native；平台记忆工具仍经 Profile MCP 能力平面可用。
+        self.dshbot = DshBotRuntimeService(
+            paths=paths,
+            configs=self.dsh_configs,
+            access=self.access,
+            admins=admins,
+        )
         self.workspace_agents = {
             self.dsh.adapter.slug: self.dsh,
             self.pi.adapter.slug: self.pi,
+            self.dshbot.adapter.slug: self.dshbot,
         }
         from agent_bridge.agent_workspace.terminal_adapter import TERMINAL_ADAPTERS
         from agent_bridge.agent_workspace.terminal_service import TerminalRuntimeService
@@ -2151,6 +2162,9 @@ class AgentBridgeService:
             raise ValidationError("工作台界面只支持 web/terminal")
         runtime = self._workspace_by_slug.get(slug if mode == "web" else f"{slug}-terminal")
         if runtime is None:
+            if mode != "web" and slug in self.workspace_agents:
+                display = self.workspace_agents[slug].adapter.display_name
+                raise ValidationError(f"{display} 暂不支持网页终端")
             raise NotFound(f"未知的工作台 Agent：{agent}")
         return runtime
 

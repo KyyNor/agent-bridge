@@ -1,6 +1,6 @@
 """Agent 工作台的用户态与管理态路由。
 
-用户态接口按 ``agent`` 参数（``dsh`` / ``pi``）泛化到统一的
+用户态接口按 ``agent`` 参数（``dsh`` / ``pi`` / ``dshbot``）泛化到统一的
 ``/api/v1/agent-workspace/*``；``/api/v1/dsh/*`` 作为 DSH 别名保留至少一个
 版本，语义等价于 ``agent=dsh``。
 
@@ -8,7 +8,7 @@
 命名空间），别名只是把 ``agent`` 固定为 ``dsh``，避免定义重复后各自漂移。
 
 管理接口（组级/全局配置）沿用 DSH 的分层结构：组级 ``linux_user`` /
-``default_model`` / ``api_key`` 与公共 Base URL、可用模型由两种 Agent 共享，
+``default_model`` / ``api_key`` 与公共 Base URL、可用模型由三种 Agent 共享，
 避免重复配置。
 """
 
@@ -39,6 +39,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
 
         必须登录：与其他工作台用户态接口一致，未识别调用者返回 401。
         """
+        terminals = getattr(service, "workspace_terminals", None)
         return {
             "agents": [
                 {
@@ -47,6 +48,9 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
                     "workspace_url": runtime.workspace_url("personal"),
                     "shared_workspace_url": runtime.workspace_url("shared"),
                     "supports_shared": runtime.adapter.supports_scope("shared"),
+                    "supports_terminal": (
+                        True if terminals is None else runtime.adapter.slug in terminals
+                    ),
                 }
                 for runtime in service.workspace_agents.values()
             ]

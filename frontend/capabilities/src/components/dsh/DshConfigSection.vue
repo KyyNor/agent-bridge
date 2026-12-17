@@ -265,7 +265,7 @@ async function saveGroupConfig() {
         <div>
           <div class="text-sm font-medium">Agent 工作台 Runtime</div>
           <div class="mt-1 text-xs text-muted-foreground">
-            用户级 Coding Agent 工作台的进程托管：动态端口、空闲回收与按组注入模型配置；组级配置由 DeepSeek Harness 与 Pi Agent 共享
+            用户级 Coding Agent 工作台的进程托管：动态端口、空闲回收与按组注入模型配置；组级配置由 DeepSeek Harness、DSH Bots 与 Pi Agent 共享
           </div>
         </div>
         <Button variant="outline" size="sm" @click="loadRuntimeConfig(); loadGroupConfigs(); loadPiVersions()">刷新</Button>
@@ -277,7 +277,7 @@ async function saveGroupConfig() {
           <div class="space-y-1">
             <Input v-model="runtimeForm.web_command" placeholder="dsh web {patch} --host 127.0.0.1 --port {port} --no-open" class="font-mono text-xs" />
             <div class="text-xs text-muted-foreground">
-              占位符 <code class="font-mono">{port}</code>（动态端口）与 <code class="font-mono">{patch}</code>（进入工作台时注入能力平面配置）；命令含 <code class="font-mono">--no-open</code> 可避免 DSH 自启浏览器
+              DSH 与 DSH Bots 共用该启动命令模板。占位符 <code class="font-mono">{port}</code>（动态端口）与 <code class="font-mono">{patch}</code>（进入工作台时注入模型与能力平面配置）；命令含 <code class="font-mono">--no-open</code> 可避免 DSH 自启浏览器
             </div>
           </div>
         </div>

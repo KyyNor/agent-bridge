@@ -86,6 +86,10 @@ __all__ = [
 class DshRuntimeService(WorkspaceRuntimeService):
     """DSH Web Runtime 服务：通用 runtime + DSH adapter + 首访鉴权入口维护。"""
 
+    #: 具体工作台（DSH / DSH Bots）可替换的 adapter 与状态目录。
+    adapter_class = DshWorkspaceAdapter
+    state_dir_name = STATE_DIR_NAME
+
     def __init__(
         self,
         *,
@@ -99,7 +103,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
         memory=None,
     ) -> None:
         resolved_mcp_url = mcp_url or DEFAULT_MCP_URL
-        adapter = DshWorkspaceAdapter(
+        adapter = self.adapter_class(
             configs=configs,
             launcher=launcher,
             passwd_lookup=passwd_lookup,
@@ -115,7 +119,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
             launcher=launcher or PopenDshLauncher(),
             passwd_lookup=passwd_lookup,
             mcp_url=resolved_mcp_url,
-            state_dir_name=STATE_DIR_NAME,
+            state_dir_name=self.state_dir_name,
         )
         # DSH 的进程枚举走 ``agent_bridge.dsh.process_tree`` 兼容层：既有测试与
         # 调用方在该模块上 monkeypatch，转发保证替换对实际回收路径生效。

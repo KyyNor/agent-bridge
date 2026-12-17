@@ -13,6 +13,7 @@ import {
   normalizeWorkspaceAgent,
   normalizeWorkspaceScope,
   workspaceAgentLabel,
+  workspaceAgentSupportsTerminal,
   workspaceEntryUrl,
   workspaceTitle,
 } from '../../lib/workspaceAgents'
@@ -63,6 +64,9 @@ async function enterWorkspace(directory?: string) {
   try {
     const webUnavailableReason = mode === 'web' ? currentWebWorkspaceUnavailableReason() : null
     if (webUnavailableReason) throw new Error(`${webUnavailableReason}请返回入口选择网页终端。`)
+    if (mode === 'terminal' && !workspaceAgentSupportsTerminal(agent.value)) {
+      throw new Error(`${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口选择 Web 工作台。`)
+    }
     if (mode === 'terminal' && scope.value !== 'personal') throw new Error('网页终端目前仅支持个人范围。')
     const result = mode === 'terminal'
       ? await api.startTerminal(agent.value, workingDirectory.value, requestedProfile || null)

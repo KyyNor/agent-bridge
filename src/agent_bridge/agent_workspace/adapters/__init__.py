@@ -8,16 +8,19 @@
 from __future__ import annotations
 
 from agent_bridge.agent_workspace.adapters.dsh import DshWorkspaceAdapter
+from agent_bridge.agent_workspace.adapters.dshbot import DshBotWorkspaceAdapter
 from agent_bridge.agent_workspace.adapters.pi import PiWorkspaceAdapter
 from agent_bridge.agent_workspace.scopes import (
     WORKSPACE_AGENT_DSH,
+    WORKSPACE_AGENT_DSHBOT,
     WORKSPACE_AGENT_PI,
 )
 
 # agent slug → adapter 实现类。
 ADAPTERS: dict[str, type] = {
     WORKSPACE_AGENT_DSH: DshWorkspaceAdapter,
+    WORKSPACE_AGENT_DSHBOT: DshBotWorkspaceAdapter,
     WORKSPACE_AGENT_PI: PiWorkspaceAdapter,
 }
 
-__all__ = ["ADAPTERS", "DshWorkspaceAdapter", "PiWorkspaceAdapter"]
+__all__ = ["ADAPTERS", "DshBotWorkspaceAdapter", "DshWorkspaceAdapter", "PiWorkspaceAdapter"]

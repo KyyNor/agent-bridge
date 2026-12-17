@@ -4,9 +4,10 @@
 # Agent Bridge 只依赖其公开启动契约（CLI 参数 + 环境变量），不 fork、不打补丁。
 #
 # 版本策略：全部钉住精确版本（不使用 latest / ^ / ~ / 范围），两个包成对升级——
-# pi-web 直接依赖官方 @earendil-works/*，其页面与 API 随版本变化，锁版本保证各
-# 部署装出一致的可用组合，并便于未来整体替换实现。
+# pi-web 直接依赖官方 @earendil-works/*（0.22.2 精确钉住 pi-coding-agent 1.10.0），
+# 其页面与 API 随版本变化，锁版本保证各部署装出一致的可用组合，并便于未来整体
+# 替换实现。
 #
-# 部署要求：Node >= 22.19（pi-web engines 声明）。内置终端依赖 node-pty，
-# @agegr/pi-web 0.12.2 自带 linux-x64/arm64 预编译二进制，无需本地工具链。
-@agegr/pi-web@0.12.2
+# 部署要求：Node >= 22.19（pi-web engines 声明）。内置终端依赖 node-pty 1.2.0，
+# @agegr/pi-web 0.22.2 自带 linux-x64/arm64 预编译二进制，无需本地工具链。
+@agegr/pi-web@0.22.2
