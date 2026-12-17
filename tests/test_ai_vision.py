@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -41,11 +43,43 @@ class FakeLauncher:
         self.calls: list[dict[str, Any]] = []
         self.fail_connect = False
         self.fail_login = False
+        self.fail_space_list = False
+        self.fail_space_create = False
+        self.fail_space_use = False
+        self.space_list_output_override: str | None = None
+        self.space_create_output_override: str | None = None
+        self.space_create_race_on_fail = False
+        self.space_create_delay = 0.0
         self.version = "aiv 0.6.0"
+        self.spaces: list[dict[str, Any]] = [
+            {"id": "space-1", "name": "Personal", "type": 1}
+        ]
+        self.current_space_id = "space-1"
+        self._next_space_seq = 0
+        self._lock = threading.Lock()
 
     @staticmethod
     def _option(command: list[str], name: str) -> str:
         return command[command.index(name) + 1] if name in command else ""
+
+    def _render_space_list(self) -> str:
+        headers = ["CURRENT", "SPACE_ID", "NAME", "TYPE"]
+        rows = [
+            [
+                "*" if space["id"] == self.current_space_id else "",
+                str(space["id"]),
+                str(space["name"]),
+                str(space.get("type", 2)),
+            ]
+            for space in self.spaces
+        ]
+        widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) + 2 for i in range(3)]
+        lines = [
+            "".join(headers[i].ljust(widths[i]) for i in range(3)) + headers[3],
+        ]
+        for row in rows:
+            lines.append("".join(row[i].ljust(widths[i]) for i in range(3)) + row[3])
+        return "\n".join(lines) + "\n"
 
     def _materialize(self, command: list[str]) -> None:
         agent = command[2]
@@ -61,7 +95,7 @@ class FakeLauncher:
         ingest = {
             "base_url": "https://vision.example",
             "agent_uuid": "11111111-2222-3333-4444-555555555555",
-            "space_id": "space-1",
+            "space_id": self.current_space_id,
             "endpoint": "https://vision.example/otlp",
             "collection_mode": self._option(command, "--collection-mode") or "full",
         }
@@ -79,7 +113,8 @@ class FakeLauncher:
             except (OSError, ValueError):
                 settings = {}
             packages = [item for item in settings.get("packages", []) if isinstance(item, dict)]
-            packages.append({"source": str(version_dir)})
+            if not any(item.get("source") == str(version_dir) for item in packages):
+                packages.append({"source": str(version_dir)})
             settings["packages"] = packages
             settings_path.write_text(json.dumps(settings), encoding="utf-8")
         else:
@@ -96,7 +131,8 @@ class FakeLauncher:
                 patch = config_dir / "profiles" / profile / "cordis.patch.yml"
                 patch.parent.mkdir(parents=True, exist_ok=True)
                 existing = patch.read_text(encoding="utf-8") if patch.exists() else ""
-                patch.write_text(existing + block, encoding="utf-8")
+                if block not in existing:
+                    patch.write_text(existing + block, encoding="utf-8")
 
     def run_once(
         self,
@@ -108,22 +144,55 @@ class FakeLauncher:
         timeout_seconds: float,
         stdin_text: str | None = None,
     ) -> tuple[int, str]:
-        self.calls.append(
-            {
-                "command": list(command),
-                "env": dict(env),
-                "cwd": str(cwd),
-                "timeout": timeout_seconds,
-                "stdin": stdin_text,
-            }
-        )
+        with self._lock:
+            self.calls.append(
+                {
+                    "command": list(command),
+                    "env": dict(env),
+                    "cwd": str(cwd),
+                    "timeout": timeout_seconds,
+                    "stdin": stdin_text,
+                }
+            )
         args = list(command[1:])
         if args[:1] == ["--version"]:
             return 0, self.version + "\n"
         if args[:2] == ["auth", "login"]:
             return (1, "bad credentials") if self.fail_login else (0, "Logged in")
+        if args[:2] == ["space", "list"]:
+            if self.fail_space_list:
+                return 1, "list failed"
+            if self.space_list_output_override is not None:
+                return 0, self.space_list_output_override
+            with self._lock:
+                return 0, self._render_space_list()
+        if args[:2] == ["space", "create"]:
+            if self.space_create_delay:
+                time.sleep(self.space_create_delay)
+            name = self._option(command, "--name")
+            with self._lock:
+                if self.fail_space_create:
+                    if self.space_create_race_on_fail:
+                        self._next_space_seq += 1
+                        space_id = f"space-race-{self._next_space_seq}"
+                        self.spaces.append({"id": space_id, "name": name, "type": 2})
+                    return 1, "create failed"
+                self._next_space_seq += 1
+                space_id = f"space-auto-{self._next_space_seq}"
+                self.spaces.append({"id": space_id, "name": name, "type": 2})
+                self.current_space_id = space_id
+            if self.space_create_output_override is not None:
+                return 0, self.space_create_output_override
+            return 0, f"Created and selected space {name} ({space_id})\n"
         if args[:2] == ["space", "use"]:
-            return 0, "Current space: space-1"
+            if self.fail_space_use:
+                return 1, "use failed"
+            with self._lock:
+                space_id = command[3] if len(command) > 3 else ""
+                if not any(space["id"] == space_id for space in self.spaces):
+                    return 1, f'space "{space_id}" is not accessible to this account'
+                self.current_space_id = space_id
+            return 0, f"Current space: {space_id}"
         if args[:1] == ["connect"]:
             if self.fail_connect:
                 return 2, "connect failed"
@@ -163,7 +232,8 @@ def test_sync_connects_once_then_skips_and_reconnects_on_change(tmp_path: Path) 
     assert "s3cret pass" not in " ".join(login)
     assert "s3cret pass" not in json.dumps(login_call["env"])
     assert login[login.index("--profile") + 1] == ai_vision.ACCOUNT_PROFILE
-    assert _commands(launcher, "space")[0][1:3] == ["space", "use"]
+    assert [command[1:3] for command in _commands(launcher, "space")] == [["space", "use"]]
+    assert _commands(launcher, "space")[0][3] == "space-1"
     connect = _commands(launcher, "connect")[0]
     assert connect[2] == "pi"
     assert connect[connect.index("--config-dir") + 1] == str(config_dir)
@@ -178,6 +248,8 @@ def test_sync_connects_once_then_skips_and_reconnects_on_change(tmp_path: Path) 
     marker = json.loads(marker_text)
     assert marker["agent_uuid"] == "11111111-2222-3333-4444-555555555555"
     assert marker["space_id"] == "space-1"
+    assert marker["resolved_space_id"] == "space-1"
+    assert marker["space_mode"] == "explicit"
 
     # 第二次启动：配置未变化且本地登记完整 → 只做版本检查，不重复登录/安装。
     launcher.calls.clear()
@@ -215,6 +287,334 @@ def test_sync_connects_once_then_skips_and_reconnects_on_change(tmp_path: Path) 
         block_key="web", identity=_identity(home), config_dir=config_dir,
     ) is True
     assert _commands(launcher, "connect")
+
+
+def test_auto_space_created_once_reused_and_marker_persisted(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    config_dir = tmp_path / "pi-config"
+    config_dir.mkdir()
+    launcher = FakeLauncher()
+    launcher.spaces = [{"id": "space-personal", "name": "Personal", "type": 1}]
+    connector = ai_vision.AiVisionConnector(launcher=launcher)
+    connector._which = lambda name, path=None: "/usr/bin/aiv"
+    settings = _settings(space_id="")
+
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    space_commands = _commands(launcher, "space")
+    assert [command[1:3] for command in space_commands] == [
+        ["space", "list"],
+        ["space", "create"],
+        ["space", "use"],
+    ]
+    create = space_commands[1]
+    space_name = ai_vision.auto_space_name("user1")
+    assert space_name == "Agent Bridge · user1"
+    assert create[create.index("--name") + 1] == space_name
+    assert create[create.index("--description") + 1] == ai_vision.auto_space_description("user1")
+    assert create[create.index("--profile") + 1] == ai_vision.ACCOUNT_PROFILE
+    use = space_commands[2]
+    created_id = use[3]
+    assert created_id.startswith("space-auto-")
+    assert use[use.index("--profile") + 1] == ai_vision.ACCOUNT_PROFILE
+
+    marker_path = ai_vision._marker_path(config_dir, "pi", "web")
+    assert marker_path.stat().st_mode & 0o777 == 0o600
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["space_mode"] == "auto"
+    assert marker["space_owner"] == "user1"
+    assert marker["space_name"] == space_name
+    assert marker["space_id"] == created_id
+    assert marker["resolved_space_id"] == created_id
+
+    # 再次启动：配置与解析到的空间未变化，只做版本检查，不重复登录/列出/新建。
+    launcher.calls.clear()
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    assert [call["command"][1:] for call in launcher.calls] == [["--version"]]
+
+    # 本地标记丢失后重试：按确定性名称查找并复用已有空间，不重复新建。
+    marker_path.unlink()
+    launcher.calls.clear()
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    space_commands = _commands(launcher, "space")
+    assert [command[1:3] for command in space_commands] == [["space", "list"], ["space", "use"]]
+    assert space_commands[1][3] == created_id
+    assert [space["name"] for space in launcher.spaces].count(space_name) == 1
+
+
+def test_auto_space_is_isolated_per_owner(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    launcher = FakeLauncher()
+    launcher.spaces = [{"id": "space-personal", "name": "Personal", "type": 1}]
+    connector = ai_vision.AiVisionConnector(launcher=launcher)
+    connector._which = lambda name, path=None: "/usr/bin/aiv"
+    settings = _settings(space_id="")
+
+    ids: dict[str, str] = {}
+    for owner in ("user1", "user2"):
+        config_dir = tmp_path / f"pi-config-{owner}"
+        config_dir.mkdir()
+        assert connector.sync(
+            settings, agent="pi", block_key="web", identity=_identity(home),
+            config_dir=config_dir, label=owner,
+        ) is True
+        marker = json.loads(
+            ai_vision._marker_path(config_dir, "pi", "web").read_text(encoding="utf-8")
+        )
+        ids[owner] = marker["space_id"]
+        assert marker["space_name"] == ai_vision.auto_space_name(owner)
+    assert ids["user1"] != ids["user2"]
+    names = [space["name"] for space in launcher.spaces]
+    assert "Agent Bridge · user1" in names and "Agent Bridge · user2" in names
+    assert len([command for command in _commands(launcher, "space") if command[1:3] == ["space", "create"]]) == 2
+
+
+def test_parse_space_list_handles_tabwriter_output_and_invalid_text() -> None:
+    output = (
+        "CURRENT  SPACE_ID                              NAME                          TYPE\n"
+        "*        11111111-1111-1111-1111-111111111111  Personal                      1\n"
+        "         22222222-2222-2222-2222-222222222222  Agent Bridge · user one       2\n"
+    )
+    spaces = ai_vision.parse_space_list(output)
+    assert spaces == [
+        {"current": True, "id": "11111111-1111-1111-1111-111111111111", "name": "Personal", "type": 1},
+        {
+            "current": False,
+            "id": "22222222-2222-2222-2222-222222222222",
+            "name": "Agent Bridge · user one",
+            "type": 2,
+        },
+    ]
+    assert ai_vision.parse_space_list("CURRENT  SPACE_ID  NAME  TYPE\n") == []
+    assert ai_vision.parse_space_list("ok\n") is None
+    assert ai_vision.parse_space_list("") is None
+    assert ai_vision.parse_space_list(
+        "CURRENT  SPACE_ID  NAME  TYPE\nnot-a-row\n"
+    ) is None
+    duplicate_a = {"current": False, "id": "bbbb", "name": "same", "type": 2}
+    duplicate_b = {"current": False, "id": "aaaa", "name": "same", "type": 2}
+    assert ai_vision._match_space([duplicate_a, duplicate_b], "same")["id"] == "aaaa"
+    assert ai_vision._match_space([duplicate_a, duplicate_b], "same", preferred_id="bbbb")["id"] == "bbbb"
+    assert ai_vision._match_space([duplicate_a], "missing") is None
+
+
+def test_auto_space_failures_are_non_blocking_and_retry(tmp_path: Path, caplog) -> None:
+    import logging
+
+    home = tmp_path / "home"
+    home.mkdir()
+    launcher = FakeLauncher()
+    launcher.spaces = [{"id": "space-personal", "name": "Personal", "type": 1}]
+    connector = ai_vision.AiVisionConnector(launcher=launcher)
+    connector._which = lambda name, path=None: "/usr/bin/aiv"
+    settings = _settings(space_id="")
+    caplog.set_level(logging.WARNING, logger="agent_bridge.agent_workspace.ai_vision")
+
+    # 空间列表命令失败：不新建、不写标记，下次重试。
+    config_dir = tmp_path / "pi-config"
+    config_dir.mkdir()
+    marker_path = ai_vision._marker_path(config_dir, "pi", "web")
+    launcher.fail_space_list = True
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is False
+    assert not marker_path.exists()
+    assert not [c for c in _commands(launcher, "space") if c[1:3] == ["space", "create"]]
+    assert any("空间列表读取或解析失败" in record.getMessage() for record in caplog.records)
+
+    # 列表输出无法解析：按失败处理，不能误判成“无空间”而新建。
+    launcher.fail_space_list = False
+    launcher.space_list_output_override = "unexpected output"
+    launcher.calls.clear()
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is False
+    assert not marker_path.exists()
+    assert not [c for c in _commands(launcher, "space") if c[1:3] == ["space", "create"]]
+
+    # 新建失败且复查仍无同名空间：失败不阻塞，下次重试。
+    launcher.space_list_output_override = None
+    launcher.fail_space_create = True
+    launcher.calls.clear()
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is False
+    assert not marker_path.exists()
+    assert [c[1:3] for c in _commands(launcher, "space")] == [
+        ["space", "list"],
+        ["space", "create"],
+        ["space", "list"],
+    ]
+
+    # 新建失败但复查时发现并发/重试已创建的同名空间：复用而不是再次失败。
+    launcher.space_create_race_on_fail = True
+    launcher.calls.clear()
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["space_id"] == "space-race-1"
+
+    # 新建成功但输出无法解析：复查列表找到刚创建的空间并继续。
+    other_config = tmp_path / "dsh-config"
+    other_config.mkdir()
+    launcher.spaces = [{"id": "space-personal", "name": "Personal", "type": 1}]
+    launcher.fail_space_create = False
+    launcher.space_create_race_on_fail = False
+    launcher.space_create_output_override = "created something unexpected"
+    launcher.calls.clear()
+    assert connector.sync(
+        settings, agent="dsh", block_key="web", profiles=("web",),
+        identity=_identity(home), config_dir=other_config, label="user2", binary_hint="dsh",
+    ) is True
+    marker = json.loads(ai_vision._marker_path(other_config, "dsh", "web").read_text(encoding="utf-8"))
+    assert marker["space_id"].startswith("space-auto-")
+
+    # 选择空间失败：不写标记、下次重试成功。
+    use_config = tmp_path / "pi-use-config"
+    use_config.mkdir()
+    launcher.space_create_output_override = None
+    launcher.fail_space_use = True
+    launcher.calls.clear()
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=use_config, label="user3",
+    ) is False
+    assert not ai_vision._marker_path(use_config, "pi", "web").exists()
+    assert not [c for c in _commands(launcher, "connect")]
+    launcher.fail_space_use = False
+    assert connector.sync(
+        settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=use_config, label="user3",
+    ) is True
+
+
+def test_auto_space_concurrent_syncs_create_once(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    home = tmp_path / "home"
+    home.mkdir()
+    launcher = FakeLauncher()
+    launcher.spaces = [{"id": "space-personal", "name": "Personal", "type": 1}]
+    launcher.space_create_delay = 0.1
+    settings = _settings(space_id="")
+    dirs = [tmp_path / "pi-config", tmp_path / "dsh-config"]
+    for directory in dirs:
+        directory.mkdir()
+
+    def worker(directory: Path) -> bool:
+        connector = ai_vision.AiVisionConnector(launcher=launcher)
+        connector._which = lambda name, path=None: "/usr/bin/aiv"
+        agent = "pi" if directory.name.startswith("pi") else "dsh"
+        return connector.sync(
+            settings, agent=agent, block_key="web",
+            profiles=() if agent == "pi" else ("web",),
+            identity=_identity(home), config_dir=directory, label="user1",
+            binary_hint="" if agent == "pi" else "dsh",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(worker, dirs))
+    assert results == [True, True]
+    create_commands = [c for c in _commands(launcher, "space") if c[1:3] == ["space", "create"]]
+    assert len(create_commands) == 1
+    marker_pi = json.loads(ai_vision._marker_path(dirs[0], "pi", "web").read_text(encoding="utf-8"))
+    marker_dsh = json.loads(ai_vision._marker_path(dirs[1], "dsh", "web").read_text(encoding="utf-8"))
+    assert marker_pi["space_id"] == marker_dsh["space_id"]
+
+
+def test_auto_space_disable_preserves_space_and_mode_or_account_switch(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    config_dir = tmp_path / "pi-config"
+    config_dir.mkdir()
+    launcher = FakeLauncher()
+    launcher.spaces = [{"id": "space-personal", "name": "Personal", "type": 1}]
+    connector = ai_vision.AiVisionConnector(launcher=launcher)
+    connector._which = lambda name, path=None: "/usr/bin/aiv"
+    auto_settings = _settings(space_id="")
+    marker_path = ai_vision._marker_path(config_dir, "pi", "web")
+
+    assert connector.sync(
+        auto_settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    auto_space_id = json.loads(marker_path.read_text(encoding="utf-8"))["space_id"]
+
+    # 停用：只移除托管登记与本地标记，不删除远端空间、不执行任何空间命令。
+    launcher.calls.clear()
+    assert connector.sync(
+        _settings(space_id="", enabled=False), agent="pi", block_key="web",
+        identity=_identity(home), config_dir=config_dir, label="user1",
+    ) is False
+    assert not marker_path.exists()
+    assert _commands(launcher, "space") == []
+    assert any(space["id"] == auto_space_id for space in launcher.spaces)
+
+    # 重新启用自动模式：复用停用前已创建的空间，不重复新建。
+    launcher.calls.clear()
+    assert connector.sync(
+        auto_settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    assert [c[1:3] for c in _commands(launcher, "space")] == [["space", "list"], ["space", "use"]]
+    assert _commands(launcher, "space")[1][3] == auto_space_id
+
+    # 显式 space_id：沿用既有行为，不列空间也不新建，优先使用配置值。
+    launcher.spaces.append({"id": "space-explicit", "name": "Team", "type": 2})
+    launcher.calls.clear()
+    assert connector.sync(
+        _settings(space_id="space-explicit"), agent="pi", block_key="web",
+        identity=_identity(home), config_dir=config_dir, label="user1",
+    ) is True
+    assert _commands(launcher, "space")[0][1:3] == ["space", "use"]
+    assert [c[1:3] for c in _commands(launcher, "space")] == [["space", "use"]]
+    explicit_marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert explicit_marker["space_mode"] == "explicit"
+    assert explicit_marker["resolved_space_id"] == "space-explicit"
+
+    # 切换回自动模式：查找并复用归属空间。
+    launcher.calls.clear()
+    assert connector.sync(
+        auto_settings, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    assert [c[1:3] for c in _commands(launcher, "space")] == [["space", "list"], ["space", "use"]]
+    assert _commands(launcher, "space")[1][3] == auto_space_id
+
+    # 切换账号（邮箱/密码变化）：重新登录并在新账号下解析/新建空间。
+    launcher.spaces = [{"id": "space-new-personal", "name": "Personal", "type": 1}]
+    launcher.calls.clear()
+    new_account = _settings(space_id="", email="other@example.com", password="new-pass")
+    assert connector.sync(
+        new_account, agent="pi", block_key="web", identity=_identity(home),
+        config_dir=config_dir, label="user1",
+    ) is True
+    login = next(c for c in launcher.calls if c["command"][1:3] == ["auth", "login"])
+    assert login["command"][login["command"].index("--email") + 1] == "other@example.com"
+    assert [c[1:3] for c in _commands(launcher, "space")] == [
+        ["space", "list"],
+        ["space", "create"],
+        ["space", "use"],
+    ]
+    switched = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert switched["space_id"] != auto_space_id
+    assert switched["space_id"].startswith("space-auto-")
+    assert switched["space_mode"] == "auto"
 
 
 def test_sync_failure_is_non_blocking_and_retries(tmp_path: Path) -> None:
@@ -444,6 +844,38 @@ def test_runtime_config_ai_vision_validation_and_masking(service) -> None:
     assert disabled["ai_vision_enabled"] is False
     assert disabled["ai_vision_url"] == ""
     assert disabled["ai_vision_password_set"] is False
+
+
+def test_runtime_config_ai_vision_space_id_optional_for_auto_mode(service) -> None:
+    saved = _save_base(
+        service,
+        ai_vision_enabled=True,
+        ai_vision_url="https://vision.example",
+        ai_vision_email="ops@example.com",
+        ai_vision_password="pw",
+    )
+    assert saved["ai_vision_space_id"] == ""
+    assert service.dsh_configs.ai_vision_config_for_runtime()["space_id"] == ""
+
+    with pytest.raises(ValidationError, match="空间 ID"):
+        _save_base(
+            service,
+            ai_vision_enabled=True,
+            ai_vision_url="https://vision.example",
+            ai_vision_email="ops@example.com",
+            ai_vision_password="pw",
+            ai_vision_space_id="space 1",
+        )
+
+    explicit = _save_base(
+        service,
+        ai_vision_enabled=True,
+        ai_vision_url="https://vision.example",
+        ai_vision_email="ops@example.com",
+        ai_vision_space_id="space-override",
+        expected_edit_token=saved["edit_token"],
+    )
+    assert explicit["ai_vision_space_id"] == "space-override"
 
 
 def test_runtime_config_api_roundtrip_masks_password(service) -> None:

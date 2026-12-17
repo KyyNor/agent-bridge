@@ -7,13 +7,17 @@ AI Vision（https://antgroup.github.io/ai-vision/）提供 ``aiv connect pi|dsh`
 配置目录的 ``aivision/<agent>/`` 下。插件运行期会用保存的 Agent 凭据自动刷新
 短期上报令牌，因此**不需要每次启动都执行 ``aiv connect``**：
 
-- 管理员在全局运行配置中启用 AI Vision 并填写平台 URL、账号、空间等；
+- 管理员在全局运行配置中启用 AI Vision 并填写平台 URL、账号等；
+- 未显式配置空间 ID 时，按当前工作台归属用户自动管理空间：以确定性名称在
+  AI Vision 账号下查找已有空间（``aiv space list``），不存在才新建
+  （``aiv space create``），再 ``aiv space use`` 并记入 0600 标记；
 - 每次 Pi/DSH 启动（Web 工作台、终端、工作流 ACP）只做本地指纹与登记状态检查；
-  指纹覆盖平台 URL、账号密码摘要、空间、采集模式、DSH profiles 与 ``aiv`` CLI
-  版本，配置变化或本地登记缺失时才重新执行登录与 ``aiv connect``；
+  指纹覆盖平台 URL、账号密码摘要、空间（含自动解析到的空间 ID）、采集模式、
+  DSH profiles 与 ``aiv`` CLI 版本，配置变化或本地登记缺失时才重新执行登录与
+  ``aiv connect``；
 - 接入失败只记录告警，不阻塞 Pi/DSH 正常启动，下次启动自动重试；
 - 清空 URL 或关闭启用时，下次启动按官方“停采/卸载”指引只移除 AI Vision 的
-  托管登记（不删除宿主其他插件或用户配置），停止继续采集。
+  托管登记（不删除宿主其他插件、用户配置或远端空间），停止继续采集。
 
 凭据与配置隔离沿用工作台模型：``aiv`` 登录态保存在目标 Linux 用户的
 ``~/.aivision/config.json``（0600），接入产物写在各自的隔离配置目录
@@ -47,12 +51,17 @@ ACCOUNT_PROFILE = "agent-bridge"
 AIV_BIN_ENV = "AGENT_BRIDGE_AIVISION_BIN"
 # 每个配置目录的接入状态标记（0600，归属目标 Linux 用户）。
 MARKER_PREFIX = ".agent-bridge-ai-vision-"
-MARKER_SCHEMA_VERSION = 1
+MARKER_SCHEMA_VERSION = 2
+# 自动空间的确定性命名：前缀 + 归属用户（个人按业务用户，共享按 Linux 用户）。
+SPACE_NAME_PREFIX = "Agent Bridge"
+SPACE_NAME_MAX_LENGTH = 120
 # 管理命令超时：登录/空间切换短，connect 包含插件下载与宿主包管理器安装。
 AUTH_TIMEOUT_SECONDS = 60.0
 CONNECT_TIMEOUT_SECONDS = 240.0
 CLEANUP_TIMEOUT_SECONDS = 60.0
 VERSION_TIMEOUT_SECONDS = 15.0
+_SPACE_CREATED_RE = re.compile(r"^Created and selected space .* \(([^()\s]+)\)\s*$", re.MULTILINE)
+_SPACE_LIST_ROW_RE = re.compile(r"^\s*(\*?)\s*(\S+)\s+(.*?)\s+(\d+)\s*$")
 
 # DSH 的 observ-dsh 托管块标记（与 AI Vision 安装器一致）。
 DSH_OBSERV_MARK_BEGIN = "# AIVISION-OBSERV-DSH-BEGIN"
@@ -65,6 +74,10 @@ _DSH_PATCH_HEADER = (
 
 _LOCKS_GUARD = threading.Lock()
 _CONFIG_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+# aiv 的 selected space 保存在账号 profile 的共享配置里（每个 Linux HOME 一份），
+# 因此“登录 → 选空间 → connect”必须按账号 profile 串行，避免不同工作台/用户
+# 互相切换空间导致 connect 绑到错误空间。
+_ACCOUNT_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 _SECRET_PATTERN = re.compile(r"aiv-(?:agent|install)-[A-Za-z0-9._-]+")
 
 
@@ -107,8 +120,88 @@ def _config_lock(agent: str, config_dir: Path) -> threading.Lock:
         return lock
 
 
+def _account_lock(home: Path, profile: str) -> threading.Lock:
+    key = (str(home), profile)
+    with _LOCKS_GUARD:
+        lock = _ACCOUNT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ACCOUNT_LOCKS[key] = lock
+        return lock
+
+
 def _marker_path(config_dir: Path, agent: str, block_key: str) -> Path:
     return Path(config_dir) / f"{MARKER_PREFIX}{agent}-{block_key}.json"
+
+
+def _normalize_space_owner(owner: str) -> str:
+    cleaned = re.sub(r"[\s\x00-\x1f\x7f]+", " ", str(owner or "").strip()).strip()
+    return cleaned or "default"
+
+
+def auto_space_name(owner: str) -> str:
+    """按归属用户生成确定性 AI Vision 空间名（用于查找复用与首次创建）。"""
+    cleaned = _normalize_space_owner(owner)
+    name = f"{SPACE_NAME_PREFIX} · {cleaned}"
+    if len(name) > SPACE_NAME_MAX_LENGTH:
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:8]
+        prefix = f"{SPACE_NAME_PREFIX} · "
+        budget = SPACE_NAME_MAX_LENGTH - len(prefix) - len(digest) - 2
+        name = f"{prefix}{cleaned[:budget].rstrip()} #{digest}"
+    return name
+
+
+def auto_space_description(owner: str) -> str:
+    """自动创建空间时写入的归属说明。"""
+    return f"Agent Bridge 工作台自动管理空间（归属：{_normalize_space_owner(owner)}）"
+
+
+def parse_space_list(output: str) -> list[dict[str, Any]] | None:
+    """解析 ``aiv space list`` 的 tabwriter 文本输出。
+
+    CLI 输出不是 JSON：首行为 ``CURRENT / SPACE_ID / NAME / TYPE`` 表头，之后每行
+    以 ``*`` 标记当前空间，列之间为至少两个空格（tabwriter 展开）。缺少表头或
+    任意一行无法解析时返回 ``None``，让调用方按失败处理而不是误判“无空间”去新建。
+    """
+    header_seen = False
+    spaces: list[dict[str, Any]] = []
+    for raw_line in str(output or "").splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            continue
+        if not header_seen:
+            columns = line.split()
+            if "SPACE_ID" in columns and "NAME" in columns:
+                header_seen = True
+                continue
+            return None
+        match = _SPACE_LIST_ROW_RE.match(line)
+        if not match:
+            return None
+        current, space_id, name, space_type = match.groups()
+        spaces.append(
+            {
+                "current": current == "*",
+                "id": space_id,
+                "name": name.strip(),
+                "type": int(space_type),
+            }
+        )
+    return spaces if header_seen else None
+
+
+def _match_space(
+    spaces: list[dict[str, Any]], name: str, *, preferred_id: str = ""
+) -> dict[str, Any] | None:
+    matches = [space for space in spaces if space.get("name") == name]
+    if not matches:
+        return None
+    if preferred_id:
+        for space in matches:
+            if space.get("id") == preferred_id:
+                return space
+    # 并发或历史上出现同名空间时保持确定性选择，避免每次启动在不同空间间抖动。
+    return sorted(matches, key=lambda space: str(space.get("id") or ""))[0]
 
 
 def _safe_tail(text: str, limit: int = 500) -> str:
@@ -251,8 +344,11 @@ def _fingerprint(
     agent: str,
     block_key: str,
     settings: AiVisionSettings,
+    space_id: str,
     profiles: tuple[str, ...],
     aiv_version: str,
+    space_mode: str = "explicit",
+    space_owner: str = "",
 ) -> str:
     payload = {
         "schema": MARKER_SCHEMA_VERSION,
@@ -262,7 +358,9 @@ def _fingerprint(
         "email": settings.email,
         # 只用摘要参与指纹，不把密码写入标记文件。
         "password_sha256": hashlib.sha256(settings.password.encode("utf-8")).hexdigest(),
-        "space_id": settings.space_id,
+        "space_id": space_id,
+        "space_mode": space_mode,
+        "space_owner": space_owner,
         "collection_mode": settings.collection_mode,
         "profiles": list(profiles),
         "aiv_version": aiv_version,
@@ -410,10 +508,21 @@ class AiVisionConnector:
                 )
                 return False
             version = next((line.strip() for line in output.splitlines() if line.strip()), "")
+            owner = label or identity.user
+            space_mode = "explicit" if settings.space_id else "auto"
+            if space_mode == "auto" and str(marker.get("space_mode") or "") == "auto":
+                hinted_space_id = str(
+                    marker.get("resolved_space_id") or marker.get("space_id") or ""
+                )
+            else:
+                hinted_space_id = ""
             fingerprint = _fingerprint(
                 agent=agent,
                 block_key=block_key,
                 settings=settings,
+                space_id=settings.space_id if space_mode == "explicit" else hinted_space_id,
+                space_mode=space_mode,
+                space_owner=owner,
                 profiles=profiles,
                 aiv_version=version,
             )
@@ -421,7 +530,7 @@ class AiVisionConnector:
                 logger.info(
                     "AI Vision 已接入且配置未变化，跳过 agent=%s user=%s config_dir=%s provider=%s",
                     agent,
-                    label or identity.user,
+                    owner,
                     config_dir,
                     block_key,
                 )
@@ -431,53 +540,79 @@ class AiVisionConnector:
                 "AI Vision 开始接入 agent=%s user=%s config_dir=%s endpoint=%s space=%s "
                 "collection_mode=%s profiles=%s reason=%s",
                 agent,
-                label or identity.user,
+                owner,
                 config_dir,
                 settings.url,
-                settings.space_id or "(default)",
+                settings.space_id or f"auto:{auto_space_name(owner)}",
                 settings.collection_mode,
                 ",".join(profiles) or "-",
                 reason,
             )
-            login_code, login_output, login_elapsed = _run(
-                runner,
-                command=[
-                    aiv_bin,
-                    "auth",
-                    "login",
-                    "--endpoint",
-                    settings.url,
-                    "--email",
-                    settings.email,
-                    "--password-stdin",
-                    "--profile",
-                    ACCOUNT_PROFILE,
-                ],
-                env=env,
-                cwd=cwd,
-                identity=identity,
-                timeout_seconds=AUTH_TIMEOUT_SECONDS,
-                stdin_text=settings.password + "\n",
-            )
-            if login_code != 0:
-                logger.warning(
-                    "AI Vision 登录失败 agent=%s user=%s endpoint=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
-                    agent,
-                    label or identity.user,
-                    settings.url,
-                    login_code,
-                    login_elapsed,
-                    _safe_tail(login_output),
+            # aiv 的 selected space 是账号 profile 级共享状态，登录→选空间→connect
+            # 必须串行，避免同一 Linux 用户下不同工作台/用户相互串空间。
+            with _account_lock(identity.home, ACCOUNT_PROFILE):
+                login_code, login_output, login_elapsed = _run(
+                    runner,
+                    command=[
+                        aiv_bin,
+                        "auth",
+                        "login",
+                        "--endpoint",
+                        settings.url,
+                        "--email",
+                        settings.email,
+                        "--password-stdin",
+                        "--profile",
+                        ACCOUNT_PROFILE,
+                    ],
+                    env=env,
+                    cwd=cwd,
+                    identity=identity,
+                    timeout_seconds=AUTH_TIMEOUT_SECONDS,
+                    stdin_text=settings.password + "\n",
                 )
-                return False
-            if settings.space_id:
+                if login_code != 0:
+                    logger.warning(
+                        "AI Vision 登录失败 agent=%s user=%s endpoint=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                        agent,
+                        owner,
+                        settings.url,
+                        login_code,
+                        login_elapsed,
+                        _safe_tail(login_output),
+                    )
+                    return False
+                if space_mode == "explicit":
+                    space_id = settings.space_id
+                    space_name = ""
+                else:
+                    preferred_id = (
+                        str(marker.get("resolved_space_id") or marker.get("space_id") or "")
+                        if str(marker.get("space_mode") or "") == "auto"
+                        else ""
+                    )
+                    space_name = auto_space_name(owner)
+                    resolved = self._ensure_auto_space(
+                        runner,
+                        aiv_bin=aiv_bin,
+                        env=env,
+                        cwd=cwd,
+                        identity=identity,
+                        agent=agent,
+                        owner=owner,
+                        label=owner,
+                        preferred_id=preferred_id,
+                    )
+                    if not resolved:
+                        return False
+                    space_id = resolved
                 space_code, space_output, space_elapsed = _run(
                     runner,
                     command=[
                         aiv_bin,
                         "space",
                         "use",
-                        settings.space_id,
+                        space_id,
                         "--profile",
                         ACCOUNT_PROFILE,
                     ],
@@ -490,55 +625,75 @@ class AiVisionConnector:
                     logger.warning(
                         "AI Vision 选择空间失败 agent=%s user=%s space=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
                         agent,
-                        label or identity.user,
-                        settings.space_id,
+                        owner,
+                        space_id,
                         space_code,
                         space_elapsed,
                         _safe_tail(space_output),
                     )
                     return False
-            connect_command = [
-                aiv_bin,
-                "connect",
-                agent,
-                "--profile",
-                ACCOUNT_PROFILE,
-                "--config-dir",
-                str(config_dir),
-                "--collection-mode",
-                settings.collection_mode,
-            ]
-            if agent == "dsh":
-                connect_command.extend(["--profiles", ",".join(profiles or ("web",))])
-            connect_code, connect_output, connect_elapsed = _run(
-                runner,
-                command=connect_command,
-                env=env,
-                cwd=cwd,
-                identity=identity,
-                timeout_seconds=CONNECT_TIMEOUT_SECONDS,
-            )
-            if connect_code != 0:
-                logger.warning(
-                    "AI Vision 接入命令失败 agent=%s user=%s config_dir=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                connect_command = [
+                    aiv_bin,
+                    "connect",
                     agent,
-                    label or identity.user,
-                    config_dir,
-                    connect_code,
-                    connect_elapsed,
-                    _safe_tail(connect_output),
+                    "--profile",
+                    ACCOUNT_PROFILE,
+                    "--config-dir",
+                    str(config_dir),
+                    "--collection-mode",
+                    settings.collection_mode,
+                ]
+                if agent == "dsh":
+                    connect_command.extend(["--profiles", ",".join(profiles or ("web",))])
+                connect_code, connect_output, connect_elapsed = _run(
+                    runner,
+                    command=connect_command,
+                    env=env,
+                    cwd=cwd,
+                    identity=identity,
+                    timeout_seconds=CONNECT_TIMEOUT_SECONDS,
                 )
-                return False
+                if connect_code != 0:
+                    logger.warning(
+                        "AI Vision 接入命令失败 agent=%s user=%s config_dir=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                        agent,
+                        owner,
+                        config_dir,
+                        connect_code,
+                        connect_elapsed,
+                        _safe_tail(connect_output),
+                    )
+                    return False
             if not _installation_present(agent, config_dir, profiles):
                 logger.warning(
                     "AI Vision connect 返回成功但本地登记核验未通过 agent=%s user=%s config_dir=%s（下次启动重试）",
                     agent,
-                    label or identity.user,
+                    owner,
                     config_dir,
                 )
                 return False
             ingest = safe_files.read_managed_json(
                 config_dir / "aivision" / agent / "ingest.json", label="AI Vision 接入凭据"
+            )
+            recorded_space_id = str(ingest.get("space_id") or space_id)
+            if recorded_space_id != space_id:
+                logger.warning(
+                    "AI Vision 接入凭据空间与所选空间不一致 agent=%s user=%s selected=%s ingest=%s",
+                    agent,
+                    owner,
+                    space_id,
+                    recorded_space_id,
+                )
+            # 最终指纹使用实际选中的空间 ID（自动模式下解析/新建结果也必须入指纹）。
+            fingerprint = _fingerprint(
+                agent=agent,
+                block_key=block_key,
+                settings=settings,
+                space_id=space_id,
+                space_mode=space_mode,
+                space_owner=owner,
+                profiles=profiles,
+                aiv_version=version,
             )
             marker_payload = {
                 "schema": MARKER_SCHEMA_VERSION,
@@ -547,7 +702,11 @@ class AiVisionConnector:
                 "fingerprint": fingerprint,
                 "profiles": list(profiles),
                 "endpoint": settings.url,
-                "space_id": str(ingest.get("space_id") or settings.space_id),
+                "space_mode": space_mode,
+                "space_owner": owner,
+                "space_name": space_name,
+                "space_id": recorded_space_id,
+                "resolved_space_id": space_id,
                 "agent_uuid": str(ingest.get("agent_uuid") or ""),
                 "collection_mode": settings.collection_mode,
                 "aiv_version": version,
@@ -562,17 +721,153 @@ class AiVisionConnector:
             )
             logger.info(
                 "AI Vision 接入完成 agent=%s user=%s config_dir=%s endpoint=%s agent_uuid=%s "
-                "space_id=%s profiles=%s 耗时=%.1fs",
+                "space_id=%s space_mode=%s space_name=%s profiles=%s 耗时=%.1fs",
                 agent,
-                label or identity.user,
+                owner,
                 config_dir,
                 settings.url,
                 marker_payload["agent_uuid"] or "-",
                 marker_payload["space_id"] or "-",
+                space_mode,
+                space_name or "-",
                 ",".join(profiles) or "-",
                 connect_elapsed,
             )
             return True
+
+    def _list_spaces(
+        self,
+        runner: Callable[..., Any],
+        *,
+        aiv_bin: str,
+        env: dict[str, str],
+        cwd: Path,
+        identity: LinuxIdentity,
+        agent: str,
+        owner: str,
+    ) -> list[dict[str, Any]] | None:
+        """执行 ``aiv space list``；失败或输出无法解析时记录告警并返回 None。"""
+        code, output, elapsed = _run(
+            runner,
+            command=[aiv_bin, "space", "list", "--profile", ACCOUNT_PROFILE],
+            env=env,
+            cwd=cwd,
+            identity=identity,
+            timeout_seconds=AUTH_TIMEOUT_SECONDS,
+        )
+        spaces = parse_space_list(output) if code == 0 else None
+        if spaces is None:
+            logger.warning(
+                "AI Vision 空间列表读取或解析失败 agent=%s user=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                agent,
+                owner,
+                code,
+                elapsed,
+                _safe_tail(output),
+            )
+        return spaces
+
+    def _ensure_auto_space(
+        self,
+        runner: Callable[..., Any],
+        *,
+        aiv_bin: str,
+        env: dict[str, str],
+        cwd: Path,
+        identity: LinuxIdentity,
+        agent: str,
+        owner: str,
+        label: str,
+        preferred_id: str = "",
+    ) -> str | None:
+        """按归属用户确定性空间名查找并复用；不存在时新建并返回 space id。"""
+        name = auto_space_name(owner)
+        spaces = self._list_spaces(
+            runner, aiv_bin=aiv_bin, env=env, cwd=cwd, identity=identity, agent=agent, owner=label
+        )
+        if spaces is None:
+            return None
+        existing = _match_space(spaces, name, preferred_id=preferred_id)
+        if existing is not None:
+            logger.info(
+                "AI Vision 复用已有自动空间 agent=%s user=%s space_id=%s space_name=%s",
+                agent,
+                label,
+                existing["id"],
+                name,
+            )
+            return str(existing["id"])
+        description = auto_space_description(owner)
+        create_code, create_output, create_elapsed = _run(
+            runner,
+            command=[
+                aiv_bin,
+                "space",
+                "create",
+                "--name",
+                name,
+                "--description",
+                description,
+                "--profile",
+                ACCOUNT_PROFILE,
+            ],
+            env=env,
+            cwd=cwd,
+            identity=identity,
+            timeout_seconds=AUTH_TIMEOUT_SECONDS,
+        )
+        if create_code == 0:
+            matched = _SPACE_CREATED_RE.search(create_output)
+            if matched:
+                created_id = matched.group(1)
+                logger.info(
+                    "AI Vision 已自动新建空间 agent=%s user=%s space_id=%s space_name=%s 耗时=%.1fs",
+                    agent,
+                    label,
+                    created_id,
+                    name,
+                    create_elapsed,
+                )
+                return created_id
+            logger.warning(
+                "AI Vision 自动新建空间输出无法解析，重新查询空间列表 agent=%s user=%s space_name=%s 输出=%s",
+                agent,
+                label,
+                name,
+                _safe_tail(create_output),
+            )
+        else:
+            logger.warning(
+                "AI Vision 自动新建空间失败，重新查询是否已存在 agent=%s user=%s space_name=%s exit=%s 耗时=%.1fs 输出=%s",
+                agent,
+                label,
+                name,
+                create_code,
+                create_elapsed,
+                _safe_tail(create_output),
+            )
+        spaces = self._list_spaces(
+            runner, aiv_bin=aiv_bin, env=env, cwd=cwd, identity=identity, agent=agent, owner=label
+        )
+        if spaces is None:
+            return None
+        existing = _match_space(spaces, name, preferred_id=preferred_id)
+        if existing is not None:
+            logger.info(
+                "AI Vision 自动空间已存在（创建失败或输出异常后核对成功）agent=%s user=%s space_id=%s space_name=%s",
+                agent,
+                label,
+                existing["id"],
+                name,
+            )
+            return str(existing["id"])
+        logger.warning(
+            "AI Vision 自动空间创建后仍未找到，下次启动重试 agent=%s user=%s space_name=%s",
+            agent,
+            label,
+            name,
+        )
+        return None
 
     def _cleanup(
         self,
