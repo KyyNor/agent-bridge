@@ -1457,6 +1457,8 @@ export interface DshRuntimeConfig {
   web_command: string
   /** Pi 工作台启动命令模板（与 DSH 的 web_command 并列，组级配置共享）。 */
   pi_web_command: string
+  /** Orca 工作台启动命令模板（orca-ide serve / AppImage serve）。 */
+  orca_command: string
   idle_timeout_minutes: number
   base_url: string
   resolved_base_url: string
@@ -1485,6 +1487,7 @@ export interface DshRuntimeConfig {
 export interface DshRuntimeConfigUpdate {
   web_command: string
   pi_web_command?: string
+  orca_command?: string
   idle_timeout_minutes: number
   base_url: string
   model_configs: WorkspaceModelConfig[]
@@ -1531,7 +1534,7 @@ export interface WorkspaceModelFetchResult {
 }
 
 /** 工作台可选的 Coding Agent 后端标识（`/agent-workspace/*` 的 `agent` 参数）。 */
-export type WorkspaceAgent = 'dsh' | 'pi' | 'dshbot'
+export type WorkspaceAgent = 'dsh' | 'pi' | 'dshbot' | 'orca'
 
 /** 工作空间范围：个人独立实例，或同组共享实例。 */
 export type WorkspaceScope = 'personal' | 'shared'

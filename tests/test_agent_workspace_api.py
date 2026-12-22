@@ -36,7 +36,7 @@ def test_agents_catalog_lists_all(client) -> None:
     )
     assert response.status_code == 200
     agents = {item["agent"]: item for item in response.json()["agents"]}
-    assert set(agents) == {"dsh", "pi", "dshbot"}
+    assert set(agents) == {"dsh", "pi", "dshbot", "orca"}
     assert agents["pi"]["workspace_url"] == "/agent-workspace-pi/"
     assert agents["pi"]["shared_workspace_url"] == "/agent-workspace-pi-shared/"
     assert agents["dsh"]["workspace_url"] == "/agent-workspace/"
@@ -44,6 +44,10 @@ def test_agents_catalog_lists_all(client) -> None:
     assert agents["dshbot"]["shared_workspace_url"] == "/agent-workspace-dshbot-shared/"
     assert agents["dshbot"]["supports_shared"] is True
     assert agents["dshbot"]["supports_terminal"] is False
+    assert agents["orca"]["workspace_url"] == "/agent-workspace-orca/"
+    assert agents["orca"]["shared_workspace_url"] == "/agent-workspace-orca-shared/"
+    assert agents["orca"]["supports_shared"] is True
+    assert agents["orca"]["supports_terminal"] is False
     assert agents["dsh"]["supports_terminal"] is True
     assert agents["pi"]["supports_terminal"] is True
 
@@ -131,6 +135,46 @@ def test_runtime_config_persists_pi_web_command(client) -> None:
         "/api/v1/agent-workspace/runtime-config", headers=headers
     ).json()
     assert reread["pi_web_command"] == saved.json()["pi_web_command"]
+
+
+def test_runtime_config_persists_orca_command(client) -> None:
+    """Orca 启动命令模板必须经 API 落库，并在旧客户端未携带时保留。"""
+    headers = {"X-Agent-Bridge-User": "root"}
+    current = client.get(
+        "/api/v1/agent-workspace/runtime-config", headers=headers
+    ).json()
+    command = "/opt/orca/orca-linux.AppImage serve --port {port} --bind 127.0.0.1 --json"
+    saved = client.put(
+        "/api/v1/agent-workspace/runtime-config",
+        headers=headers,
+        json={
+            "web_command": current["web_command"],
+            "orca_command": command,
+            "idle_timeout_minutes": current["idle_timeout_minutes"],
+            "base_url": current["base_url"],
+            "available_models": current["available_models"],
+            "expected_edit_token": current.get("edit_token"),
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["orca_command"] == command
+
+    current = client.get(
+        "/api/v1/agent-workspace/runtime-config", headers=headers
+    ).json()
+    legacy = client.put(
+        "/api/v1/agent-workspace/runtime-config",
+        headers=headers,
+        json={
+            "web_command": current["web_command"],
+            "idle_timeout_minutes": current["idle_timeout_minutes"],
+            "base_url": current["base_url"],
+            "available_models": current["available_models"],
+            "expected_edit_token": current.get("edit_token"),
+        },
+    )
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["orca_command"] == command, "旧客户端保存配置不得清空 Orca 启动命令"
 
 
 def test_runtime_config_keeps_pi_command_when_field_absent(client) -> None:

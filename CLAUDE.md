@@ -226,7 +226,8 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 不自动启动 Runtime」的约定。
 
 「Agent 工作台」托管多个 Coding Agent 的交互式 Web 实例，当前支持
-**DeepSeek Harness（DSH）**、**Pi Agent** 与 **DSH Bots**（`@kadaliao/dsh-bots`）。
+**DeepSeek Harness（DSH）**、**Pi Agent**、**DSH Bots**（`@kadaliao/dsh-bots`）
+与 **Orca**（桌面 AppImage 的 `serve` / Web 模式）。
 架构分两层：
 
 - `agent_workspace/` 是**通用 runtime**：进程生命周期、状态文件、端口分配、就绪探测、
@@ -236,18 +237,20 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
   `ADAPTERS`：DSH 保留插件首装、`--patch` 模型/能力平面覆盖层、首访 token 捕获；
   Pi 负责目录隔离、`models.json`/`settings.json`/`mcp.json` 合并、启动契约与鉴权；
   DSH Bots 继承 DSH adapter，只替换独立 DSH_HOME、插件集、端口段、进程标记与
-  代理前缀。服务、路由与代理按 `agent` 参数分发，**不写中心 `if/elif`**。
+  代理前缀；Orca 负责 `ORCA_USER_DATA_PATH`/`ORCA_USER_DATA` 隔离、`serve`
+  命令与就绪配对入口捕获、浏览器端配对 endpoint 改写引导页。服务、路由与代理按
+  `agent` 参数分发，**不写中心 `if/elif`**。
 
-配置分层（三种 Agent 共享，`dsh/config.py`）：`DshConfigService` 负责全局运行配置
-（DSH/Pi 各自的启动命令模板、空闲阈值、公共 Base URL、自动获取的可选模型目录与单次输出上限）与组级配置
+配置分层（四种 Agent 共享，`dsh/config.py`）：`DshConfigService` 负责全局运行配置
+（DSH/Pi/Orca 各自的启动命令模板、空闲阈值、公共 Base URL、自动获取的可选模型目录与单次输出上限）与组级配置
 （`linux_user` / `default_model` / `api_key`）的校验、脱敏与 edit_token 并发保护。
-组级 Linux 用户映射在三种 Agent 间共享，不重复配置。
+组级 Linux 用户映射在四种 Agent 间共享，不重复配置。
 
 `dsh/` 是 DSH 专属包：`DshRuntimeService` 现在是通用 runtime + DSH adapter 的薄壳
 （并保留 DSH 首访 token 入口维护）；`injection.py` 负责把模型接入写进 DSH 原生配置；
 `DshBotRuntimeService` 通过类属性替换 adapter 与状态目录复用同一生命周期。
 `/api/v1/agent-workspace/agents` 返回每个 Agent 的 `supports_shared` 与
-`supports_terminal`；dshbot 仅 web（`supports_terminal=false`），前端据此禁用终端模式。
+`supports_terminal`；dshbot 与 orca 仅 web（`supports_terminal=false`），前端据此禁用终端模式。
 
 ### DSH Bots 工作台
 
@@ -271,6 +274,33 @@ token→Cookie 换取的代理流程以及进程/空闲回收，但必须隔离�
   刷新按 agent 解析对应 runtime，不得固定读 `service.dsh`。
 - **仅 Web**：DSH Bots 不注册 `TERMINAL_ADAPTERS`，终端路由返回明确校验错误；
   `workspace_runtime("dshbot", mode="terminal")` 不得返回其他 Agent 的终端。
+
+### Orca 工作台
+
+Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-index.html` +
+`assets/`），`orca-ide serve`（或 `<AppImage> serve`）在同一回环端口提供静态
+页面与 WebSocket RPC。工作台复用通用 runtime，并补充：
+
+- **启动命令**：全局运行配置新增 `orca_command`（默认
+  `orca-ide serve --port {port} --bind 127.0.0.1 --json`；只支持 `{port}` 占位符）。
+  `--json` 输出 `orca_server_ready` 行，其中 `pairing.url` / `webClientUrl` 是配对
+  入口；管理员改用 AppImage 路径时 AppRun 会把 `serve` 路由到内置 CLI。不要附加
+  `--no-pairing` 或 `--supervise`（后者会隐藏配对 URL）。缺少静态
+  Web 客户端（如仅 server 的 tarball）时启动明确失败并回收进程。
+- **隔离**：`ORCA_USER_DATA_PATH` 与 `ORCA_USER_DATA` 指向
+  `<linux home>/.config/agent-bridge/orca/<runtime-owner>/`（个人 = 业务用户，共享 =
+  Linux 用户；0700），Orca 的项目、worktree、终端、标签页、设备与会话状态都落在
+  该目录。状态目录 `orca-runtimes`、端口 `48900-48949`、进程标记
+  `AGENT_BRIDGE_ORCA_RUNTIME`、代理前缀个人 `/agent-workspace-orca/` 与共享
+  `/agent-workspace-orca-shared/`；进程回收按主进程 + 后代 + 环境标记覆盖 Orca
+  脱离父进程的终端 daemon 与终端。
+- **鉴权与代理**：Orca Web 客户端由浏览器持有配对设备 token 完成 WebSocket E2EE
+  握手，代理不能注入 Cookie。根导航 `/agent-workspace-orca/` 由 adapter 的
+  `browser_bootstrap_html` 返回引导页，浏览器把配对入口 `endpoint` 改写为
+  `ws(s)://<bridge>/<prefix>/ws` 后跳转 `web-index.html#pairing=...`；配对 URL 仅
+  存于 0600 runtime 状态文件与浏览器本地存储，不进入用户态 API 响应。静态资源
+  `/assets/**` 与 WebSocket 均经站内代理，浏览器不接触动态端口。Orca 仅提供 Web
+  工作台，不注册 `TERMINAL_ADAPTERS`；当前不注入能力平面或模型配置。
 
 DSH 插件版本钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5`（不升 0.3.0）的最新版本：
 `dsh-better-sidebar@0.33.0`、task-board/skill-explorer `0.4.21` 等（0.35.x / 0.4.28
@@ -552,13 +582,14 @@ DSH 专属语义（`dsh/`）：
   再转发，请求头只保留 `pi_` 前缀 Cookie（平台 Cookie 不透传）。
 - 管理接口（组配置、全局配置、实例列表）仅 admins；用户态接口只暴露状态，不
   暴露动态端口与 pid。
-- 用户态 API 统一在 `/api/v1/agent-workspace/*` 并带 `agent` 参数（`dsh`/`pi`）；
+- 用户态 API 统一在 `/api/v1/agent-workspace/*` 并带 `agent` 参数（`dsh`/`pi`/`dshbot`/`orca`）；
   `/api/v1/dsh/*` 作为 DSH 别名保留至少一个版本，语义等价于 `agent=dsh`。
 - Workspace 反向代理位于 `api/workspace_proxy.py`，路由键是 **(agent, scope)**：
   `/agent-workspace/**`（DSH 个人）、`/agent-workspace-shared/**`（DSH 共享）、
   `/agent-workspace-pi/**`（Pi 个人）、`/agent-workspace-pi-shared/**`（Pi 共享）、
   `/agent-workspace-dshbot/**`（DSH Bots 个人）、
-  `/agent-workspace-dshbot-shared/**`（DSH Bots 共享）。
+  `/agent-workspace-dshbot-shared/**`（DSH Bots 共享）、
+  `/agent-workspace-orca/**`（Orca 个人）、`/agent-workspace-orca-shared/**`（Orca 共享）。
   共享前缀必须先于个人前缀匹配（`/agent-workspace-pi-shared` 否则会被
   `/agent-workspace-pi` 抢先）。所有转发复用 dashboard 代理的
   `_proxy_stream_response` 骨架（`response_header_builder` /
@@ -586,6 +617,7 @@ DSH 专属语义（`dsh/`）：
   `RESERVED_PATH_PREFIXES`（`/api/v1`、`/agent-bridge`、`/agent-workspace`、
   `/agent-workspace-shared`、`/agent-workspace-pi`、`/agent-workspace-pi-shared`、
   `/agent-workspace-dshbot`、`/agent-workspace-dshbot-shared`、
+  `/agent-workspace-orca`、`/agent-workspace-orca-shared`、
   `/static/capabilities`、`/dashboard`、`/memory-dashboard`、`/health`）永不参与
   逃逸路由。记忆键升级为「路径 → 最近认领的 (agent, scope)」，不同 Agent 的同
   名嵌套路径互不串扰。根导航 token 换取与刷新按 `agent` 解析对应 runtime

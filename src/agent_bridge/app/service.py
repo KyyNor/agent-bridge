@@ -421,10 +421,19 @@ class AgentBridgeService:
             access=self.access,
             admins=admins,
         )
+        from agent_bridge.agent_workspace.orca_service import OrcaRuntimeService
+
+        self.orca = OrcaRuntimeService(
+            paths=paths,
+            configs=self.dsh_configs,
+            access=self.access,
+            admins=admins,
+        )
         self.workspace_agents = {
             self.dsh.adapter.slug: self.dsh,
             self.pi.adapter.slug: self.pi,
             self.dshbot.adapter.slug: self.dshbot,
+            self.orca.adapter.slug: self.orca,
         }
         from agent_bridge.agent_workspace.terminal_adapter import TERMINAL_ADAPTERS
         from agent_bridge.agent_workspace.terminal_service import TerminalRuntimeService

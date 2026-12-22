@@ -133,6 +133,13 @@ class WorkspaceAgentAdapter(Protocol):
         """
         return None
 
+    # 可选钩子（非必需）：部分后端的浏览器鉴权需要页面先拿到配对数据（如 Orca
+    # 的 Web 客户端用设备 token 自行完成 WebSocket E2EE 握手）。实现该方法时，
+    # 代理在根导航返回其 HTML 引导页；未实现的后端走常规上游转发。
+    # def browser_bootstrap_html(
+    #     self, service, *, user_id: str, workspace_scope: str, prefix: str
+    # ) -> str | None: ...
+
     def needs_proxy_auth(self) -> bool:
         """该后端是否需要代理在转发前完成上游鉴权。
 

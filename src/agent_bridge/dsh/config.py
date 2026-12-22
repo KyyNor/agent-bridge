@@ -26,6 +26,7 @@ from agent_bridge.agent_workspace.browser_service import (
     DEFAULT_BROWSER_MEMORY_MB,
     MAX_BROWSER_CONTAINERS,
 )
+from agent_bridge.agent_workspace.orca_versions import normalize_orca_command
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
     normalize_pi_web_command,
@@ -475,6 +476,7 @@ class DshConfigService:
         available_models: list[str] | None = None,
         model_vision: dict[str, bool] | None = None,
         pi_web_command: str | None = None,
+        orca_command: str | None = None,
         context_window: int | None = None,
         max_tokens: int | None = None,
         model_configs: list[dict[str, Any]] | None = None,
@@ -514,6 +516,11 @@ class DshConfigService:
                 normalize_pi_web_command(pi_web_command)
                 if pi_web_command is not None
                 else str(current.get("pi_web_command") or "") or normalize_pi_web_command("")
+            )
+            cleaned_orca_command = (
+                normalize_orca_command(orca_command)
+                if orca_command is not None
+                else str(current.get("orca_command") or "") or normalize_orca_command("")
             )
             if model_configs is None:
                 catalog, empty_window, empty_output = _legacy_catalog(
@@ -594,6 +601,7 @@ class DshConfigService:
             saved = self._repo.save_runtime_config(
                 web_command=cleaned_command,
                 pi_web_command=cleaned_pi_command,
+                orca_command=cleaned_orca_command,
                 idle_timeout_minutes=cleaned_timeout,
                 base_url=normalize_base_url(base_url),
                 available_models=cleaned_models,
@@ -676,6 +684,7 @@ class DshConfigService:
             resolved_base_url = self._public_config_base_url()
             source = "public_model_config" if resolved_base_url else ""
         pi_command = str(raw.get("pi_web_command") or "").strip() or DEFAULT_PI_WEB_COMMAND
+        orca_command = normalize_orca_command(str(raw.get("orca_command") or ""))
         catalog = raw.get("model_configs")
         if catalog is None:
             catalog = [
@@ -727,6 +736,7 @@ class DshConfigService:
         return {
             "web_command": command,
             "pi_web_command": pi_command,
+            "orca_command": orca_command,
             "idle_timeout_minutes": timeout,
             "saved_base_url": base_url,
             "base_url": resolved_base_url,
@@ -770,6 +780,7 @@ class DshConfigService:
         return {
             "web_command": str(config.get("web_command") or ""),
             "pi_web_command": str(config.get("pi_web_command") or ""),
+            "orca_command": str(config.get("orca_command") or ""),
             "idle_timeout_minutes": int(config.get("idle_timeout_minutes") or 0),
             "base_url": str(config.get("saved_base_url") or ""),
             "resolved_base_url": str(config.get("base_url") or ""),
@@ -802,6 +813,7 @@ class DshConfigService:
         return {
             "web_command": str(config.get("web_command") or ""),
             "pi_web_command": str(config.get("pi_web_command") or ""),
+            "orca_command": str(config.get("orca_command") or ""),
             "idle_timeout_minutes": int(config.get("idle_timeout_minutes") or 0),
             "base_url": str(config.get("saved_base_url") or ""),
             "available_models": list(config.get("available_models") or []),

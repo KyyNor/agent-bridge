@@ -24,6 +24,7 @@ function runtimeConfig(): DshRuntimeConfig {
   return {
     web_command: 'dsh web {patch} --host 127.0.0.1 --port {port} --no-open',
     pi_web_command: 'pi-web --no-open --port {port} --hostname 127.0.0.1',
+    orca_command: 'orca-ide serve --port {port} --bind 127.0.0.1 --json',
     idle_timeout_minutes: 60,
     base_url: 'http://saved.example/v1',
     resolved_base_url: 'http://saved.example/v1',
@@ -63,6 +64,7 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
   assert.deepEqual(workspaceRuntimeFormFromConfig(), {
     web_command: '',
     pi_web_command: '',
+    orca_command: '',
     idle_timeout_minutes: 120,
     base_url: '',
     default_model: '',

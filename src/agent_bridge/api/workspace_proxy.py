@@ -55,6 +55,10 @@ from agent_bridge.agent_workspace.adapters.dshbot import (
     DSHBOT_PERSONAL_PROXY_PREFIX,
     DSHBOT_SHARED_PROXY_PREFIX,
 )
+from agent_bridge.agent_workspace.adapters.orca import (
+    ORCA_PERSONAL_PROXY_PREFIX,
+    ORCA_SHARED_PROXY_PREFIX,
+)
 from agent_bridge.agent_workspace.adapters.pi import (
     PI_PERSONAL_PROXY_PREFIX as PI_PROXY_PREFIX,
     PI_SHARED_PROXY_PREFIX as PI_PROXY_SHARED_PREFIX,
@@ -65,6 +69,7 @@ from agent_bridge.agent_workspace.cookies import dsh_session_cookie_name
 from agent_bridge.agent_workspace.scopes import (
     WORKSPACE_AGENT_DSH,
     WORKSPACE_AGENT_DSHBOT,
+    WORKSPACE_AGENT_ORCA,
     WORKSPACE_AGENT_PI,
 )
 from agent_bridge.dsh.workspace import (
@@ -97,6 +102,8 @@ RESERVED_PATH_PREFIXES = (
     "/agent-workspace-dshbot",
     "/agent-workspace-dshbot-shared",
     "/agent-browser",
+    "/agent-workspace-orca",
+    "/agent-workspace-orca-shared",
     "/static/capabilities",
     "/dashboard",
     "/memory-dashboard",
@@ -117,6 +124,10 @@ PROXY_PREFIXES_BY_AGENT = {
         "personal": DSHBOT_PERSONAL_PROXY_PREFIX,
         "shared": DSHBOT_SHARED_PROXY_PREFIX,
     },
+    WORKSPACE_AGENT_ORCA: {
+        "personal": ORCA_PERSONAL_PROXY_PREFIX,
+        "shared": ORCA_SHARED_PROXY_PREFIX,
+    },
 }
 
 # 代理前缀 → (agent, scope)：个人与小组共享工作台各自独立路由目标。
@@ -127,6 +138,8 @@ PROXY_PREFIX_ROUTES = {
     PI_PROXY_SHARED_PREFIX: (WORKSPACE_AGENT_PI, WORKSPACE_SCOPE_SHARED),
     DSHBOT_PERSONAL_PROXY_PREFIX: (WORKSPACE_AGENT_DSHBOT, WORKSPACE_SCOPE_PERSONAL),
     DSHBOT_SHARED_PROXY_PREFIX: (WORKSPACE_AGENT_DSHBOT, WORKSPACE_SCOPE_SHARED),
+    ORCA_PERSONAL_PROXY_PREFIX: (WORKSPACE_AGENT_ORCA, WORKSPACE_SCOPE_PERSONAL),
+    ORCA_SHARED_PROXY_PREFIX: (WORKSPACE_AGENT_ORCA, WORKSPACE_SCOPE_SHARED),
 }
 
 # 前缀按长度降序匹配：``/agent-workspace-pi-shared`` 必须先于
@@ -541,6 +554,33 @@ class AgentWorkspaceProxyMiddleware:
                 send, 404, "当前用户没有运行中的 Agent 工作台".encode("utf-8")
             )
             return
+
+        # 可选的后端根导航引导页：需要浏览器端持有一次性配对数据并改写
+        # WebSocket endpoint 的后端（Orca）由 adapter 返回引导 HTML；其他后端
+        # 不实现该钩子，按原流程转发。
+        if upstream_path == "/" and str(scope.get("method", "GET")) == "GET":
+            bootstrap = getattr(adapter, "browser_bootstrap_html", None)
+            if callable(bootstrap):
+                try:
+                    html = await asyncio.to_thread(
+                        bootstrap,
+                        self.service,
+                        user_id=user_id,
+                        workspace_scope=workspace_scope,
+                        prefix=prefix,
+                    )
+                except Exception:
+                    logger.warning(
+                        "%s 工作台引导页生成失败 user=%s scope=%s",
+                        adapter.display_name,
+                        user_id,
+                        workspace_scope,
+                        exc_info=True,
+                    )
+                    html = None
+                if html is not None:
+                    await _send_html(send, html)
+                    return
 
         if adapter.needs_proxy_auth():
             # 需要代理鉴权的后端（Pi）：由 adapter 用后端自己的凭据来源换取
@@ -1020,6 +1060,20 @@ class AgentWorkspaceProxyMiddleware:
 def _target_origin(target: str) -> str:
     parts = urlsplit(target)
     return f"{parts.scheme}://{parts.netloc}"
+
+
+async def _send_html(send: Send, html: str) -> None:
+    body = html.encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [
+            (b"content-type", b"text/html; charset=utf-8"),
+            (b"cache-control", b"no-store"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
 
 
 async def _send_plain(send: Send, status: int, body: bytes, *, headers: list[tuple[bytes, bytes]] | None = None) -> None:
