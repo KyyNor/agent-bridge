@@ -1,9 +1,11 @@
 /** Web 工作台采用 Chrome 111 基线；未知内核保守检测必要特性。 */
 const MIN_WEB_CHROMIUM_VERSION = 111
 
-export type WorkspaceMode = 'web' | 'terminal'
+export type WorkspaceMode = 'web' | 'terminal' | 'browser'
 export function normalizeWorkspaceMode(value: unknown): WorkspaceMode {
-  return value === 'terminal' ? 'terminal' : 'web'
+  if (value === 'terminal') return 'terminal'
+  if (value === 'browser') return 'browser'
+  return 'web'
 }
 export function webWorkspaceUnavailableReason(ua: string, features: { hasOwn: boolean; clone: boolean; colorMix: boolean }): string | null {
   const chrome = /(?:Chrome|Chromium)\/(\d+)/.exec(ua)

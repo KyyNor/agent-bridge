@@ -108,7 +108,10 @@ class DshConfigRepository:
                        available_models_json, model_vision_json, context_window, max_tokens,
                        model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                        ai_vision_email, ai_vision_password, ai_vision_space_id,
-                       ai_vision_collection_mode, updated_at
+                       ai_vision_collection_mode, browser_enabled, browser_image,
+                       browser_idle_timeout_minutes, browser_max_containers,
+                       browser_memory_mb, browser_cpus, browser_internal_base_url,
+                       updated_at
                 FROM dsh_runtime_config WHERE id = 1
                 """
             ).fetchone()
@@ -130,6 +133,13 @@ class DshConfigRepository:
                 "ai_vision_password": "",
                 "ai_vision_space_id": "",
                 "ai_vision_collection_mode": "full",
+                "browser_enabled": 1,
+                "browser_image": "",
+                "browser_idle_timeout_minutes": 30,
+                "browser_max_containers": 10,
+                "browser_memory_mb": 2048,
+                "browser_cpus": 2.0,
+                "browser_internal_base_url": "",
                 "updated_at": None,
             }
         config = dict(row)
@@ -163,6 +173,13 @@ class DshConfigRepository:
         ai_vision_password: str = "",
         ai_vision_space_id: str = "",
         ai_vision_collection_mode: str = "full",
+        browser_enabled: bool = True,
+        browser_image: str = "",
+        browser_idle_timeout_minutes: int = 30,
+        browser_max_containers: int = 10,
+        browser_memory_mb: int = 2048,
+        browser_cpus: float = 2.0,
+        browser_internal_base_url: str = "",
     ) -> dict[str, Any]:
         updated_at = utc_iso()
         with self._connect() as conn:
@@ -173,9 +190,11 @@ class DshConfigRepository:
                   available_models_json, model_vision_json, context_window, max_tokens,
                   model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                   ai_vision_email, ai_vision_password, ai_vision_space_id,
-                  ai_vision_collection_mode, updated_at
+                  ai_vision_collection_mode, browser_enabled, browser_image,
+                  browser_idle_timeout_minutes, browser_max_containers,
+                  browser_memory_mb, browser_cpus, browser_internal_base_url, updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
@@ -193,6 +212,13 @@ class DshConfigRepository:
                   ai_vision_password = excluded.ai_vision_password,
                   ai_vision_space_id = excluded.ai_vision_space_id,
                   ai_vision_collection_mode = excluded.ai_vision_collection_mode,
+                  browser_enabled = excluded.browser_enabled,
+                  browser_image = excluded.browser_image,
+                  browser_idle_timeout_minutes = excluded.browser_idle_timeout_minutes,
+                  browser_max_containers = excluded.browser_max_containers,
+                  browser_memory_mb = excluded.browser_memory_mb,
+                  browser_cpus = excluded.browser_cpus,
+                  browser_internal_base_url = excluded.browser_internal_base_url,
                   updated_at = excluded.updated_at
                 """,
                 (
@@ -212,6 +238,13 @@ class DshConfigRepository:
                     ai_vision_password,
                     ai_vision_space_id,
                     ai_vision_collection_mode,
+                    1 if browser_enabled else 0,
+                    browser_image,
+                    browser_idle_timeout_minutes,
+                    browser_max_containers,
+                    browser_memory_mb,
+                    browser_cpus,
+                    browser_internal_base_url,
                     updated_at,
                 ),
             )

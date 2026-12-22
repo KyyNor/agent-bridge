@@ -168,6 +168,51 @@ dsh --profile tui
 业务用户互相读取偏好与历史；操作系统 uid 与初始工作目录仍来自组级 Linux 用户。
 密钥只经环境变量传递，Pi 的配置文件仍通过公共安全文件 helper 写入。
 
+### 远程浏览器（Docker）
+
+「Agent 工作台」选择页在 Web 工作台与网页终端之外提供第三个界面模式「远程浏览器」：
+进入时在**新标签页**打开 `/workspace/live?mode=browser`，后端为当前业务用户授权所选
+Agent/范围/能力平面，启动其 LinuxServer Chromium 容器，随后跳转到
+`/agent-browser/`（Selkies 流页面）。容器内 Chromium 通过一次性引导票据自动登录
+Agent Bridge 并打开对应工作台页面（DSH 个人/小组、Pi 个人/小组、DSH Bots 个人/小组）。
+Docker daemon、浏览器镜像或该功能开关不可用时，入口按钮禁用并在按钮旁显示原因，
+不影响现有 Web 与网页终端。
+
+部署前置条件与配置：
+
+```bash
+docker pull lscr.io/linuxserver/chromium:version-4e17f678
+```
+
+- 每个业务用户至多一个容器，按需启动、空闲回收（默认 30 分钟）、服务启动清理遗留
+  受管容器、退出时回收；镜像、空闲时长、最大并发容器数、内存/CPU 上限、开关与容器内
+  访问地址都在「系统管理 → Agent 工作台 Runtime → 远程浏览器」配置。
+- 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker socket，发布
+  Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
+  `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带
+  `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签。
+- 容器以所属小组映射 Linux 用户的 `PUID`/`PGID` 运行，挂载该用户的 home 目录（同路径、
+  读写）与按业务用户隔离的 `/config` 持久目录
+  `$AGENT_BRIDGE_ROOT/data/browser-profiles/<business-user>/`；停止容器保留 `/config`。
+  注意：容器内页面因此可以读写该 Linux 用户 home（按需求设计），且容器本身不是强
+  隔离边界。
+- 容器内 Chromium 访问 Agent Bridge 的地址由 `browser_internal_base_url` 配置，留空
+  时按服务监听地址推导为 `http://host.docker.internal:<port>`（回环监听自动替换主机名）。
+  Linux 宿主机需让服务监听可被容器访问的地址（例如 `server.toml` 的 `host = "0.0.0.0"`
+  或用内部反向代理/网桥地址）并用防火墙仅允许容器网段访问该端口；如内部走 HTTPS，
+  需把内部 CA 装入容器信任库并配置对应的 `browser_internal_base_url`。远程浏览器要求
+  `[identity] sso_secret` 已配置：引导端点用它签发 12 小时 HttpOnly SSO Cookie（容器内
+  地址为 HTTPS 时带 `Secure`），浏览器本地访问生产环境仍需 HTTPS 以满足 Selkies 的
+  secure context 要求。
+- 容器内的 Chromium 启动 URL 携带一次性、5 分钟有效、仅内存保存的引导票据；引导端点
+  `/agent-browser/bootstrap` 消费票据后写入 SSO Cookie 并 303 跳转到所选工作台前缀。
+  票据不写入持久配置；重新进入同一目标复用容器，切换目标/能力平面或运行实例重启时
+  重建容器并重新引导。
+- `/agent-browser/**` 的 HTTP 与 WebSocket 均由 Agent Bridge 代理到当前登录用户已登记
+  的容器端口，复用现有登录态、同源校验（Origin / Sec-Fetch-Site）与 64 MiB 帧上限；
+  平台 Cookie 不透传给容器，Selkies 流使用 WebSocket 模式、不启用 WebRTC。容器端口
+  只绑定回环，不接受客户端指定端口或 URL。
+
 ### Pi Agent
 
 Pi 官方没有 Web 服务模式，工作台界面由社区实现 `@agegr/pi-web` 提供，Agent Bridge

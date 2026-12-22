@@ -487,6 +487,14 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "ai_vision_password": "TEXT NOT NULL DEFAULT ''",
             "ai_vision_space_id": "TEXT NOT NULL DEFAULT ''",
             "ai_vision_collection_mode": "TEXT NOT NULL DEFAULT 'full'",
+            # 远程浏览器容器配置（镜像、空闲回收、并发上限与资源限制）。
+            "browser_enabled": "INTEGER NOT NULL DEFAULT 1",
+            "browser_image": "TEXT NOT NULL DEFAULT ''",
+            "browser_idle_timeout_minutes": "INTEGER NOT NULL DEFAULT 30",
+            "browser_max_containers": "INTEGER NOT NULL DEFAULT 10",
+            "browser_memory_mb": "INTEGER NOT NULL DEFAULT 2048",
+            "browser_cpus": "REAL NOT NULL DEFAULT 2.0",
+            "browser_internal_base_url": "TEXT NOT NULL DEFAULT ''",
         },
     )
     store._ensure_columns(conn, "dsh_group_configs", {"default_model": "TEXT NOT NULL DEFAULT ''"})

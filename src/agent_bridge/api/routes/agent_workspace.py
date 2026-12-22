@@ -40,6 +40,11 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         必须登录：与其他工作台用户态接口一致，未识别调用者返回 401。
         """
         terminals = getattr(service, "workspace_terminals", None)
+        browser = getattr(service, "browser", None)
+        availability = browser.availability() if browser is not None else {
+            "available": False,
+            "reason": "远程浏览器服务未装配",
+        }
         return {
             "agents": [
                 {
@@ -51,9 +56,13 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
                     "supports_terminal": (
                         True if terminals is None else runtime.adapter.slug in terminals
                     ),
+                    "supports_browser": browser is not None,
+                    "browser_available": bool(availability.get("available")),
+                    "browser_unavailable_reason": str(availability.get("reason") or ""),
                 }
                 for runtime in service.workspace_agents.values()
-            ]
+            ],
+            "browser": availability,
         }
 
     def get_runtime(
@@ -148,6 +157,13 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             clear_ai_vision_password=payload.clear_ai_vision_password,
             ai_vision_space_id=payload.ai_vision_space_id,
             ai_vision_collection_mode=payload.ai_vision_collection_mode,
+            browser_enabled=payload.browser_enabled,
+            browser_image=payload.browser_image,
+            browser_idle_timeout_minutes=payload.browser_idle_timeout_minutes,
+            browser_max_containers=payload.browser_max_containers,
+            browser_memory_mb=payload.browser_memory_mb,
+            browser_cpus=payload.browser_cpus,
+            browser_internal_base_url=payload.browser_internal_base_url,
             expected_edit_token=payload.expected_edit_token,
         )
 

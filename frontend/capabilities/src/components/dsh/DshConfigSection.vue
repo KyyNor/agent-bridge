@@ -187,6 +187,13 @@ async function saveRuntimeConfig() {
       clear_ai_vision_password: aiVisionClearPassword.value,
       ai_vision_space_id: runtimeForm.value.ai_vision_space_id.trim(),
       ai_vision_collection_mode: runtimeForm.value.ai_vision_collection_mode,
+      browser_enabled: runtimeForm.value.browser_enabled,
+      browser_image: runtimeForm.value.browser_image.trim(),
+      browser_idle_timeout_minutes: runtimeForm.value.browser_idle_timeout_minutes,
+      browser_max_containers: runtimeForm.value.browser_max_containers,
+      browser_memory_mb: runtimeForm.value.browser_memory_mb,
+      browser_cpus: runtimeForm.value.browser_cpus,
+      browser_internal_base_url: runtimeForm.value.browser_internal_base_url.trim(),
       expected_edit_token: runtimeConfig.value.edit_token,
     })
     runtimeConfig.value = saved
@@ -457,6 +464,53 @@ async function saveGroupConfig() {
             <p v-if="runtimeConfig.ai_vision_enabled && !aiVisionValid" role="alert" class="text-xs text-destructive">
               启用 AI Vision 需要填写平台 URL、登录邮箱，并设置或保留登录密码。
             </p>
+          </div>
+        </div>
+        <div class="border-t border-border pt-4">
+          <div class="mb-3">
+            <div class="text-sm font-medium">远程浏览器</div>
+            <div class="mt-1 text-xs text-muted-foreground">
+              每业务用户按需启动一个 LinuxServer Chromium 容器，经 <code class="font-mono">/agent-browser/</code> 代理 Selkies 流并自动登录打开工作台页面。需要部署机 Docker 可用并预拉取镜像；容器只发布 Selkies 端口到回环地址，不映射 Docker socket。
+            </div>
+          </div>
+          <div class="space-y-3">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="runtimeForm.browser_enabled" type="checkbox" class="h-4 w-4" />
+              启用远程浏览器入口
+            </label>
+            <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+              <div class="text-sm">容器镜像</div>
+              <div class="space-y-1">
+                <Input v-model="runtimeForm.browser_image" placeholder="lscr.io/linuxserver/chromium:version-4e17f678" class="font-mono text-xs" />
+                <div class="text-xs text-muted-foreground">固定 tag 或 digest；修改后需在部署机 <code class="font-mono">docker pull</code> 对应镜像。</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+              <div class="text-sm">容器内访问地址</div>
+              <div class="space-y-1">
+                <Input v-model="runtimeForm.browser_internal_base_url" placeholder="留空自动使用 http://host.docker.internal:<服务端口>" class="font-mono text-xs" />
+                <div class="text-xs text-muted-foreground">容器内 Chromium 访问 Agent Bridge 的基址。留空按服务监听主机推导（回环地址替换为 host.docker.internal）；Linux 宿主机需让该地址可到达服务端口。</div>
+              </div>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="space-y-1 text-xs">
+                <span class="text-sm text-foreground">空闲回收（分钟）</span>
+                <Input v-model.number="runtimeForm.browser_idle_timeout_minutes" type="number" min="1" max="1440" class="font-mono text-sm" />
+              </label>
+              <label class="space-y-1 text-xs">
+                <span class="text-sm text-foreground">最大并发容器数</span>
+                <Input v-model.number="runtimeForm.browser_max_containers" type="number" min="1" max="100" class="font-mono text-sm" />
+              </label>
+              <label class="space-y-1 text-xs">
+                <span class="text-sm text-foreground">单容器内存上限（MB）</span>
+                <Input v-model.number="runtimeForm.browser_memory_mb" type="number" min="256" max="65536" class="font-mono text-sm" />
+              </label>
+              <label class="space-y-1 text-xs">
+                <span class="text-sm text-foreground">单容器 CPU 上限</span>
+                <Input v-model.number="runtimeForm.browser_cpus" type="number" min="0.1" max="64" step="0.1" class="font-mono text-sm" />
+              </label>
+            </div>
+            <p class="text-xs text-muted-foreground">容器固定使用 <code class="font-mono">--shm-size=1gb</code>、pids 上限与 kiosk 加固（禁用终端/sudo/命令通道）；每个容器挂载所属 Linux 用户 home 目录与独立 <code class="font-mono">/config</code> 卷。</p>
           </div>
         </div>
         <div class="grid grid-cols-[12rem_1fr] items-center gap-4">

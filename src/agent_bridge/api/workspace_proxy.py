@@ -96,6 +96,7 @@ RESERVED_PATH_PREFIXES = (
     "/agent-workspace-pi-shared",
     "/agent-workspace-dshbot",
     "/agent-workspace-dshbot-shared",
+    "/agent-browser",
     "/static/capabilities",
     "/dashboard",
     "/memory-dashboard",

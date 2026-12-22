@@ -77,6 +77,14 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     clear_ai_vision_password: bool = False
     ai_vision_space_id: str | None = Field(default=None, max_length=128)
     ai_vision_collection_mode: str | None = Field(default=None, max_length=16)
+    # 远程浏览器容器配置；None = 未携带，保留已保存值。
+    browser_enabled: bool | None = None
+    browser_image: str | None = Field(default=None, max_length=256)
+    browser_idle_timeout_minutes: int | None = Field(default=None, ge=1, le=1440)
+    browser_max_containers: int | None = Field(default=None, ge=1, le=100)
+    browser_memory_mb: int | None = Field(default=None, ge=256, le=65536)
+    browser_cpus: float | None = Field(default=None, ge=0.1, le=64)
+    browser_internal_base_url: str | None = Field(default=None, max_length=2048)
     expected_edit_token: str | None = None
 
 
@@ -101,6 +109,12 @@ class DshWorkspaceAuthorizeRequest(BaseModel):
 
     profile_key: str | None = Field(default=None, max_length=255)
     scope: str = Field(default="personal", pattern="^(personal|shared)$")
+
+
+class WorkspaceBrowserSessionRequest(DshWorkspaceAuthorizeRequest):
+    """远程浏览器进入参数：目标 Agent、范围与能力平面。"""
+
+    agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot)$")
 
 
 class ChangeAdminPasswordRequest(BaseModel):

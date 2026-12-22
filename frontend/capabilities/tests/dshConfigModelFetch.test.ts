@@ -36,6 +36,13 @@ function runtimeConfig(): DshRuntimeConfig {
     ai_vision_password_set: true,
     ai_vision_space_id: 'space-1',
     ai_vision_collection_mode: 'privacy',
+    browser_enabled: true,
+    browser_image: 'lscr.io/linuxserver/chromium:version-4e17f678',
+    browser_idle_timeout_minutes: 30,
+    browser_max_containers: 10,
+    browser_memory_mb: 2048,
+    browser_cpus: 2,
+    browser_internal_base_url: '',
     updated_at: null,
     edit_token: 'edit-1',
   }
@@ -64,6 +71,13 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
     ai_vision_email: '',
     ai_vision_space_id: '',
     ai_vision_collection_mode: 'full',
+    browser_enabled: true,
+    browser_image: '',
+    browser_idle_timeout_minutes: 30,
+    browser_max_containers: 10,
+    browser_memory_mb: 2048,
+    browser_cpus: 2,
+    browser_internal_base_url: '',
     models: [],
   })
 })
@@ -118,6 +132,10 @@ test('配置页接入自动获取接口与共享表单/校验逻辑', () => {
   assert.match(component, /ai_vision_password/)
   assert.match(component, /ai_vision_space_id/)
   assert.match(component, /ai_vision_collection_mode/)
+  assert.match(component, /browser_enabled/)
+  assert.match(component, /browser_image/)
+  assert.match(component, /browser_idle_timeout_minutes/)
+  assert.match(component, /browser_internal_base_url/)
   assert.match(component, /留空按用户自动创建\/复用空间/)
   assert.match(component, /可选覆盖/)
   assert.match(client, /saveDshRuntimeConfig/)

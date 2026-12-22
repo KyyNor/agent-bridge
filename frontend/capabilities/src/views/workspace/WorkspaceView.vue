@@ -62,6 +62,15 @@ const agentLabel = computed(() => descriptor.value?.display_name || workspaceAge
 const sharedSupported = computed(() => descriptor.value ? descriptor.value.supports_shared : true)
 const terminalSupported = computed(() =>
   descriptor.value ? descriptor.value.supports_terminal !== false : workspaceAgentSupportsTerminal(agent.value))
+const browserSupported = computed(() =>
+  descriptor.value ? descriptor.value.supports_browser !== false : false)
+const browserAvailable = computed(() =>
+  browserSupported.value && descriptor.value?.browser_available !== false)
+const browserUnavailableReason = computed(() => {
+  if (!descriptor.value) return '无法获取远程浏览器状态。'
+  if (!browserSupported.value) return `${agentLabel.value} 暂不支持远程浏览器。`
+  return descriptor.value.browser_unavailable_reason || ''
+})
 
 const agentOptions = computed<Option<WorkspaceAgent>[]>(() => agents.value.map(item => ({
   value: item.agent,
@@ -72,7 +81,7 @@ const scopeOptions = computed<Option<WorkspaceScope>[]>(() => {
     { value: 'personal', label: '个人', description: '独立工作台、会话与记忆' },
     { value: 'shared', label: '小组', description: '与同组成员共享工作台、会话与记忆' },
   ]
-  return sharedSupported.value && mode.value === 'web' ? options : options.filter(option => option.value === 'personal')
+  return sharedSupported.value && mode.value !== 'terminal' ? options : options.filter(option => option.value === 'personal')
 })
 const profileOptions = computed<Option<string>[]>(() => [
   {
@@ -90,6 +99,10 @@ const profileOptions = computed<Option<string>[]>(() => [
 
 watch(mode, () => {
   if (mode.value === 'terminal') scope.value = 'personal'
+  if (mode.value === 'browser' && !browserAvailable.value) {
+    mode.value = webUnavailableReason ? 'terminal' : 'web'
+    return
+  }
   void loadRuntime()
 })
 watch(scope, () => {
@@ -100,6 +113,7 @@ watch(agent, () => {
   actionError.value = ''
   // Agent 不支持网页终端时回落到 Web 工作台，避免进入必然失败的组合。
   if (mode.value === 'terminal' && !terminalSupported.value && !webUnavailableReason) mode.value = 'web'
+  if (mode.value === 'browser' && !browserAvailable.value) mode.value = webUnavailableReason ? 'terminal' : 'web'
   // Agent 不支持小组共享时回落到个人范围，避免进入必然失败的组合。
   if (scope.value === 'shared' && !sharedSupported.value) scope.value = 'personal'
   else void loadRuntime()
@@ -137,6 +151,9 @@ function fallbackAgents(): WorkspaceAgentDescriptor[] {
     shared_workspace_url: workspaceEntryUrl(item, 'shared'),
     supports_shared: true,
     supports_terminal: workspaceAgentSupportsTerminal(item),
+    supports_browser: false,
+    browser_available: false,
+    browser_unavailable_reason: '无法获取远程浏览器状态。',
   }))
 }
 
@@ -159,7 +176,11 @@ async function loadRuntime() {
   const requestedScope = scope.value
   const requestedMode = mode.value
   try {
-    const status = await api.getDshRuntimeStatus(requestedScope, requestedAgent, requestedMode)
+    const status = await api.getDshRuntimeStatus(
+      requestedScope,
+      requestedAgent,
+      requestedMode === 'browser' ? 'web' : requestedMode,
+    )
     // 快速切换 Agent/范围时丢弃过期响应，避免状态卡展示上一个实例。
     if (requestedAgent !== agent.value || requestedScope !== scope.value || requestedMode !== mode.value) return
     runtime.value = status
@@ -193,7 +214,7 @@ async function stopRuntime() {
   stopping.value = true
   actionError.value = ''
   try {
-    await api.stopDshRuntime(scope.value, agent.value, mode.value)
+    await api.stopDshRuntime(scope.value, agent.value, mode.value === 'browser' ? 'web' : mode.value)
     await loadRuntime()
   } catch (e: any) {
     actionError.value = e.message || '停止工作台失败'
@@ -250,10 +271,13 @@ async function stopRuntime() {
             <div class="flex flex-wrap items-center gap-2">
               <Button variant="outline" :aria-pressed="mode === 'web'" class="aria-pressed:border-primary aria-pressed:bg-primary/5" :disabled="!!webUnavailableReason" :aria-describedby="webUnavailableReason ? 'workspace-web-unavailable' : undefined" @click="mode = 'web'">Web 工作台</Button>
               <Button variant="outline" :aria-pressed="mode === 'terminal'" class="aria-pressed:border-primary aria-pressed:bg-primary/5" :disabled="!terminalSupported" :aria-describedby="!terminalSupported ? 'workspace-terminal-unavailable' : undefined" @click="mode = 'terminal'">网页终端</Button>
+              <Button variant="outline" :aria-pressed="mode === 'browser'" class="aria-pressed:border-primary aria-pressed:bg-primary/5" :disabled="!browserAvailable" :aria-describedby="!browserAvailable ? 'workspace-browser-unavailable' : undefined" @click="mode = 'browser'">远程浏览器</Button>
               <p v-if="webUnavailableReason" id="workspace-web-unavailable" class="text-xs text-warning-soft-fg">{{ webUnavailableReason }}</p>
-              <p v-else-if="!terminalSupported" id="workspace-terminal-unavailable" class="text-xs text-muted-foreground">{{ agentLabel }} 暂不支持网页终端。</p>
+              <p v-if="!terminalSupported" id="workspace-terminal-unavailable" class="text-xs text-muted-foreground">{{ agentLabel }} 暂不支持网页终端。</p>
+              <p v-if="!browserAvailable" id="workspace-browser-unavailable" class="text-xs text-muted-foreground">{{ browserUnavailableReason }}</p>
             </div>
             <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
+            <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。</p>
           </fieldset>
         </div>
 
@@ -278,7 +302,11 @@ async function stopRuntime() {
           <Button size="sm" @click="openWorkspace()">
             <ExternalLink :size="14" aria-hidden="true" />进入 {{ agentLabel }}
           </Button>
-          <span class="text-xs text-muted-foreground">在新标签页打开。工作台未运行时，启动约需 10 秒。</span>
+          <span class="text-xs text-muted-foreground">
+            {{ mode === 'browser'
+              ? '在新标签页打开远程浏览器。容器按需启动，首次启动可能需要约一分钟。'
+              : '在新标签页打开。工作台未运行时，启动约需 10 秒。' }}
+          </span>
         </div>
       </CardContent>
     </Card>

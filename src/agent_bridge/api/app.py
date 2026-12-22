@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from agent_bridge.api.dashboard_proxy import DashboardProxyMiddleware, MemoryDashboardProxyMiddleware
 from agent_bridge.api.shutdown import ShutdownStep, run_shutdown_steps
+from agent_bridge.api.workspace_browser_proxy import AgentBrowserProxyMiddleware
 from agent_bridge.api.workspace_proxy import AgentWorkspaceProxyMiddleware
 from agent_bridge.access_control.identity import RequestIdentityResolver
 from agent_bridge.access_control.admin_access import AdminAccessService
@@ -110,6 +111,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
         # data_retention_scheduler 已在首次升级迁移完成后启动（见上）。
         for _slug, _runtime in service.workspace_runtimes.items():
             _runtime.start()
+        service.browser.start()
         asyncio.create_task(service.business_ledgers.load_all_async())
         logger.info(
             "调度器已启动 codegraph/understand/plugin_update/doc_sync/workflow/工作台"
@@ -137,6 +139,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
                 ShutdownStep(f"workspace_{slug}", _stop_workspace_runtime(runtime))
                 for slug, runtime in service.workspace_runtimes.items()
             ),
+            ShutdownStep("workspace_browser", _stop_workspace_runtime(service.browser)),
             ShutdownStep("codegraph_scheduler", service.codegraph_scheduler.stop),
             ShutdownStep("understand_scheduler", service.understand_scheduler.stop),
             ShutdownStep("plugin_update_scheduler", service.plugin_update_scheduler.stop),
@@ -177,6 +180,11 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     )
     app.add_middleware(
         AgentWorkspaceProxyMiddleware,
+        service=service,
+        identity_resolver=identity_resolver,
+    )
+    app.add_middleware(
+        AgentBrowserProxyMiddleware,
         service=service,
         identity_resolver=identity_resolver,
     )
@@ -316,6 +324,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
             service.plugin_update_scheduler._admins = reloaded
             service.dsh.admins = reloaded
             service.dsh_configs.admins = reloaded
+            service.browser.admins = reloaded
             return await call_next(request)
 
     def save_upload(file: UploadFile, *, max_bytes: int | None = None) -> Path:
@@ -443,6 +452,8 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     from agent_bridge.capability_hub.gateway.metamcp import setup_mcp_route
     from agent_bridge.api.routes.workspace_terminal import create_terminal_routes
     app.include_router(create_terminal_routes(service, identity_resolver), prefix="/api/v1")
+    from agent_bridge.api.routes.workspace_browser import create_browser_routes
+    app.include_router(create_browser_routes(service, identity_resolver))
     setup_mcp_route(app, service, identity_resolver)
 
     @app.get("/agent-bridge/{route_path:path}", response_class=HTMLResponse)
