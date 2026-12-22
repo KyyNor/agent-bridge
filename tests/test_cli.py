@@ -59,12 +59,17 @@ def test_client_init_system_posts_admin_init(monkeypatch) -> None:
     }
 
 
-def test_client_from_config_uses_linux_user(monkeypatch) -> None:
+def test_client_from_config_uses_linux_user(monkeypatch, tmp_path) -> None:
+    # 隔离默认根目录，避免测试机已存在的 /root/agent-bridge/config/server.toml 影响断言。
+    monkeypatch.setenv("AGENT_BRIDGE_ROOT", str(tmp_path / "agent-bridge"))
     monkeypatch.setattr("agent_bridge.client.getpass.getuser", lambda: "kyynor")
 
     client = AgentBridgeClient.from_config()
 
     assert client.linux_user == "kyynor"
+    assert client.base_url == "http://127.0.0.1:8765"
+    assert client.verify is True
+    assert not (tmp_path / "agent-bridge").exists()
 
 
 def test_client_purge_document_sends_confirmation(monkeypatch) -> None:

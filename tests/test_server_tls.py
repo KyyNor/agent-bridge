@@ -332,3 +332,42 @@ def test_https_server_end_to_end(
             httpx.get(f"http://127.0.0.1:{port}/health", timeout=2)
     finally:
         server_process.stop_server(paths)
+
+
+def test_local_server_target_falls_back_when_default_root_inaccessible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    restricted_root = tmp_path / "restricted"
+    monkeypatch.setenv("AGENT_BRIDGE_ROOT", str(restricted_root))
+    monkeypatch.setattr("agent_bridge.client.getpass.getuser", lambda: "alice")
+    original_is_file = Path.is_file
+
+    def deny_server_config(self: Path) -> bool:
+        if self == AgentBridgePaths.from_root(restricted_root).server_config_path:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", deny_server_config)
+
+    base_url, verify = local_server_target()
+    assert base_url == "http://127.0.0.1:8765"
+    assert verify is None
+    client = AgentBridgeClient.from_config()
+    assert client.base_url == "http://127.0.0.1:8765"
+    assert client.verify is True
+    assert not restricted_root.exists()
+
+
+def test_invalid_explicit_server_config_is_not_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AgentBridgePaths.from_root(tmp_path / "root")
+    _write_config(paths, 'host = "127.0.0.1"\nport = 8765\nmode = "bogus"\n')
+    monkeypatch.setenv("AGENT_BRIDGE_ROOT", str(paths.root))
+
+    with pytest.raises(ValueError, match="mode"):
+        local_server_target(paths)
+    with pytest.raises(ValueError, match="mode"):
+        local_server_target()
+    with pytest.raises(RuntimeError, match="server.toml"):
+        AgentBridgeClient.from_config()

@@ -371,9 +371,23 @@ def _validate_tls_cert_pair(
     _VALIDATED_TLS_PAIRS[cache_key] = None
 
 
+def _server_config_path_exists(path: Path) -> bool:
+    """判断 ``server.toml`` 是否存在；无法访问的父目录按「未配置」处理。
+
+    非 root 用户运行 CLI 时默认根目录 ``/root/agent-bridge`` 的父目录通常不可访问，
+    ``Path.is_file()`` 会抛出 ``PermissionError``；这里只把路径探测的访问错误视为
+    缺省配置，让 CLI 回落到默认本机地址。已存在但内容非法的配置仍由
+    :func:`load_server_config` 抛出，不得被吞掉。
+    """
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def load_optional_server_config(paths: AgentBridgePaths | None = None) -> ServerConfig | None:
     resolved = paths or AgentBridgePaths.from_root()
-    if not resolved.server_config_path.exists():
+    if not _server_config_path_exists(resolved.server_config_path):
         return None
     return load_server_config(resolved)
 
