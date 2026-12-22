@@ -55,7 +55,7 @@ test('直达页在浏览器模式启动会话后跳转 Selkies 页面', () => {
 })
 
 test('系统管理页提供远程浏览器容器配置项', () => {
-  const config = readSrc('src/components/dsh/DshConfigSection.vue')
+  const config = readSrc('src/views/settings/workspace/WorkspaceBrowserPanel.vue')
   for (const pattern of [
     /browser_enabled/,
     /browser_image/,

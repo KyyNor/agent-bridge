@@ -8,8 +8,8 @@ Agent Bridge 是面向内部可信环境的 Agent 能力与知识管理平台。
 - 通过 Profile 管理来源级与资源级访问策略，并按 MCP 服务整体将常用工具提升为 pinned tools（该服务全部 active 工具生成 `pin_*` 顶层工具）。
 - 管理文档知识库、CodeGraph 代码知识和 claude-mem 记忆。
 - 支持 Codex、OpenCode、Pi、DSH 四种 Coding Agent 后端。
-- Coding Agent 可按后端配置思考力度（`server.toml` `[agents.<slug>]` 的 `effort`，或「系统管理 →
-  知识处理配置 → Coding Agent 运行配置」编辑）：Codex 支持
+- Coding Agent 可按后端配置思考力度（`server.toml` `[agents.<slug>]` 的 `effort`，或「系统设置 →
+  模型与接入 → Coding Agent 运行配置」编辑）：Codex 支持
   minimal~xhigh、Pi 支持 off~xhigh，OpenCode 透传 provider 相关的 variant 名。留空使用各 CLI 默认值；
   DSH 后端不支持配置思考力度（其托管供应商路由不暴露 reasoning effort，配置会被拒绝）。
 - DSH 可作为 Coding Agent 后端执行后台任务：每次 run 以目标 Linux 用户身份启动独立的
@@ -33,14 +33,14 @@ Agent Bridge 是面向内部可信环境的 Agent 能力与知识管理平台。
   动态端口与凭据），进入前可选择 Coding Agent、工作空间范围（个人/小组）与能力
   平面（也可以不选），所选 Profile 以短期 capability 注入 MCP。
 - 工作流产物的标题、摘要、路径和正文使用 jieba 预分词与 SQLite FTS5 检索；长度至少 3 的 ASCII 标识符支持前缀匹配，结构化权限与版本过滤仍由 SQLite 普通条件处理。
-- `artifacts_search` 使用 DiskCache 缓存检索结果，默认保留 8 小时；缓存时长可在「系统管理」页面修改，保存后立即按新配置生效。当前版本不主动因新产物写入而清理缓存。
+- `artifacts_search` 使用 DiskCache 缓存检索结果，默认保留 8 小时；缓存时长可在「系统设置 › 知识与检索 › 产物检索缓存」修改，保存后立即按新配置生效。当前版本不主动因新产物写入而清理缓存。
 - 「平台概览」使用 DiskCache 缓存聚合结果，默认保留 4 小时；缓存按用户、所属小组、可见资源范围和日期区间隔离，页面上的“刷新”会强制重建当前缓存。
 - 管理服务端 Python 脚本、Skill、同步调度和插件更新。
 - 在 `/agent-bridge/` 提供管理后台，在 `/api/v1/` 提供第一方 HTTP API，在 `/mcp` 提供 MetaMCP 入口。
 
 在「能力服务」编辑 MCP 服务时，已保存的请求 Header 只显示名称。值留空会保留原值，填写新值可替换，也可添加或删除整项。工具同步失败会在该服务行显示错误，包含可获取的上游 HTTP 状态码，修正配置后可重试。
 
-「系统管理 → 顶层 MCP 工具」可查看所有可配置的 `/mcp` 顶层工具（`search` 和 `execute` 两个固定入口除外），并临时关闭其中任意工具。关闭会立即使该工具不再出现在 MCP tools/list 和能力目录中，且通过通用 `execute` 调用其对应内置能力同样会被拒绝；重新启用即可恢复。
+「系统设置 › 能力网关 › 顶层 MCP 工具」可查看所有可配置的 `/mcp` 顶层工具（`search` 和 `execute` 两个固定入口除外），并临时关闭其中任意工具。关闭会立即使该工具不再出现在 MCP tools/list 和能力目录中，且通过通用 `execute` 调用其对应内置能力同样会被拒绝；重新启用即可恢复。
 
 MCP `execute` 的标准参数仍是 `{"service":"服务标识","tool_name":"工具名","params":{"业务字段":"值"}}`。
 兼容模型把业务字段平铺到顶层：网关在 SDK 解析前收纳这些字段，与 `params` 无冲突合并；同名同值去重，同名不同值拒绝执行。`service`、`tool_name`、`params` 是保留字段，同名业务参数必须放在 `params` 内。归一化后按目标工具 Schema 校验，不转换类型；把 `params` 错写成 `path` 等对象包装时只提示重试，不猜测执行。错误响应不会回显业务参数值。
@@ -85,7 +85,7 @@ uv run agent-bridge server stop
 
 `server status` 按 PID 进程是否存活报告“运行中”，“健康”单独反映 `/health` 是否可达。`server start` 遇到进程仍存活但健康检查未通过时会拒绝重复启动，需先执行 `server stop`。`server stop` 发送 SIGTERM 后等待进程真正退出（uvicorn 连接排空上限 10 秒 + 服务收尾上限 60 秒 + 余量），超时升级为 SIGKILL，确认退出后才删除 PID 文件。
 
-短命令 `agb` 与 `agent-bridge` 等价。当前 CLI 根命令只有 `server`、`profile`、`memory`；知识库、工作流、Agent 和系统管理通过管理后台或 HTTP API 管理。
+短命令 `agb` 与 `agent-bridge` 等价。当前 CLI 根命令只有 `server`、`profile`、`memory`；知识库、工作流、Agent 与系统设置通过管理后台或 HTTP API 管理。
 
 ### HTTP / HTTPS 监听模式
 
@@ -226,8 +226,8 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
 
 - 每个业务用户至多一个容器，按需启动、空闲回收（默认 30 分钟）、服务启动清理遗留
   受管容器、退出时回收；镜像、空闲时长、最大并发容器数（1–50，与本地端口池一致）、
-  内存/CPU 上限、开关与容器内访问地址都在「系统管理 → Agent 工作台 Runtime → 远程
-  浏览器」配置。
+  内存/CPU 上限、开关与容器内访问地址都在「系统设置 › Agent 工作台 › 远程浏览器」
+  配置。
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带
@@ -320,7 +320,7 @@ linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链�
 用户，不进入 `AGENT_BRIDGE_ROOT/data`；停止或回收实例不会删除其中的 DSH 配置
 与 session 数据。
 
-管理员在「系统管理 → Agent 工作台 Runtime」维护两层配置：
+管理员在「系统设置 › Agent 工作台」维护两层配置：
 
 - **公共接入（全局）**：`base_url`、可用模型目录（`model_configs`）和全局默认模型
   （`default_model`）。可用模型通过「从端点获取模型列表」从 OpenAI 兼容
@@ -334,11 +334,11 @@ linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链�
   `/models/{id}`（保留 `provider/model` 中的斜杠，并校验返回 ID 匹配），兜底查询受 30 秒
   总时限与 20 次单模型请求上限约束，仍拿不到则为 0（不声明，交回 DSH/Pi 内置目录）；
   图片输入从输入模态（`modalities.input` 或 `text->image` 的箭头左侧）自动判断，拿不到时保留原设置。
-  表单清空 Base URL 时显式回落到公共模型配置的 Base URL，拉取结果会回显实际地址与来源；
+  表单清空 Base URL 时显式回落到公共模型连接（原公共模型配置）的 Base URL，拉取结果会回显实际地址与来源；
   请求省略 Base URL 时则沿用已保存的运行配置。
   同一配置页还可设置启动命令模板（默认 `dsh web {patch} --host 127.0.0.1 --port {port} --no-open`）和空闲
   回收阈值（分钟，默认 720 = 12 小时；升级不会覆盖已显式保存的值）。`base_url`
-  留空时回落为系统「公共模型配置」的 Base URL；`--no-open` 关闭 DSH 的浏览器
+  留空时回落为系统「公共模型连接」（原公共模型配置）的 Base URL；`--no-open` 关闭 DSH 的浏览器
   自启（工作台经站内反向代理访问）。空闲回收严格按最后一次实际访问/操作时间
   （`last_access_at`）判断，进入工作台、反向代理访问与保活查询都会刷新。
   个人工作台同一能力平面重复进入时复用有效的 MCP capability；capability
@@ -484,7 +484,7 @@ dshbot 仅提供 Web 工作台（当前入口临时停用，经远程浏览器�
 安装包内同时打包了静态 Web 客户端（`web-index.html` 与 `assets/`），`serve`
 模式会在同一回环端口上提供静态页面与 WebSocket RPC。工作台按以下方式托管：
 
-- **启动**：管理员在「系统管理 → Agent 工作台 Runtime」配置 `orca_command`
+- **启动**：管理员在「系统设置 › Agent 工作台 › 运行与模型」配置 `orca_command`
   模板（默认 `orca-ide serve --port {port} --bind 127.0.0.1 --json`；使用
   AppImage 时可填 `/path/orca-linux.AppImage serve --port {port} --bind 127.0.0.1 --json`）。
   `{port}` 由 runtime 动态分配；`--json` 让 Orca 在就绪后打印
@@ -601,7 +601,7 @@ streamable-http 实例并携带 Profile 与 capability 头），通过启动命�
 
 ## 模型评估运行时
 
-「系统管理 → 模型评估」只支持本地 Docker，不会向 Agent Bridge 主 Python 环境安装 OpenCompass。评估按五个能力维度组织：通用知识（C-Eval、MMLU-Pro）、数学（GSM8K）、指令遵循（IFEval）、代码（HumanEval、MBPP）和 Agent（SWE-bench Lite）。页面可设置“每个数据集最多题数”（默认 64、范围 1–1000），并选择固定前 N 条或带 seed 的随机抽样；所有勾选数据集按相同上限执行，SWE-bench 中对应最多任务数。评估详情提供五维雷达图：同维度的已选测试集按百分比分数等权平均，未选维度或未产生有效分数的已选测试集均按 0 分计。
+「系统设置 › 模型评估」只支持本地 Docker，不会向 Agent Bridge 主 Python 环境安装 OpenCompass。评估按五个能力维度组织：通用知识（C-Eval、MMLU-Pro）、数学（GSM8K）、指令遵循（IFEval）、代码（HumanEval、MBPP）和 Agent（SWE-bench Lite）。页面可设置“每个数据集最多题数”（默认 64、范围 1–1000），并选择固定前 N 条或带 seed 的随机抽样；所有勾选数据集按相同上限执行，SWE-bench 中对应最多任务数。评估详情提供五维雷达图：同维度的已选测试集按百分比分数等权平均，未选维度或未产生有效分数的已选测试集均按 0 分计。
 
 部署机需要预先构建或导入两份镜像。OpenCompass、HumanEval 与 MBPP 数据在构建时打入镜像，运行时不下载、不挂载 OpenCompass cache：
 
@@ -640,7 +640,7 @@ uv run agent-bridge profile pins refresh safe-readonly
 
 ## 记忆后端
 
-系统管理的「记忆后端」可在 claude-mem 与独立部署的 Hindsight 之间选择。
+「系统设置 › 记忆」可在 claude-mem 与独立部署的 Hindsight 之间选择记忆后端。
 Hindsight 需填写 API URL 和可选的上游 API Token，保存后可测试连接；服务必须能从
 Agent Bridge 服务器访问。连接配置保存于 `data/memory/backend.json`（0600），API
 响应只返回凭据是否已配置。空凭据仅适用于已由部署网络隔离的无鉴权服务。
@@ -700,6 +700,17 @@ Vite 产物写入 `src/agent_bridge/static/capabilities/`。该目录不提交�
 
 CodeGraph 不提供 SQLite 文本索引降级。CLI 缺失、索引未建立或查询失败时，API 会明确返回后端不可用；安装 CLI 后需要重新同步受影响仓库。
 
+## 系统设置中心
+
+维护管理员可从侧栏「系统设置」进入 `/settings` 二级导航设置中心：
+
+- 基础：概览（状态摘要与模块入口）、通用与安全（管理员访问密码、管理员会话、`server.toml` 只读说明）；
+- 模型与运行：模型与接入（公共模型连接、Coding Agent 运行配置）、Agent 工作台（运行与模型、AI Vision、远程浏览器、组级配置、依赖版本）；
+- 知识与数据：知识与检索（文档知识后端、产物检索缓存、代码仓库分类）、记忆、调度与任务、数据保留；
+- 网关与权限：能力网关（顶层 MCP 工具、MCP 超时）、用户与权限（沿用 `/access-control` 页面并统一为维护管理员术语）。
+
+旧地址 `/system-config` 重定向到 `/settings`，`/access-control` 与 `/access-control/groups` 重定向到 `/settings/users`（小组页）。设置页提供全局配置搜索（按 `/` 聚焦，直达模块、Tab 与字段锚点）、未保存变更的离开确认、底部粘性保存栏与危险操作确认；窄屏下主导航可折叠、设置子页导航可横向滚动。Phase 1 仍由各页面提交现有整行 `POST /api/v1/sync-config`，保存时从已加载的完整行合并当前页面字段以保留其他页面原值；`/sync-config` 部分保存、按模块独立编辑令牌与 `server.toml` 只读摘要 API 留待 Phase 2。
+
 ## 数据与配置
 
 默认数据根目录是 `/root/agent-bridge`，可通过 `AGENT_BRIDGE_ROOT` 覆盖：
@@ -724,7 +735,7 @@ Agent Bridge CLI 和由 CLI 启动的 MCP/Agent 调用使用当前 Linux 用户�
 `X-Agent-Bridge-User` Header 传给后端；该 Header 入口可用
 `identity.allow_cli_header = false` 关闭。无 Cookie 且无受信 Header 的请求返回 401。
 
-浏览器侧另提供全局管理员密码入口：无论当前是裸访问还是已经持有 SSO Cookie，都可以从页面左下角输入密码进入管理员模式。系统尚未设置密码时，第一次成功提交会直接完成初始化；密码只以 PBKDF2-SHA256 哈希保存到主业务库，浏览器获得有效期 12 小时的 HttpOnly 管理员 Cookie。管理员模式复用 `server.toml` 中的维护管理员身份，可跨组查看和维护全部数据，但不会改变资源已有的 `owner_group_key` 或 `visibility`。可通过 `GET /api/v1/auth/admin/status`、`POST/DELETE /api/v1/auth/admin/session` 管理提权会话；系统管理页通过 `PUT /api/v1/auth/admin/password` 修改密码，改密会立即使所有旧管理员 Cookie 失效。首次设置属于内网部署初始化动作，不额外引入验证码、互联网限流或页面路由鉴权。
+浏览器侧另提供全局管理员密码入口：无论当前是裸访问还是已经持有 SSO Cookie，都可以从页面左下角输入密码进入管理员模式。系统尚未设置密码时，第一次成功提交会直接完成初始化；密码只以 PBKDF2-SHA256 哈希保存到主业务库，浏览器获得有效期 12 小时的 HttpOnly 管理员 Cookie。管理员模式复用 `server.toml` 中的维护管理员身份，可跨组查看和维护全部数据，但不会改变资源已有的 `owner_group_key` 或 `visibility`。可通过 `GET /api/v1/auth/admin/status`、`POST/DELETE /api/v1/auth/admin/session` 管理提权会话；系统设置 › 通用与安全通过 `PUT /api/v1/auth/admin/password` 修改密码，改密会立即使所有旧管理员 Cookie 失效。首次设置属于内网部署初始化动作，不额外引入验证码、互联网限流或页面路由鉴权。
 
 系统在业务库分别维护用户目录、小组目录和“用户 ID → 单一小组”的归属关系。用户可以暂未分配小组；换组或取消归属只更新该关系，不删除用户。普通用户只能修改本小组资源；同组用户可以互相读取和修改。共享白名单资源可标记为 `shared`，此时其他小组只能读取和使用，不能修改、删除或变更共享状态。管理员可通过 `/api/v1/access/users`、`/api/v1/access/groups` 和 `/api/v1/access/memberships` 接口维护目录和归属，并保留跨组故障处理旁路。删除含成员的小组会被拒绝，需先处理成员归属。升级前已有映射会回填为用户目录记录；无法确认归属的数据保持组内范围并仅允许维护管理员修复，不会自动扩大为共享。`GET /api/v1/access/me` 返回当前用户显示名（`user_name`，来自 SSO claim 或 CLI Header，缺省回退用户 ID）与所属小组；`GET /api/v1/access/group-names` 提供登录即可读的 `group_key → 组中文名` 目录，前端各资源列表用它展示归属小组中文名。
 
@@ -732,7 +743,7 @@ Agent Bridge CLI 和由 CLI 启动的 MCP/Agent 调用使用当前 Linux 用户�
 
 工作流手工运行要求调用者对定义有组内写权限；定时运行使用工作流自身的归属组，不使用维护管理员旁路。运行期间 Agent MCP 和脚本 helper 会携带服务端签发的短期 capability，并与 Profile、workflow 和 run ID 一起校验；单独伪造这些 Header 不能领取或修改其他组任务。运行产生的工具日志、Agent 记录和产物始终归父工作流 run 所属组。
 
-工作流编辑器对归属组用户开放：列表、详情、脚本/技能/能力平面引用都按登录身份读取，节点后端下拉改由 `GET /api/v1/agent-runtime/backends` 提供，只返回默认后端与各后端的 slug、展示名、能力和思考力度，不含各后端的命令与模型配置。`GET /api/v1/agent-runtime/config` 仍只对维护管理员开放，仅供系统管理页使用；保存、运行、停止、删除等写入按工作流的 `owner_group_key` 判定组内写权限。
+工作流编辑器对归属组用户开放：列表、详情、脚本/技能/能力平面引用都按登录身份读取，节点后端下拉改由 `GET /api/v1/agent-runtime/backends` 提供，只返回默认后端与各后端的 slug、展示名、能力和思考力度，不含各后端的命令与模型配置。`GET /api/v1/agent-runtime/config` 仍只对维护管理员开放，仅供系统设置页面使用；保存、运行、停止、删除等写入按工作流的 `owner_group_key` 判定组内写权限。
 
 节点配置面板支持修改节点 ID，并同步更新连线、条件与提示词、输出路径/标题、嵌套脚本参数中的引用；总结型工作流的系统输出节点 ID 锁定。删除节点前会列出需要清理引用的节点与字段路径，确认后统一清理。节点 ID 参与执行语义判定，重命名会影响历史结果的增量复用。
 
@@ -822,7 +833,7 @@ tests/                         # 后端测试
 
 ## 工作流自动调度并发
 
-系统管理页面可分别设置自动调度的全局并发数（默认 4）和单个工作流并发数（默认 2）。调度器按工作流轮转分配运行槽位，既不会超过全局上限，也不会让单个工作流占用超过自身上限的槽位。`workflow_max_runs` 仍表示每个调度窗口内的自动运行次数上限，与并发配置独立。
+「系统设置 › 调度与任务 › 工作流调度」可分别设置自动调度的全局并发数（默认 4）和单个工作流并发数（默认 2）。调度器按工作流轮转分配运行槽位，既不会超过全局上限，也不会让单个工作流占用超过自身上限的槽位。`workflow_max_runs` 仍表示每个调度窗口内的自动运行次数上限，与并发配置独立。
 
 服务重启时会将上一进程遗留的工作流运行标记为失败，关闭未完成的节点并释放精确任务租约；启动调度器前会恢复当前窗口的自动运行计数，避免概览永久显示“执行中”或在同一窗口重复调度。页面上的批量任务队列仍是前端队列，重启页面或服务后不会续跑未提交的队列项。
 

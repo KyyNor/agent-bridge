@@ -107,7 +107,7 @@ export function workspaceModelFetchMessage(result: WorkspaceModelFetchResult): s
   const labels: Record<string, string> = {
     form: '当前表单 Base URL',
     saved: '已保存的 Base URL',
-    public_model_config: '公共模型配置 Base URL',
+    public_model_config: '公共模型连接 Base URL',
   }
   const source = labels[result.base_url_source] ?? '当前 Base URL'
   return `已从 ${result.base_url} 获取 ${result.models.length} 个模型（${source}）`

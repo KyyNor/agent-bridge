@@ -21,7 +21,7 @@ test('系统配置中的默认 Cron 表达式均可解析', () => {
 
 test('配置页使用 cron-parser 具名导入以兼容 Vite 8 构建', () => {
   const component = readFileSync(
-    resolve(import.meta.dirname, '../src/views/knowledge/KnowledgeProcessingConfigView.vue'),
+    resolve(import.meta.dirname, '../src/lib/syncConfigValidation.ts'),
     'utf-8',
   )
 

@@ -33,7 +33,7 @@ defineEmits<{ back: [] }>()
 
 <template>
   <header
-    class="bg-card px-7"
+    class="bg-card px-4 sm:px-7"
     :class="[
       'border-b border-border',
       sticky && 'sticky top-0 z-30',

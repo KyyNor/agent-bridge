@@ -96,7 +96,7 @@ Claude 执行适配和 SDK 已移除；新安装默认 DSH，遗留 Claude 配�
 
 `profile unuse` 交互列出当前项目和用户级已接入的 Profile，选择后只删除对应范围的 Agent Bridge MCP、托管 Hook 和说明块，保留用户自有配置；脚本调用使用 `--scope project|user --yes`。
 
-顶层 MetaMCP 工具（除固定的 `search`、`execute` 外）由 `gateway/top_level_tools.py` 维护单一目录，并可在系统管理中临时关闭。注册 tools/list、能力目录检索和对应内置能力执行必须共用该状态；不得只从 tools/list 隐藏而保留通用 `execute` 绕过路径。Profile pin 属于 Profile 配置，不纳入全局顶层工具开关。
+顶层 MetaMCP 工具（除固定的 `search`、`execute` 外）由 `gateway/top_level_tools.py` 维护单一目录，并可在「系统设置 › 能力网关」中临时关闭。注册 tools/list、能力目录检索和对应内置能力执行必须共用该状态；不得只从 tools/list 隐藏而保留通用 `execute` 绕过路径。Profile pin 属于 Profile 配置，不纳入全局顶层工具开关。
 
 ## 文档知识后端
 
@@ -587,7 +587,7 @@ DSH 专属语义（`dsh/`）：
   进入原子化。均不进入 `AGENT_BRIDGE_ROOT/data`；停止实例不删除用户配置。
 - **模型接入走 `--patch` 覆盖层**（`dsh/injection.py`）：DSH 0.2 已移除
   `settings.yaml`（只做一次性迁移并改名 `.imported`），不得再依赖它。公共
-  `base_url`（留空回落系统「公共模型配置」的 Base URL）与 `available_models`、
+  `base_url`（留空回落系统「公共模型连接」的 Base URL，原称公共模型配置）与 `available_models`、
   组级 `default_model` 生成 `llm-pi-ai`（`providers.agent-bridge`）与
   `agent-default-model` 两行 patch：Web 写入 `DSH_HOME/agent-bridge-model.patch.yml`
   （0600），`{patch}` 按「模型在前、MCP 在后」展开为多个 `--patch`；ACP 与
@@ -824,7 +824,7 @@ DSH 接入在模型覆盖解析之后执行，不改变现有模型/MCP/记忆�
 
 工作流执行身份必须区分“触发者”和“业务运行主体”。手工运行先校验触发者对定义的写权限；定时运行不得借维护管理员身份读取业务资源。每次 run 按持久化的 `owner_group_key` 签发进程内短期 capability，Agent MCP 与脚本 runtime 必须同时携带 capability 和 workflow/profile/run lineage；服务端校验后绑定不可获得管理员旁路的临时主体。`workflow_get_task`、`workflow_set_task`、`workflow_run_log` 必须校验 run 写权限，客户端自报的 workflow headers 不是可信凭证。工具审计、Agent run 和节点产物均按父 run 归属组落库。自动调度的单个工作流若在归属或定义预检中失败，必须隔离到当前窗口结束并继续处理同批其他工作流，不能让异常逃出 `tick()` 或在每轮重复失败。
 
-工作流编辑器对归属组用户开放，表单路由的首屏依赖必须全部是登录即可读的接口：脚本、技能、能力平面列表，以及 `GET /api/v1/agent-runtime/backends`（默认后端 + 各后端 slug/展示名/能力/思考力度，由 `_available_agent_backends_payload` 投影，不含命令与模型配置）。管理员专用配置接口（`/agent-runtime/config`、`/sync-config`、`/claude-mem/config` 等）只服务系统管理页，不得进入业务页面加载链路；工作流写入权限始终由 `owner_group_key` 决定。
+工作流编辑器对归属组用户开放，表单路由的首屏依赖必须全部是登录即可读的接口：脚本、技能、能力平面列表，以及 `GET /api/v1/agent-runtime/backends`（默认后端 + 各后端 slug/展示名/能力/思考力度，由 `_available_agent_backends_payload` 投影，不含命令与模型配置）。管理员专用配置接口（`/agent-runtime/config`、`/sync-config`、`/claude-mem/config` 等）只服务系统设置页面，不得进入业务页面加载链路；工作流写入权限始终由 `owner_group_key` 决定。
 
 节点 ID 是 `{{ nodes.<id>.* }}` 引用与边 `source`/`target` 的锚点，只允许小写字母、数字、下划线和连字符（引用按首个点号切分 ID，因此 ID 不含点号）。编辑器允许重命名，级联改写边端点、模板引用与边条件；总结型工作流的系统输出节点 ID 锁定。删除节点必须先算出悬空引用面并请用户确认，再连带清理下游 `prompt`/`path`/`title`/脚本参数（递归对象与数组）里的 `{{ nodes.<已删节点>.* }}`、条件指向该节点的边与相连的普通边，不得留下悬空引用让整图校验失败。影响预览与实际改写共用字段遍历，列出完整字段路径；只匹配 `nodes.` 后第一个路径段，不能把 `nodes.b.output.nodes.a` 中的数据字段误当成节点 a。校验必须区分“引用节点已不存在”（`missing_reference_node`）与“引用了非祖先节点”（`invalid_reference`）：前者要清理文本，后者要调整拓扑，合并报同一个 code 会把用户引向错误的修复方向。
 
@@ -874,6 +874,8 @@ Agent 运行事件以 `agent_runs` 为统一查询基准。前端通过 `RunEven
 - 设计原型不得放入 `public/`；测试验证真实组件、源码或行为。
 
 修改前端后执行 `npm run check`。生产构建输出到 `src/agent_bridge/static/capabilities/`，该目录被忽略；发布流程必须先构建前端再构建 wheel。管理后台使用 Vue Router History 路由，`/agent-bridge/` 下的深链接由 FastAPI 回退到前端入口；第一方 HTTP API 统一使用 `/api/v1/`，`/mcp` 与 `/health` 不加版本前缀。
+
+系统设置页面集中在 `/settings`（`views/settings/`）二级导航壳与模块子页（概览、通用与安全、模型与接入、Agent 工作台、知识与检索、记忆、调度与任务、数据保留、能力网关、用户与权限）；旧 `/system-config`、`/access-control` 重定向到对应设置页。术语统一使用「能力平面」「系统设置」「维护管理员」。设置页共享 `components/settings/` 的卡片、字段、分区 Tab 与粘性保存栏，未保存变更通过 `useUnsavedChangesGuard` 离开确认。`knowledge_sync_config` 单行表的字段按语义跨调度/保留/网关/知识页面展示，Phase 1 仍由 `useSyncConfigSection` 合并已加载完整行后整行提交，新增字段页必须复用该合并逻辑以保留其他页面字段；部分保存与分模块编辑令牌、`server.toml` 只读摘要 API 属于后续 Phase 2。
 
 ## 文档同步检查
 

@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import NavIcon from './NavIcon.vue'
 import { useRouter } from 'vue-router'
-import { ArrowUpRight } from '@lucide/vue'
+import { ArrowUpRight, Menu, X } from '@lucide/vue'
 
 /** 导航项右侧的快捷动作（正方形图标按钮），用于从侧栏直接触发一次动作。 */
 export interface NavItemAction {
@@ -36,8 +37,10 @@ defineProps<{
 }>()
 
 const router = useRouter()
+const sidebarOpen = ref(false)
 
 function navigate(key: string) {
+  sidebarOpen.value = false
   void router.push({ name: key })
 }
 
@@ -49,8 +52,19 @@ function navActionHintId(key: string): string {
 
 <template>
   <div class="flex h-screen min-h-0 overflow-hidden">
+    <!-- 移动端侧栏遮罩 -->
+    <div
+      v-if="sidebarOpen"
+      class="fixed inset-0 z-40 bg-foreground/20 lg:hidden"
+      aria-hidden="true"
+      @click="sidebarOpen = false"
+    />
     <!-- Sidebar -->
-    <aside class="fixed top-0 left-0 bottom-0 z-50 flex w-[210px] flex-col bg-card">
+    <aside
+      id="app-sidebar"
+      class="fixed top-0 left-0 bottom-0 z-50 flex w-[210px] flex-col bg-card transition-transform duration-200 lg:translate-x-0"
+      :class="sidebarOpen ? 'translate-x-0' : '-translate-x-full'"
+    >
       <!-- Logo -->
       <div class="px-5 pb-5 pt-6">
         <div class="flex items-center gap-2.5">
@@ -58,6 +72,14 @@ function navActionHintId(key: string): string {
             智
           </div>
           <span class="text-sm font-semibold text-foreground tracking-tight">智能中枢</span>
+          <button
+            type="button"
+            class="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground lg:hidden"
+            aria-label="关闭导航菜单"
+            @click="sidebarOpen = false"
+          >
+            <X :size="16" />
+          </button>
         </div>
       </div>
 
@@ -127,7 +149,20 @@ function navActionHintId(key: string): string {
     </aside>
 
     <!-- Main Content -->
-    <div class="ml-[210px] flex h-screen min-h-0 min-w-0 flex-1 flex-col">
+    <div class="ml-[210px] flex h-screen min-h-0 min-w-0 flex-1 flex-col" :class="'max-lg:ml-0'">
+      <div class="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-card px-4 lg:hidden">
+        <button
+          type="button"
+          class="flex h-8 w-8 items-center justify-center rounded-md border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          aria-label="打开导航菜单"
+          aria-controls="app-sidebar"
+          :aria-expanded="sidebarOpen"
+          @click="sidebarOpen = true"
+        >
+          <Menu :size="16" />
+        </button>
+        <span class="text-sm font-semibold tracking-tight text-foreground">智能中枢</span>
+      </div>
       <slot />
     </div>
   </div>

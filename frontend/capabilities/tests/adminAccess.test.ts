@@ -19,8 +19,8 @@ test('侧边栏始终提供管理员切换入口', () => {
   assert.match(control, /api\.deleteAdminSession/)
 })
 
-test('系统管理页面提供管理员改密并说明会话失效', () => {
-  const view = source('views/knowledge/KnowledgeProcessingConfigView.vue')
+test('系统设置页面提供管理员改密并说明会话失效', () => {
+  const view = source('views/settings/GeneralSettingsView.vue')
   assert.match(view, /管理员访问密码/)
   assert.match(view, /api\.changeAdminPassword/)
   assert.match(view, /所有已签发的管理员会话会立即失效/)
