@@ -660,19 +660,36 @@ class WorkspaceRuntimeService(RuntimeProcessController):
 
     def _stop_state(self, state: dict[str, Any], scope: str, runtime_key: str) -> bool:
         pid = int(state.get("pid") or 0)
+        mark = process_tree.runtime_mark_value(scope, runtime_key)
         stopped = self._terminate_pid(
             pid,
             grace_seconds=self.adapter.stop_grace_seconds,
-            mark=process_tree.runtime_mark_value(scope, runtime_key),
+            mark=mark,
         )
+        # 未确认退出时保留状态与注入配置，等待下一次停止/回收重试；不能在
+        # 进程仍存活时改写它会落盘的配置库或删除状态文件。
+        if not stopped and self._runtime_has_live_processes(pid, mark):
+            logger.warning(
+                "%s Runtime 未能确认退出，保留状态与注入配置 scope=%s runtime=%s pid=%s",
+                self.adapter.display_name,
+                scope,
+                runtime_key,
+                pid,
+            )
+            return False
         if scope == WORKSPACE_SCOPE_PERSONAL:
             self.capabilities.revoke_for_user(runtime_key)
         if scope == WORKSPACE_SCOPE_SHARED:
             # 共享 Runtime 的稳定 capability 随 runtime 生命周期撤销；注入
             # 配置内的 token 同步失效，一并移除，避免下次按需启动带着死 token。
             self.capabilities.revoke_by_key(shared_runtime_capability_key(runtime_key))
+        cleanup_ok = True
         try:
-            self.adapter.on_stopped(state, scope=scope, runtime_key=runtime_key)
+            result = self.adapter.on_stopped(
+                state, scope=scope, runtime_key=runtime_key
+            )
+            if result is False:
+                cleanup_ok = False
         except Exception:
             logger.warning(
                 "%s Runtime 停止后清理注入失败 scope=%s runtime=%s",
@@ -681,6 +698,15 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 runtime_key,
                 exc_info=True,
             )
+        if not cleanup_ok:
+            logger.warning(
+                "%s Runtime 注入恢复未完成，保留状态等待重试 scope=%s runtime=%s pid=%s",
+                self.adapter.display_name,
+                scope,
+                runtime_key,
+                pid,
+            )
+            return False
         self._remove_state(scope, runtime_key)
         logger.info(
             "%s Runtime 已停止 scope=%s runtime=%s pid=%s signaled=%s config_dir=%s（用户配置已保留）",
@@ -692,6 +718,19 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             state.get("config_dir"),
         )
         return stopped
+
+    def _runtime_has_live_processes(self, pid: int, mark: str) -> bool:
+        try:
+            targets = self._collect_runtime_pids(pid, mark)
+            return bool(self._alive_targets(targets))
+        except Exception:
+            logger.warning(
+                "%s Runtime 存活复核失败 runtime_mark=%s",
+                self.adapter.display_name,
+                mark,
+                exc_info=True,
+            )
+            return True
 
     def _wait_until_ready(
         self, port: int, *, process, timeout: float, state: dict[str, Any] | None = None
@@ -952,6 +991,33 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                         state.get("port"),
                     )
                 else:
+                    cleanup_ok = True
+                    try:
+                        result = self.adapter.on_stopped(
+                            state, scope=scope, runtime_key=runtime_key
+                        )
+                        if result is False:
+                            cleanup_ok = False
+                    except Exception:
+                        cleanup_ok = False
+                        logger.warning(
+                            "%s Runtime 遗留状态清理失败 scope=%s runtime=%s",
+                            self.adapter.display_name,
+                            scope,
+                            runtime_key,
+                            exc_info=True,
+                        )
+                    if not cleanup_ok:
+                        kept += 1
+                        logger.warning(
+                            "%s Runtime 遗留状态清理未完成，保留状态等待重试 "
+                            "scope=%s runtime=%s pid=%s",
+                            self.adapter.display_name,
+                            scope,
+                            runtime_key,
+                            state.get("pid"),
+                        )
+                        continue
                     self._remove_state(scope, runtime_key)
                     cleaned += 1
                     logger.info(

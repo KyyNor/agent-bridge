@@ -139,6 +139,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             current_actor,
             web_command=payload.web_command,
             pi_web_command=payload.pi_web_command,
+            orca_command=payload.orca_command,
             idle_timeout_minutes=payload.idle_timeout_minutes,
             base_url=payload.base_url,
             model_configs=(

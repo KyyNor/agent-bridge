@@ -183,7 +183,14 @@ class PopenDshLauncher:
     ) -> DshProcessHandle:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         demotion = self._demotion_kwargs(identity)
-        log_file = log_path.open("ab")
+        # 运行日志可能包含后端打印的配对令牌/启动 secret：创建与重开都收紧到 0600。
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(log_fd, 0o600)
+            log_file = os.fdopen(log_fd, "ab")
+        except Exception:
+            os.close(log_fd)
+            raise
         try:
             process = subprocess.Popen(
                 command,
@@ -195,6 +202,19 @@ class PopenDshLauncher:
                 start_new_session=True,
                 **demotion,
             )
+        except FileNotFoundError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(
+                f"可执行文件不存在：{executable}；请检查启动命令配置或先安装对应程序"
+            ) from exc
+        except PermissionError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(f"可执行文件无执行权限：{executable}") from exc
+        except OSError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(
+                f"无法启动可执行文件：{executable}（{exc.strerror or exc}）"
+            ) from exc
         finally:
             log_file.close()
         logger.info(

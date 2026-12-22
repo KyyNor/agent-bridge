@@ -41,6 +41,10 @@ PI_RUNTIME_MARK_ENV = "AGENT_BRIDGE_PI_RUNTIME"
 # DSH 会误杀同名用户的 dshbot 进程（反之亦然）；命名同样避开 DSH_ 前缀与
 # KEY/PASSWORD/SECRET/TOKEN。
 DSHBOT_RUNTIME_MARK_ENV = "AGENT_BRIDGE_DSHBOT_RUNTIME"
+# Orca runtime 进程标记的环境变量名。Orca 的终端 daemon / agent 终端会脱离
+# 父进程组，依赖该标记随环境继承才能被完整回收；命名避开 ORCA_ 前缀与
+# KEY/PASSWORD/SECRET/TOKEN。
+ORCA_RUNTIME_MARK_ENV = "AGENT_BRIDGE_ORCA_RUNTIME"
 
 _PS_TIMEOUT_SECONDS = 10.0
 

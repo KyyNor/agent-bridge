@@ -22,6 +22,7 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
   return {
     web_command: config?.web_command ?? '',
     pi_web_command: config?.pi_web_command ?? '',
+    orca_command: config?.orca_command ?? '',
     idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
     base_url: config?.base_url ?? '',
     default_model: config?.default_model ?? '',

@@ -22,8 +22,9 @@ Agent Bridge 是面向内部可信环境的 Agent 能力与知识管理平台。
   生命周期分开，便于未来替换 V2 client；运行时间轴会合并工具调用/结果和文本增量，同时保留
   原始事件用于诊断。
 - 通过结构化 DAG 编排 Agent、脚本、任务领取和 Markdown/HTML 产物。
-- 托管用户级「Agent 工作台」：支持 **DeepSeek Harness**、**Pi Agent** 与
-  **DSH Bots**（`@kadaliao/dsh-bots`）三种 Coding Agent 的交互式工作台进程，
+- 托管用户级「Agent 工作台」：支持 **DeepSeek Harness**、**Pi Agent**、
+  **DSH Bots**（`@kadaliao/dsh-bots`）与 **Orca**（桌面 AppImage 的 `serve` / Web
+  模式）四种 Coding Agent 的交互式工作台进程，
   按业务用户隔离、动态监听 `127.0.0.1` 端口、以所属小组映射的 Linux 用户身份
   运行、长期空闲自动回收；公共 Base URL/模型与组级默认模型、API Key 在每次
   启动时注入对应后端的原生配置。
@@ -89,8 +90,9 @@ uv run agent-bridge server stop
 ## Agent 工作台（Workspace Runtime）
 
 「Agent 工作台」可为每个业务用户托管交互式 Web 实例，当前支持
-**DeepSeek Harness（DSH）**、**Pi Agent** 与 **DSH Bots**（`@kadaliao/dsh-bots`，
-带人格、记忆、多会话与看板的 Bot 功能层）三种 Coding Agent，并提供**个人**与
+**DeepSeek Harness（DSH）**、**Pi Agent**、**DSH Bots**（`@kadaliao/dsh-bots`，
+带人格、记忆、多会话与看板的 Bot 功能层）与 **Orca**（桌面 AppImage 内置静态
+Web 客户端，经 `serve` 模式启动）四种 Coding Agent，并提供**个人**与
 **小组共享**两种工作空间范围。实例按需启动、只在 `127.0.0.1` 上监听动态端口、
 以业务用户所属小组映射出的 Linux 用户身份运行；同一小组的多个业务用户共享
 Linux uid。各 Agent 与范围的配置目录互相独立：
@@ -102,6 +104,8 @@ Pi     个人：/home/<linux-user>/.config/agent-bridge/pi/<business-user>/
 Pi     小组：/home/<linux-user>/.config/agent-bridge/pi/<linux-user>/   # 同组共享
 DSH Bots 个人：/home/<linux-user>/.config/dshbot/<business-user>/
 DSH Bots 小组：/home/<linux-user>/.config/dshbot/<linux-user>/   # 同组共享（独立 DSH_HOME）
+Orca   个人：/home/<linux-user>/.config/agent-bridge/orca/<business-user>/
+Orca   小组：/home/<linux-user>/.config/agent-bridge/orca/<linux-user>/   # 同组共享（独立 ORCA_USER_DATA）
 ```
 
 浏览器入口前缀（地址栏始终是 Agent Bridge 域名）：
@@ -110,6 +114,7 @@ DSH Bots 小组：/home/<linux-user>/.config/dshbot/<linux-user>/   # 同组共�
 DSH 个人：/agent-workspace/          DSH 小组：/agent-workspace-shared/
 Pi  个人：/agent-workspace-pi/        Pi  小组：/agent-workspace-pi-shared/
 DSH Bots 个人：/agent-workspace-dshbot/    DSH Bots 小组：/agent-workspace-dshbot-shared/
+Orca 个人：/agent-workspace-orca/    Orca 小组：/agent-workspace-orca-shared/
 ```
 
 ### 网页终端（Chrome 90）
@@ -128,7 +133,7 @@ DSH Bots 个人：/agent-workspace-dshbot/    DSH Bots 小组：/agent-workspace
 进入「Agent 工作台」后，先选择 Coding Agent 和界面，再选择工作空间范围与能力平面。
 Web 界面要求 Chrome 111+ 或同等
 浏览器能力。浏览器不满足要求时默认选择网页终端，模式按钮右侧显示原因。
-直接打开 Web 链接也会显示原因并提示使用终端。DSH Bots 仅提供 Web 工作台，
+直接打开 Web 链接也会显示原因并提示使用终端。DSH Bots 与 Orca 仅提供 Web 工作台，
 网页终端按钮禁用并说明原因。终端仅开放
 个人范围，每种 Agent 每人一个会话，同时只允许一个页面连接；关闭或断线后保留
 120 秒，期间刷新可连接原进程并重放最近最多 512 KiB 输出。Agent 退出后终端不会
@@ -410,6 +415,69 @@ Bots 作为 DSH `web` profile 插件安装（依赖 web profile 的 `sessionCont
 Profile 的 MCP 能力平面使用。Bots 的团队、会话与看板数据落在其独立 DSH_HOME 下。
 dshbot 仅提供 Web 工作台，不注册网页终端。
 
+### Orca
+
+「Orca」入口与 DSH、Pi、DSH Bots 并列。Orca 是桌面 IDE，但其 AppImage /
+安装包内同时打包了静态 Web 客户端（`web-index.html` 与 `assets/`），`serve`
+模式会在同一回环端口上提供静态页面与 WebSocket RPC。工作台按以下方式托管：
+
+- **启动**：管理员在「系统管理 → Agent 工作台 Runtime」配置 `orca_command`
+  模板（默认 `orca-ide serve --port {port} --bind 127.0.0.1 --json`；使用
+  AppImage 时可填 `/path/orca-linux.AppImage serve --port {port} --bind 127.0.0.1 --json`）。
+  `{port}` 由 runtime 动态分配；`--json` 让 Orca 在就绪后打印
+  `orca_server_ready` 行，runtime 从日志捕获配对入口（`pairing.url` 与
+  `webClientUrl`）。不要附加 `--no-pairing` 或 `--supervise`（后者会隐藏配对
+  URL）；若安装包不含静态 Web 客户端（例如仅 server 的 tarball），启动会明确
+  失败。
+- **数据隔离**：`ORCA_USER_DATA_PATH` / `ORCA_USER_DATA` 指向独立 0700 目录
+  `<linux home>/.config/agent-bridge/orca/<runtime-owner>/`（个人按业务用户、
+  共享按 Linux 用户），Orca 的项目、worktree、终端、标签页、配对设备与会话
+  状态都落在该目录；进程以组映射 Linux 用户身份运行，进程标记
+  `AGENT_BRIDGE_ORCA_RUNTIME` 独立于其他 Agent，停止/回收同时覆盖 Orca 脱离
+  父进程的终端 daemon 与终端进程。
+- **Web 代理与鉴权**：Orca Web 客户端要求浏览器持有配对设备 token 并自行完成
+  WebSocket E2EE 握手，不能靠代理注入 Cookie。根导航 `/agent-workspace-orca/`
+  由 adapter 返回引导页，浏览器把配对入口中的 `endpoint` 改写为
+  `ws(s)://<Agent Bridge 域名>/agent-workspace-orca/ws` 后再跳转到
+  `web-index.html#pairing=...`；服务端下发引导页前会剥离内部回环 endpoint（HTML
+  不含 `127.0.0.1:<port>`），响应带 `X-Frame-Options: SAMEORIGIN` /
+  `Content-Security-Policy: frame-ancestors 'self'` / `Referrer-Policy: no-referrer`
+  / `X-Content-Type-Options: nosniff`，解析失败只显示可读错误。配对 token 保存在
+  0600 runtime 状态文件与浏览器本地存储，不出现在用户态 API 响应、公开状态或失败
+  日志摘要中。静态资源与 WebSocket 均复用站内代理，浏览器地址栏不暴露 Orca 动态
+  端口；所有工作台 WebSocket（含 Orca 前缀路由）强制同源 Origin 校验。
+- **能力平面注入**：Orca 与 DSH/Pi 一样在入口页选择能力平面，进入或切换 Profile
+  会按需重启 Orca。Agent Bridge 在 Orca 停止时按修订号/哈希语义写入
+  `profile-state.db`（遗留 `orca-data.json` 写 JSON；保留用户已有 Orca 设置），
+  只托管 `pi`、`dsh`、`opencode` 三个 harness 的环境键，并在状态文件中记录注入时
+  的 `profile_id` 与 `store_kind`，恢复时精确回写原 Profile（不受运行期间切换
+  Orca active profile 影响）：
+  - Pi：`PI_CODING_AGENT_DIR` 指向持久镜像目录
+    `<ORCA_DATA>/.agent-bridge/pi-agent`，镜像用户真实 Pi 配置/会话/扩展并合并
+    `mcp.json` 的 `agent-bridge` server；
+  - DSH：`agentDefaultEnv.dsh.DSH_HOME` 与 Orca 进程环境 `DSH_HOME` 指向持久镜像
+    目录 `<ORCA_DATA>/.agent-bridge/dsh-home`，在 `cordis.patch.yml` 追加 0600
+    托管 MCP 行；DSH TUI 与 Orca DSH Native Chat（ACP）都加载该 home patch，
+    不再改写用户的 `agentCmdOverrides.dsh`；启用能力平面前已创建的 DSH Native Chat
+    会保留原 `DSH_HOME` 路径而不会自动注入，新建会话生效；
+  - OpenCode：`OPENCODE_CONFIG` 指向合并后的托管配置（支持用户 `.jsonc` 注释/
+    尾逗号，非法配置明确报错而不是静默清空），同时把 `XDG_STATE_HOME` 隔离到本次
+    runtime 的 capability 目录，避免 OpenCode 2.x 后台服务在同组共享 Linux HOME
+    下复用他人服务。
+  capability token 由 Orca 进程环境 `AGENT_BRIDGE_ORCA_CAPABILITY` 传给子进程，
+  不写入设置库或 Pi/OpenCode 配置。停止、回收或清空能力平面时恢复原设置、移除
+  Pi/DSH 镜像中的注入条目并保留镜像空壳，使 Orca 固化在 Native Chat 会话记录中的
+  配置目录仍可用；OpenCode 隔离状态目录随能力平面清理。进程未确认退出时不会
+  回写设置库。用户配置源路径必须逐段无软链、位于所属 Linux 用户 home 内且归属该
+  用户，绝不对用户源目录执行 root chmod/chown；SQLite 主库与 `-wal`/`-shm`/
+  `-journal` 均拒绝软链并以 `O_NOFOLLOW` 文件描述符收紧权限。模型接入仍沿用
+  Orca 自身配置。
+- **仅 Web**：Orca 不注册 `TERMINAL_ADAPTERS`，终端模式请求返回明确校验错误。
+- **配对链接复用边界**：Orca 每次启动打印的配对链接在 runtime 存活期间可重复用于
+  多个浏览器（`orca pair --rotate` 才替换未使用 offer，已配对客户端保持访问），
+  共享工作台成员复用同一静态链接；多浏览器同时真实 E2EE 配对未端到端验证，如遇
+  配对异常可停止并重新进入工作台获取新链接。
+
 ### DSH Workspace 与能力平面
 
 「DSH 工作台」页面先选择**工作空间范围**——个人（默认）或小组，再选择能力
@@ -492,7 +560,7 @@ export AGENT_BRIDGE_EVAL_AGENT_WORKER_IMAGE=agent-bridge-agent-worker:latest
 
 ## Profile 接入与 Claude 后端升级
 
-在 Agent 工作台中选择能力平面并启动 DSH、DSH Bots 或 Pi。Understand Anything 技能安装至项目 `.agents/skills/`（旧 `.claude/skills/` 仅作为已有资源读取兼容），可用性 API 使用通用的 `agent_available` 字段。后台 Agent 和 Understand Anything 使用系统默认后端，工作流使用节点配置的后端。全新安装的默认后端为 DSH；运行前需完成组级模型接入和 Linux 身份配置，缺少配置时会明确报错。
+在 Agent 工作台中选择能力平面并启动 DSH、DSH Bots、Pi 或 Orca。Understand Anything 技能安装至项目 `.agents/skills/`（旧 `.claude/skills/` 仅作为已有资源读取兼容），可用性 API 使用通用的 `agent_available` 字段。后台 Agent 和 Understand Anything 使用系统默认后端，工作流使用节点配置的后端。全新安装的默认后端为 DSH；运行前需完成组级模型接入和 Linux 身份配置，缺少配置时会明确报错。
 
 Claude / Claude Code 执行后端和 SDK 已移除。升级读取旧 `server.toml` 时会隔离 `agents.claude`（包括以其他 slug 指定 `type = "claude"` 的旧条目），并在配置 API 与管理页提供迁移提示；原文件不会自动改写。旧的 `default = "claude"` 保留为停用状态，默认执行明确拒绝，不会自动换用其他后端。管理员必须在 Coding Agent 运行配置中明确选择 DSH、Pi、Codex 或 OpenCode 并保存。新配置和新执行请求中的 `claude` 都会被拒绝。
 

@@ -104,7 +104,7 @@ class DshConfigRepository:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT web_command, pi_web_command, idle_timeout_minutes, base_url,
+                SELECT web_command, pi_web_command, orca_command, idle_timeout_minutes, base_url,
                        available_models_json, model_vision_json, context_window, max_tokens,
                        model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                        ai_vision_email, ai_vision_password, ai_vision_space_id,
@@ -119,6 +119,7 @@ class DshConfigRepository:
             return {
                 "web_command": "",
                 "pi_web_command": "",
+                "orca_command": "",
                 "idle_timeout_minutes": 0,
                 "base_url": "",
                 "available_models": [],
@@ -163,6 +164,7 @@ class DshConfigRepository:
         available_models: list[str],
         model_vision: dict[str, bool],
         pi_web_command: str | None = None,
+        orca_command: str | None = None,
         context_window: int = 0,
         max_tokens: int = 0,
         model_configs: list[WorkspaceModel] | None = None,
@@ -186,7 +188,7 @@ class DshConfigRepository:
             conn.execute(
                 """
                 INSERT INTO dsh_runtime_config (
-                  id, web_command, pi_web_command, idle_timeout_minutes, base_url,
+                  id, web_command, pi_web_command, orca_command, idle_timeout_minutes, base_url,
                   available_models_json, model_vision_json, context_window, max_tokens,
                   model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                   ai_vision_email, ai_vision_password, ai_vision_space_id,
@@ -194,10 +196,11 @@ class DshConfigRepository:
                   browser_idle_timeout_minutes, browser_max_containers,
                   browser_memory_mb, browser_cpus, browser_internal_base_url, updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
+                  orca_command = excluded.orca_command,
                   idle_timeout_minutes = excluded.idle_timeout_minutes,
                   base_url = excluded.base_url,
                   available_models_json = excluded.available_models_json,
@@ -224,6 +227,7 @@ class DshConfigRepository:
                 (
                     web_command,
                     pi_web_command or "",
+                    orca_command or "",
                     idle_timeout_minutes,
                     base_url,
                     json.dumps(available_models, ensure_ascii=False),

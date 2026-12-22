@@ -53,6 +53,9 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     # 缺省 None 表示"未携带"，服务端保留已保存值（旧客户端不认识该字段时，
     # 不能把管理员自定义的启动命令静默重置为默认）；显式传空串表示恢复默认。
     pi_web_command: str | None = Field(default=None, max_length=1024)
+    # Orca 工作台的启动命令模板（orca-ide serve / AppImage serve）。语义同
+    # pi_web_command：缺省 None = 未携带，保留已保存值；显式空串 = 恢复默认。
+    orca_command: str | None = Field(default=None, max_length=1024)
     idle_timeout_minutes: int = Field(ge=1, le=43200)
     base_url: str = Field(default="", max_length=2048)
     model_configs: list[WorkspaceModelUpdate] | None = Field(default=None, max_length=200)

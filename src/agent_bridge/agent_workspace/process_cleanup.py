@@ -41,6 +41,7 @@ class RuntimeProcessController:
         for target in sorted(targets):
             self._signal_process(target, signal.SIGTERM)
         self._wait_targets_exit(targets, grace_seconds=grace_seconds)
+        remaining: set[int] = set()
         alive = self._alive_targets(targets)
         if alive:
             alive |= self._collect_runtime_pids(pid, mark)
@@ -63,7 +64,7 @@ class RuntimeProcessController:
                     sorted(remaining),
                 )
         self._processes.pop(pid, None)
-        return True
+        return not remaining
 
     def _collect_runtime_pids(self, pid: int, mark: str | None) -> set[int]:
         """收集一个 runtime 的全部存活进程：主进程后代树 + 环境标记命中的孤儿。"""

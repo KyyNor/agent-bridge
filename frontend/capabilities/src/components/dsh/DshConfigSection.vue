@@ -176,6 +176,7 @@ async function saveRuntimeConfig() {
     const saved = await api.saveDshRuntimeConfig({
       web_command: runtimeForm.value.web_command,
       pi_web_command: runtimeForm.value.pi_web_command,
+      orca_command: runtimeForm.value.orca_command,
       idle_timeout_minutes: runtimeForm.value.idle_timeout_minutes,
       base_url: runtimeForm.value.base_url.trim(),
       model_configs: modelRows.value.map(row => row.config).filter(model => model.id),
@@ -272,7 +273,7 @@ async function saveGroupConfig() {
         <div>
           <div class="text-sm font-medium">Agent 工作台 Runtime</div>
           <div class="mt-1 text-xs text-muted-foreground">
-            用户级 Coding Agent 工作台的进程托管：动态端口、空闲回收与按组注入模型配置；组级配置由 DeepSeek Harness、DSH Bots 与 Pi Agent 共享
+            用户级 Coding Agent 工作台的进程托管：动态端口、空闲回收与按组注入模型配置；组级配置由 DeepSeek Harness、DSH Bots、Pi Agent 与 Orca 共享
           </div>
         </div>
         <Button variant="outline" size="sm" @click="loadRuntimeConfig(); loadGroupConfigs(); loadPiVersions()">刷新</Button>
@@ -299,6 +300,21 @@ async function saveGroupConfig() {
             <div class="text-xs text-muted-foreground">
               Pi Agent 工作台的启动命令，只支持 <code class="font-mono">{port}</code> 占位符（动态端口）；默认
               <code class="font-mono">{{ piVersions?.default_web_command || 'pi-web --no-open --port {port} --hostname 127.0.0.1' }}</code>
+            </div>
+          </div>
+        </div>
+        <div class="grid grid-cols-[12rem_1fr] items-center gap-4">
+          <div class="text-sm">Orca 启动命令模板</div>
+          <div class="space-y-1">
+            <Input
+              v-model="runtimeForm.orca_command"
+              placeholder="orca-ide serve --port {port} --bind 127.0.0.1 --json"
+              class="font-mono text-xs"
+            />
+            <div class="text-xs text-muted-foreground">
+              Orca 工作台的启动命令，只支持 <code class="font-mono">{port}</code> 占位符（动态端口）；默认
+              <code class="font-mono">orca-ide serve --port {port} --bind 127.0.0.1 --json</code>。使用 AppImage 时可填
+              <code class="font-mono">/path/orca-linux.AppImage serve --port {port} --bind 127.0.0.1 --json</code>，需使用包含静态 Web 客户端的发行包
             </div>
           </div>
         </div>

@@ -217,7 +217,7 @@ def test_service_registers_dshbot_without_terminal(wm_paths) -> None:
     from agent_bridge.core.domain import ValidationError
 
     svc = AgentBridgeService.create(wm_paths, {"root"})
-    assert set(svc.workspace_agents) == {"dsh", "pi", "dshbot"}
+    assert set(svc.workspace_agents) == {"dsh", "pi", "dshbot", "orca"}
     assert svc.dshbot.adapter.slug == "dshbot"
     assert set(svc.workspace_terminals) == {"dsh", "pi"}
     marks = [runtime.adapter.mark_env for runtime in svc.workspace_runtimes.values()]
