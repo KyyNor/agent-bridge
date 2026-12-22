@@ -321,24 +321,45 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   校验（缺失或跨域以 1008 关闭）。Orca 仅提供 Web 工作台，不注册
   `TERMINAL_ADAPTERS`。
 - **能力平面注入**：Orca 与 DSH/Pi 一样选择/切换 Profile 并签发 capability；
-  `agent_workspace/orca_injection.py` 在 Orca **停止时**合并
+  `agent_workspace/orca_injection.py`（编排与状态恢复）、
+  `agent_workspace/orca_profile_store.py`（Orca Profile 存储安全读写）与
+  `agent_workspace/orca_harness.py`（Pi/OpenCode/DSH 隔离配置）协作，在 Orca
+  **停止且进程确认退出后**合并
   `<ORCA_USER_DATA_PATH>/profiles/<active>/profile-state.db` 的 `settings` 文档
-  （按 Orca 修订号 + SHA-256 文档哈希写入；首次无库时按 v3 schema 创建并写
-  `.authority` 标记，遗留 `orca-data.json` 则改 JSON），只改并记录三个托管子键：
-  `agentDefaultEnv.pi.PI_CODING_AGENT_DIR`、`agentDefaultEnv.opencode.OPENCODE_CONFIG`
-  与 `agentCmdOverrides.dsh`，其他 harness 设置原样保留。
-  Pi 指向 `<config_dir>/.agent-bridge/capability/pi/agent`（软链镜像用户真实 Pi
-  目录的配置/会话/扩展，写入合并用户 `mcpServers` 的 `mcp.json`）；OpenCode 写入
-  合并用户配置与 `mcp.agent-bridge` 的托管 `opencode.json` 并以 `OPENCODE_CONFIG`
-  追加（不改写 Orca 管理的 `OPENCODE_CONFIG_DIR`/`ORCA_OPENCODE_CONFIG_DIR` 与状态
-  插件覆盖层）；DSH 在托管目录写 0600 `--patch`（同 DSH 能力平面覆盖行），把
-  `--patch <path>` 插入 `agentCmdOverrides.dsh`（无覆盖时用 `dsh-tui --patch <path> .`，
-  简单 `dsh-tui`/`dst`/`dsh` 覆盖保留参数；复杂 shell 或其它入口覆盖保持原值并跳过
-  DSH 注入）。capability token 只经 Orca 进程环境 `AGENT_BRIDGE_ORCA_CAPABILITY`
-  传给子进程（Pi `${...}`、OpenCode `{env:...}` 展开，DSH patch 沿用直写 0600 文件），
-  不写入 Orca 设置库或 Pi/OpenCode 配置。能力平面切换、清空、停止、空闲回收、启动
-  失败与服务重启清理已退出状态时恢复仍等于注入值的原设置并删除托管目录，运行期间
-  用户自行修改的键保留当前值。Orca 的模型接入仍沿用 Orca 自身配置。
+  （按修订号 + SHA-256 文档哈希写入；首次无库时按 v3 schema 创建并写 `.authority`，
+  遗留 `orca-data.json` 则改 JSON），只改并记录以下子键，其他 harness 设置与
+  `agentCmdOverrides` 原样保留：
+  - `agentDefaultEnv.pi.PI_CODING_AGENT_DIR` → 持久镜像目录
+    `<config_dir>/.agent-bridge/pi-agent`；软链镜像用户真实 Pi 目录已有条目并写入
+    合并 `mcp.json`；切换级别只覆盖托管条目；
+  - `agentDefaultEnv.opencode.OPENCODE_CONFIG` 与
+    `agentDefaultEnv.opencode.XDG_STATE_HOME` → capability 目录内合并配置与独立
+    state 目录（OpenCode 2.x 的 `service.json` 常驻服务按 runtime 隔离，避免同组
+    共享 Linux HOME 串话；不改写 Orca 管理的 `OPENCODE_CONFIG_DIR`/
+    `ORCA_OPENCODE_CONFIG_DIR`）；用户配置支持 JSONC 注释与尾逗号，解析失败明确
+    抛 `ValidationError`，不得静默清空；
+  - `agentDefaultEnv.dsh.DSH_HOME` 与 Orca 进程环境 `DSH_HOME` → 持久镜像目录
+    `<config_dir>/.agent-bridge/dsh-home`；镜像源 DSH_HOME 条目，读取源
+    `cordis.patch.yml` 后追加带标记的 0600 MCP 行（源为非空 flow 序列时告警跳过）。
+    DSH TUI 与 Orca DSH Native Chat（ACP，忽略 `agentCmdOverrides`）都加载
+    `$DSH_HOME/cordis.patch.yml`，因此不修改 `agentCmdOverrides.dsh`；新 Native Chat
+    记录隔离 DSH_HOME，启用能力平面前已创建的旧 Chat 仍保留原 DSH_HOME（不注入）。
+  **安全边界**：用户设置或用户目录来源的路径（Pi/DSH 源目录、OpenCode 源配置）
+  必须逐段无软链、位于 `identity.home` 内且归属 `identity.uid`（越界/软链/跨用户
+  直接跳过或报错），绝不修改或 chmod/chown 用户源目录；所有托管写入位于
+  `<config_dir>/.agent-bridge/`（根目录与逐段路径禁止软链）。SQLite 主库与
+  `-wal`/`-shm`/`-journal` 打开前后均 `lstat` 拒绝软链并使用 URI `nofollow=1`，
+  权限收紧一律经 `O_NOFOLLOW` 文件描述符 `fchmod`/`fchown`。
+  capability token 只经 Orca 进程环境 `AGENT_BRIDGE_ORCA_CAPABILITY` 传给子进程
+  （Pi `${...}`、OpenCode `{env:...}` 展开，DSH patch 沿用直写 0600 文件），不写入
+  Orca 设置库或 Pi/OpenCode 配置。`state.json` 记录 `profile_id` 与 `store_kind`，
+  恢复精确回写注入时的 DB/JSON，不随 active profile 切换找错库。停止/回收/清空时
+  恢复仍等于注入值的原设置、移除 Pi/DSH 镜像中的注入条目但保留持久镜像空壳（避免
+  Orca 固化在 Native Chat 会话记录中的目录失效），并删除 capability 目录；运行期间
+  用户自行修改的键保留当前值。通用 `_stop_state` 仅在进程确认退出后调用
+  `on_stopped`/删除状态，`_terminate_pid` 在 SIGKILL 后仍有存活进程时返回失败，
+  Orca adapter 的 `on_stopped` 也会复核主进程与标记进程存活。`PopenDshLauncher`
+  将缺失/不可执行文件转为明确 `ValidationError`。Orca 的模型接入仍沿用 Orca 自身配置。
   Orca 的配对链接在 runtime 存活期间可重复用于多个浏览器（`orca pair --rotate`
   才会替换未使用 offer，已配对客户端保持访问），共享工作台多成员复用同一静态
   链接；多浏览器同时真实配对尚未端到端验证，列入已知未验证项。

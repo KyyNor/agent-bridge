@@ -751,6 +751,12 @@ def test_shared_workspace_api_flow(service, home, passwd_lookup, monkeypatch) ->
         "_probe_port",
         staticmethod(lambda port, state=None: any(int(start["port"]) == port for start in app_launcher.starts)),
     )
+    # 假 pid 在真实进程表不存在、而 _pid_alive 恒真；终止一并桩掉，模拟进程已退出。
+    monkeypatch.setattr(
+        app_service.dsh,
+        "_terminate_pid",
+        lambda pid, *, grace_seconds, mark=None: True,
+    )
     headers_user1 = {"X-Agent-Bridge-User": "user1"}
     headers_user2 = {"X-Agent-Bridge-User": "user2"}
 

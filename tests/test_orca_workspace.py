@@ -312,13 +312,20 @@ def test_orca_authorize_starts_with_isolated_profile_and_captures_pairing(
     assert "sk-secret" not in " ".join(f"{key}={value}" for key, value in env.items())
     # 能力平面注入到 Orca 的 pi/dsh/opencode 启动配置中，token 不写进设置库
     settings = _read_orca_settings(config_dir)
-    assert settings["agentDefaultEnv"]["pi"]["PI_CODING_AGENT_DIR"].endswith(
-        "/.agent-bridge/capability/pi/agent"
+    assert settings["agentDefaultEnv"]["pi"]["PI_CODING_AGENT_DIR"] == str(
+        config_dir / ".agent-bridge" / "pi-agent"
     )
-    assert settings["agentDefaultEnv"]["opencode"]["OPENCODE_CONFIG"].endswith(
-        "/.agent-bridge/capability/opencode/opencode.json"
+    assert settings["agentDefaultEnv"]["opencode"]["OPENCODE_CONFIG"] == str(
+        config_dir / ".agent-bridge" / "capability" / "opencode" / "opencode.json"
     )
-    assert "--patch" in settings["agentCmdOverrides"]["dsh"]
+    assert settings["agentDefaultEnv"]["opencode"]["XDG_STATE_HOME"] == str(
+        config_dir / ".agent-bridge" / "capability" / "opencode" / "state"
+    )
+    assert settings["agentDefaultEnv"]["dsh"]["DSH_HOME"] == str(
+        config_dir / ".agent-bridge" / "dsh-home"
+    )
+    assert env["DSH_HOME"] == settings["agentDefaultEnv"]["dsh"]["DSH_HOME"]
+    assert "agentCmdOverrides" not in settings
     assert capability.token not in json.dumps(settings)
     # 公开状态不暴露配对秘密或进程内部细节
     public = service.orca.runtime_status("user1")
@@ -893,17 +900,22 @@ def test_orca_profile_switch_restarts_and_reinjects(
     assert launcher.starts[1]["env"]["AGENT_BRIDGE_ORCA_CAPABILITY"] == second_token
     config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
     pi_mcp = json.loads(
-        (config_dir / ".agent-bridge/capability/pi/agent/mcp.json").read_text(encoding="utf-8")
+        (config_dir / ".agent-bridge" / "pi-agent" / "mcp.json").read_text(encoding="utf-8")
     )
     assert pi_mcp["mcpServers"]["agent-bridge"]["headers"][
         "X-Agent-Bridge-MetaMCP-Profile"
     ] == "other"
-    dsh_patch = (config_dir / ".agent-bridge/capability/dsh/agent-bridge-mcp.patch.yml").read_text(
-        encoding="utf-8"
-    )
+    dsh_patch = (
+        config_dir / ".agent-bridge" / "dsh-home" / "cordis.patch.yml"
+    ).read_text(encoding="utf-8")
     assert "X-Agent-Bridge-MetaMCP-Profile: other" in dsh_patch
     assert second_token in dsh_patch
     assert first_token not in dsh_patch
+    # Profile 切换后 OpenCode 状态目录仍隔离在 capability 目录内
+    opencode_settings = _read_orca_settings(config_dir)["agentDefaultEnv"]["opencode"]
+    assert opencode_settings["XDG_STATE_HOME"] == str(
+        config_dir / ".agent-bridge" / "capability" / "opencode" / "state"
+    )
 
     # 无权 Profile 仍按既有权限规则拒绝，不影响现有实例
     with pytest.raises(Exception):
@@ -915,6 +927,7 @@ def test_orca_profile_switch_restarts_and_reinjects(
     assert third["profile_key"] is None
     assert len(launcher.starts) == 3
     assert "AGENT_BRIDGE_ORCA_CAPABILITY" not in launcher.starts[2]["env"]
+    assert "DSH_HOME" not in launcher.starts[2]["env"]
     assert not (config_dir / ".agent-bridge" / "capability").exists()
     assert service.orca.capabilities.current_for_user("user1") is None
     public = service.orca.runtime_status("user1")
@@ -1212,3 +1225,91 @@ def test_bootstrap_html_invalid_pairing_shows_readable_error_without_loopback() 
     assert "not-a-valid-offer" not in html
     assert 'var offer = null;' in html
     assert "var bootstrapError = " in html
+
+
+def test_orca_stop_failure_keeps_state_and_skips_restore(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    configure_runtime(service)
+    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+    service.orca.authorize_workspace("user1", profile_key="safe")
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
+    injection_state = config_dir / ".agent-bridge" / "capability" / "state.json"
+    assert injection_state.is_file()
+    called: list[str] = []
+    original_on_stopped = service.orca.adapter.on_stopped
+    monkeypatch.setattr(
+        service.orca.adapter,
+        "on_stopped",
+        lambda *args, **kwargs: called.append("on_stopped") or True,
+    )
+    monkeypatch.setattr(
+        service.orca,
+        "_terminate_pid",
+        lambda pid, *, grace_seconds, mark=None: False,
+    )
+    monkeypatch.setattr(
+        service.orca,
+        "_collect_runtime_pids",
+        lambda pid, mark=None: {int(pid)} if pid else set(),
+    )
+
+    result = service.orca.stop_runtime("user1")
+
+    assert result["stopped"] is False
+    assert called == []
+    assert injection_state.is_file()
+    assert (service.orca.paths.run_dir / "orca-runtimes" / "user1.json").exists()
+    assert "agentDefaultEnv" in _read_orca_settings(config_dir)
+    monkeypatch.setattr(service.orca.adapter, "on_stopped", original_on_stopped)
+    assert launcher.starts
+
+
+def test_orca_on_stopped_skips_db_restore_while_pid_alive(
+    tmp_path, monkeypatch
+) -> None:
+    from agent_bridge.agent_workspace import orca_injection
+    from agent_bridge.agent_workspace.launcher import LinuxIdentity
+
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    identity = LinuxIdentity("groupa", os.getuid(), os.getgid(), home)
+    orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=identity,
+        profile_key="safe",
+        mcp_url="http://127.0.0.1:8321/mcp",
+        capability_token="token-alive",
+    )
+    adapter = OrcaWorkspaceAdapter(
+        configs=None, mcp_url="http://127.0.0.1:8321/mcp"
+    )
+    state = {"pid": os.getpid(), "config_dir": str(config_dir)}
+
+    handled = adapter.on_stopped(state, scope="personal", runtime_key="user1")
+
+    assert handled is False
+    assert (config_dir / ".agent-bridge" / "capability" / "state.json").is_file()
+    assert "agentDefaultEnv" in _read_orca_settings(config_dir)
+
+
+def test_workspace_launcher_missing_executable_raises_validation_error(
+    tmp_path,
+) -> None:
+    from agent_bridge.agent_workspace.launcher import LinuxIdentity
+    from agent_bridge.core.domain import ValidationError
+
+    identity = LinuxIdentity(
+        "current", os.getuid(), os.getgid(), tmp_path
+    )
+    launcher = PopenDshLauncher()
+    with pytest.raises(ValidationError, match="可执行文件不存在"):
+        launcher.start(
+            command=["/nonexistent/orca-ide", "serve", "--port", "49000"],
+            env=os.environ.copy(),
+            cwd=tmp_path,
+            log_path=tmp_path / "orca.log",
+            identity=identity,
+        )

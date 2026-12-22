@@ -5,45 +5,76 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import stat
 from pathlib import Path
 
 import pytest
 
-from agent_bridge.agent_workspace import orca_injection
+from agent_bridge.agent_workspace import orca_harness, orca_injection
 from agent_bridge.agent_workspace.launcher import LinuxIdentity
 from agent_bridge.core.domain import ValidationError
 
 MCP_URL = "http://127.0.0.1:8321/mcp"
 TOKEN = "capability-token-secret-123"
 
+PI_SHELL_REL = Path(".agent-bridge") / "pi-agent"
+OPENCODE_CAP_REL = Path(".agent-bridge") / "capability" / "opencode"
+DSH_SHELL_REL = Path(".agent-bridge") / "dsh-home"
+
 
 def _identity(home: Path) -> LinuxIdentity:
     return LinuxIdentity("groupa", os.getuid(), os.getgid(), home)
 
 
-def _db_path(config_dir: Path) -> Path:
-    return config_dir / "profiles" / "local-default" / "profile-state.db"
+def _db_path(config_dir: Path, profile_id: str = "local-default") -> Path:
+    return config_dir / "profiles" / profile_id / "profile-state.db"
 
 
-def _write_settings_db(config_dir: Path, settings: dict, *, revision: int) -> None:
+def _write_profile_index(config_dir: Path, active_profile_id: str) -> None:
+    (config_dir / "orca-profile-index.json").write_text(
+        json.dumps({"activeProfileId": active_profile_id}), encoding="utf-8"
+    )
+
+
+def _write_settings_db(
+    config_dir: Path,
+    settings: dict,
+    *,
+    revision: int,
+    profile_id: str = "local-default",
+) -> None:
     """按 Orca 文档格式写入/替换 settings 文档（用于构造存量用户设置）。"""
-    db_path = _db_path(config_dir)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    db_path = _db_path(config_dir, profile_id)
     payload = json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     if not db_path.exists():
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        # 先用模块创建合法空库，再改写 settings 文档。
-        orca_injection.apply_orca_capability_injection(
-            config_dir=config_dir,
-            identity=_identity(config_dir.parent),
-            profile_key="seed",
-            mcp_url=MCP_URL,
-            capability_token="seed-token",
+        from agent_bridge.agent_workspace.orca_profile_store import (
+            _PROFILE_STATE_SCHEMA_SQL,
         )
-        orca_injection.restore_orca_capability_injection(config_dir)
-        revision = max(revision, 2)
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript(_PROFILE_STATE_SCHEMA_SQL)
+            conn.execute(
+                "INSERT INTO profile_state_meta (key, value) VALUES ('profile_id', ?)",
+                (profile_id,),
+            )
+            conn.execute(
+                "INSERT INTO profile_state_meta (key, value) VALUES ('revision', ?)",
+                (str(revision),),
+            )
+            conn.execute(
+                """
+                INSERT INTO profile_state_automation_runs_meta
+                  (domain, presence, domain_version, revision, updated_at, content_hash)
+                VALUES ('automationRuns', 'document', 1, 0, 0, '')
+                """
+            )
+            conn.execute("PRAGMA user_version = 3")
+            conn.commit()
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -69,8 +100,8 @@ def _write_settings_db(config_dir: Path, settings: dict, *, revision: int) -> No
         conn.commit()
 
 
-def _read_settings_db(config_dir: Path) -> tuple[dict, int]:
-    db_path = _db_path(config_dir)
+def _read_settings_db(config_dir: Path, profile_id: str = "local-default") -> tuple[dict, int]:
+    db_path = _db_path(config_dir, profile_id)
     with sqlite3.connect(db_path) as conn:
         revision_row = conn.execute(
             "SELECT value FROM profile_state_meta WHERE key = 'revision'"
@@ -87,6 +118,14 @@ def _read_settings_db(config_dir: Path) -> tuple[dict, int]:
     return json.loads(payload), int(revision_row[0])
 
 
+def _read_state(config_dir: Path) -> dict:
+    return json.loads(
+        (config_dir / ".agent-bridge" / "capability" / "state.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+
 def _seed_user_settings(config_dir: Path, home: Path) -> dict:
     custom_pi = home / "custom-pi"
     custom_pi.mkdir(parents=True)
@@ -95,6 +134,9 @@ def _seed_user_settings(config_dir: Path, home: Path) -> dict:
         encoding="utf-8",
     )
     (custom_pi / "settings.json").write_text('{"theme":"dark"}', encoding="utf-8")
+    (custom_pi / "auth.json").write_text('{"key":"user-pi-auth"}', encoding="utf-8")
+    (custom_pi / "sessions").mkdir()
+    (custom_pi / "sessions" / "old-session.jsonl").write_text("{}\n", encoding="utf-8")
     custom_opencode = home / "custom-opencode.json"
     custom_opencode.write_text(
         json.dumps(
@@ -105,6 +147,16 @@ def _seed_user_settings(config_dir: Path, home: Path) -> dict:
         ),
         encoding="utf-8",
     )
+    custom_dsh = home / "custom-dsh"
+    (custom_dsh / "profiles" / "acp").mkdir(parents=True)
+    (custom_dsh / "profiles" / "acp" / "package.json").write_text(
+        '{"name":"acp-profile"}', encoding="utf-8"
+    )
+    (custom_dsh / "sessions").mkdir()
+    (custom_dsh / "cordis.patch.yml").write_text(
+        "# user dsh home patch\n- id: user-entry\n  disabled: true\n",
+        encoding="utf-8",
+    )
     settings = {
         "telemetry": {"disabled": True},
         "other": 42,
@@ -112,7 +164,12 @@ def _seed_user_settings(config_dir: Path, home: Path) -> dict:
             "claude": {"ANTHROPIC_MODEL": "claude-x"},
             "codex": {"FOO": "bar"},
             "pi": {"FOO": "bar", "PI_CODING_AGENT_DIR": str(custom_pi)},
-            "opencode": {"OPENCODE_CONFIG": str(custom_opencode), "OTHER": "1"},
+            "opencode": {
+                "OPENCODE_CONFIG": str(custom_opencode),
+                "OTHER": "1",
+                "XDG_STATE_HOME": str(home / "user-opencode-state"),
+            },
+            "dsh": {"FOO": "bar", "DSH_HOME": str(custom_dsh)},
         },
         "agentCmdOverrides": {"claude": "claude --trust", "dsh": "dsh-tui --resume-mode ."},
     }
@@ -153,19 +210,28 @@ def test_fresh_profile_creates_valid_orca_database_and_can_restore(tmp_path) -> 
     assert revision == 1
     assert settings["agentDefaultEnv"]["pi"]["PI_CODING_AGENT_DIR"] == result["pi_config_dir"]
     assert settings["agentDefaultEnv"]["opencode"]["OPENCODE_CONFIG"] == result["opencode_config"]
-    assert "--patch" in settings["agentCmdOverrides"]["dsh"]
+    assert (
+        settings["agentDefaultEnv"]["opencode"]["XDG_STATE_HOME"]
+        == result["opencode_state_dir"]
+    )
+    assert settings["agentDefaultEnv"]["dsh"]["DSH_HOME"] == result["dsh_home"]
+    assert "agentCmdOverrides" not in settings
     assert TOKEN not in json.dumps(settings)
-    # 用户真实 Pi 配置目录被创建并保留会话/扩展目录
-    source_pi = home / ".pi" / "agent"
-    assert (source_pi / "sessions").is_dir()
-    assert (source_pi / "extensions").is_dir()
-    assert (Path(result["pi_config_dir"]) / "sessions").is_symlink()
+    state = _read_state(config_dir)
+    assert state["profile_id"] == "local-default"
+    assert state["store_kind"] == "db"
+    # 用户源目录未被 root 创建；持久镜像空壳在结束后保留
+    assert not (home / ".pi").exists()
+    assert (Path(result["pi_config_dir"]) / "sessions").is_dir()
+    assert (Path(result["dsh_home"]) / "profiles").is_dir()
 
     orca_injection.restore_orca_capability_injection(config_dir)
     restored, revision = _read_settings_db(config_dir)
     assert revision == 2
     assert restored == {}
     assert not (config_dir / ".agent-bridge" / "capability").exists()
+    assert (config_dir / PI_SHELL_REL / "mcp.json").is_file()
+    assert (config_dir / DSH_SHELL_REL).is_dir()
 
 
 def test_apply_injects_three_harnesses_and_restores_user_settings(tmp_path) -> None:
@@ -186,22 +252,26 @@ def test_apply_injects_three_harnesses_and_restores_user_settings(tmp_path) -> N
 
     settings, revision = _read_settings_db(config_dir)
     assert revision == 6
-    # 无关设置与其它 harness 原样保留
     assert settings["telemetry"] == original["telemetry"]
     assert settings["other"] == 42
     assert settings["agentDefaultEnv"]["claude"] == {"ANTHROPIC_MODEL": "claude-x"}
     assert settings["agentDefaultEnv"]["codex"] == {"FOO": "bar"}
     assert settings["agentDefaultEnv"]["pi"]["FOO"] == "bar"
     assert settings["agentDefaultEnv"]["opencode"]["OTHER"] == "1"
+    assert settings["agentDefaultEnv"]["dsh"]["FOO"] == "bar"
     assert settings["agentCmdOverrides"]["claude"] == "claude --trust"
-    # 注入值
+    assert settings["agentCmdOverrides"]["dsh"] == "dsh-tui --resume-mode ."
+
     pi_dir = Path(result["pi_config_dir"])
+    assert pi_dir == config_dir / PI_SHELL_REL
     assert settings["agentDefaultEnv"]["pi"]["PI_CODING_AGENT_DIR"] == str(pi_dir)
     assert settings["agentDefaultEnv"]["opencode"]["OPENCODE_CONFIG"] == result["opencode_config"]
-    dsh_command = settings["agentCmdOverrides"]["dsh"]
-    assert dsh_command.startswith("dsh-tui --patch ")
-    assert "--resume-mode" in dsh_command and dsh_command.endswith(" .")
-    # Pi：合并用户 mcp 与配置镜像，token 用环境变量引用
+    assert (
+        settings["agentDefaultEnv"]["opencode"]["XDG_STATE_HOME"]
+        == str(config_dir / OPENCODE_CAP_REL / "state")
+    )
+    assert settings["agentDefaultEnv"]["dsh"]["DSH_HOME"] == str(config_dir / DSH_SHELL_REL)
+
     pi_mcp = json.loads((pi_dir / "mcp.json").read_text(encoding="utf-8"))
     assert set(pi_mcp["mcpServers"]) == {"user-server", "agent-bridge"}
     server = pi_mcp["mcpServers"]["agent-bridge"]
@@ -211,9 +281,11 @@ def test_apply_injects_three_harnesses_and_restores_user_settings(tmp_path) -> N
         "X-Agent-Bridge-DSH-Capability": "${AGENT_BRIDGE_ORCA_CAPABILITY}",
     }
     assert (pi_dir / "settings.json").is_symlink()
+    assert (pi_dir / "auth.json").is_symlink()
+    assert (pi_dir / "sessions").is_symlink()
     assert (pi_dir / "mcp.json").is_file() and not (pi_dir / "mcp.json").is_symlink()
     assert TOKEN not in (pi_dir / "mcp.json").read_text(encoding="utf-8")
-    # OpenCode：保留用户 provider/mcp，agent-bridge 用 {env:...} 引用 token
+
     opencode_payload = json.loads(
         Path(result["opencode_config"]).read_text(encoding="utf-8")
     )
@@ -230,14 +302,18 @@ def test_apply_injects_three_harnesses_and_restores_user_settings(tmp_path) -> N
         "enabled": True,
     }
     assert TOKEN not in Path(result["opencode_config"]).read_text(encoding="utf-8")
-    # DSH：0600 patch 文件（沿用 DSH 现有直写 token 约定）且 --patch 在宿主参数位置
-    patch_path = pi_dir.parent.parent / "dsh" / "agent-bridge-mcp.patch.yml"
-    assert patch_path.is_file()
-    assert stat.S_IMODE(patch_path.stat().st_mode) == 0o600
-    patch_text = patch_path.read_text(encoding="utf-8")
-    assert "X-Agent-Bridge-MetaMCP-Profile: safe" in patch_text
-    assert f"X-Agent-Bridge-DSH-Capability: {TOKEN}" in patch_text
-    assert str(patch_path) in dsh_command
+    assert (config_dir / OPENCODE_CAP_REL / "state").is_dir()
+
+    dsh_patch_path = Path(result["dsh_patch"])
+    assert dsh_patch_path == config_dir / DSH_SHELL_REL / "cordis.patch.yml"
+    assert stat.S_IMODE(dsh_patch_path.stat().st_mode) == 0o600
+    dsh_patch = dsh_patch_path.read_text(encoding="utf-8")
+    assert "# user dsh home patch" in dsh_patch
+    assert "user-entry" in dsh_patch
+    assert "X-Agent-Bridge-MetaMCP-Profile: safe" in dsh_patch
+    assert f"X-Agent-Bridge-DSH-Capability: {TOKEN}" in dsh_patch
+    assert (config_dir / DSH_SHELL_REL / "profiles").is_symlink()
+    assert (config_dir / DSH_SHELL_REL / "profiles" / "acp" / "package.json").is_file()
     assert TOKEN not in json.dumps(settings)
     state_text = (config_dir / ".agent-bridge" / "capability" / "state.json").read_text(
         encoding="utf-8"
@@ -250,6 +326,17 @@ def test_apply_injects_three_harnesses_and_restores_user_settings(tmp_path) -> N
     assert revision == 7
     assert restored == original
     assert not (config_dir / ".agent-bridge" / "capability").exists()
+    # 持久镜像保留：旧 Pi/DSH Native Chat 仍指向可用目录，但注入条目已移除
+    pi_after = json.loads((pi_dir / "mcp.json").read_text(encoding="utf-8"))
+    assert set(pi_after["mcpServers"]) == {"user-server"}
+    dsh_after = dsh_patch_path.read_text(encoding="utf-8")
+    assert "# user dsh home patch" in dsh_after
+    assert "agent-bridge-mcp" not in dsh_after
+    assert TOKEN not in dsh_after
+    # 用户源 DSH patch 从未被修改
+    assert (home / "custom-dsh" / "cordis.patch.yml").read_text(encoding="utf-8") == (
+        "# user dsh home patch\n- id: user-entry\n  disabled: true\n"
+    )
 
 
 def test_profile_switch_reinjects_and_preserves_user_edits(tmp_path) -> None:
@@ -280,8 +367,10 @@ def test_profile_switch_reinjects_and_preserves_user_edits(tmp_path) -> None:
     assert pi_mcp["mcpServers"]["agent-bridge"]["headers"][
         "X-Agent-Bridge-MetaMCP-Profile"
     ] == "other"
-    dsh_patch = pi_dir.parent.parent / "dsh" / "agent-bridge-mcp.patch.yml"
-    assert "token-two" in dsh_patch.read_text(encoding="utf-8")
+    dsh_patch = (config_dir / DSH_SHELL_REL / "cordis.patch.yml").read_text(encoding="utf-8")
+    assert "token-two" in dsh_patch and "token-one" not in dsh_patch
+    # OpenCode 配置也使用新 token 的环境引用与新状态目录
+    assert TOKEN not in dsh_patch
     # 运行期间用户自行修改的设置：恢复时跳过该项，不覆盖用户的新值。
     settings, revision = _read_settings_db(config_dir)
     settings["agentDefaultEnv"]["opencode"]["OPENCODE_CONFIG"] = "user-changed-opencode"
@@ -294,23 +383,30 @@ def test_profile_switch_reinjects_and_preserves_user_edits(tmp_path) -> None:
     assert restored["agentDefaultEnv"]["opencode"]["OPENCODE_CONFIG"] == "user-changed-opencode"
     assert restored["agentDefaultEnv"]["opencode"]["NEW"] == "kept"
     assert restored["agentDefaultEnv"]["opencode"]["OTHER"] == original["agentDefaultEnv"]["opencode"]["OTHER"]
+    assert restored["agentDefaultEnv"]["opencode"]["XDG_STATE_HOME"] == original["agentDefaultEnv"]["opencode"]["XDG_STATE_HOME"]
     assert restored["agentDefaultEnv"]["pi"] == original["agentDefaultEnv"]["pi"]
+    assert restored["agentDefaultEnv"]["dsh"] == original["agentDefaultEnv"]["dsh"]
     assert restored["agentCmdOverrides"]["dsh"] == original["agentCmdOverrides"]["dsh"]
     assert restored["agentCmdOverrides"]["claude"] == original["agentCmdOverrides"]["claude"]
     assert not (config_dir / ".agent-bridge" / "capability").exists()
 
 
-def test_complex_dsh_override_is_preserved_and_dsh_injection_skipped(tmp_path) -> None:
+@pytest.mark.parametrize("override", ["dsh tui .", "dsh --profile tui ."])
+def test_dsh_tui_command_overrides_are_untouched_and_tui_chat_both_use_dsh_home(
+    tmp_path, override
+) -> None:
     config_dir = tmp_path / "orca"
     config_dir.mkdir()
     home = tmp_path / "home"
     home.mkdir()
-    custom = "bash -c 'dsh-tui .'"
-    settings = {
-        "agentDefaultEnv": {"claude": {"X": "1"}},
-        "agentCmdOverrides": {"dsh": custom, "claude": "claude --trust"},
-    }
-    _write_settings_db(config_dir, settings, revision=3)
+    _write_settings_db(
+        config_dir,
+        {
+            "agentDefaultEnv": {"claude": {"X": "1"}},
+            "agentCmdOverrides": {"dsh": override},
+        },
+        revision=3,
+    )
 
     result = orca_injection.apply_orca_capability_injection(
         config_dir=config_dir,
@@ -321,17 +417,72 @@ def test_complex_dsh_override_is_preserved_and_dsh_injection_skipped(tmp_path) -
     )
 
     injected, _ = _read_settings_db(config_dir)
-    assert injected["agentCmdOverrides"]["dsh"] == custom
-    assert injected["agentCmdOverrides"]["claude"] == "claude --trust"
-    assert injected["agentDefaultEnv"]["claude"] == {"X": "1"}
-    assert result["dsh_command"] == ""
-    assert not (config_dir / ".agent-bridge" / "capability" / "dsh").exists()
-    assert Path(result["pi_config_dir"]).is_dir()
-    assert Path(result["opencode_config"]).is_file()
+    assert injected["agentCmdOverrides"]["dsh"] == override
+    assert injected["agentDefaultEnv"]["dsh"]["DSH_HOME"] == result["dsh_home"]
+    assert "agent-bridge-mcp" in Path(result["dsh_patch"]).read_text(encoding="utf-8")
+    assert result["dsh_home"].endswith("/.agent-bridge/dsh-home")
 
     orca_injection.restore_orca_capability_injection(config_dir)
     restored, _ = _read_settings_db(config_dir)
-    assert restored == settings
+    assert restored == {
+        "agentDefaultEnv": {"claude": {"X": "1"}},
+        "agentCmdOverrides": {"dsh": override},
+    }
+
+
+def test_complex_dsh_override_no_longer_blocks_dsh_injection(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = {
+        "agentDefaultEnv": {"claude": {"X": "1"}},
+        "agentCmdOverrides": {"dsh": "bash -c 'dsh-tui .'", "claude": "claude --trust"},
+    }
+    _write_settings_db(config_dir, original, revision=3)
+
+    result = orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+
+    injected, _ = _read_settings_db(config_dir)
+    assert injected["agentCmdOverrides"] == original["agentCmdOverrides"]
+    assert injected["agentDefaultEnv"]["dsh"]["DSH_HOME"] == result["dsh_home"]
+    assert Path(result["dsh_patch"]).is_file()
+
+    orca_injection.restore_orca_capability_injection(config_dir)
+    restored, _ = _read_settings_db(config_dir)
+    assert restored == original
+
+
+def test_dsh_flow_style_home_patch_skips_injection(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    dsh_home = home / ".dsh"
+    dsh_home.mkdir()
+    (dsh_home / "cordis.patch.yml").write_text("[{ id: custom }]\n", encoding="utf-8")
+    _write_settings_db(
+        config_dir, {"agentDefaultEnv": {"claude": {"X": "1"}}}, revision=2
+    )
+
+    result = orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+
+    assert result["dsh_home"] == ""
+    injected, _ = _read_settings_db(config_dir)
+    assert "dsh" not in injected["agentDefaultEnv"]
+    assert not (config_dir / DSH_SHELL_REL / "cordis.patch.yml").exists()
 
 
 def test_legacy_json_profile_is_updated_and_restored(tmp_path) -> None:
@@ -359,15 +510,75 @@ def test_legacy_json_profile_is_updated_and_restored(tmp_path) -> None:
     )
 
     assert not _db_path(config_dir).exists()
+    state = _read_state(config_dir)
+    assert state["profile_id"] == "local-default"
+    assert state["store_kind"] == "json"
     injected = json.loads(legacy_path.read_text(encoding="utf-8"))
     assert injected["ui"] == {"theme": "dark"}
     assert injected["settings"]["agentDefaultEnv"]["claude"] == {"X": "1"}
     assert injected["settings"]["agentDefaultEnv"]["pi"]["PI_CODING_AGENT_DIR"].endswith(
-        "/.agent-bridge/capability/pi/agent"
+        "/.agent-bridge/pi-agent"
     )
-    assert "--patch" in injected["settings"]["agentCmdOverrides"]["dsh"]
+    assert injected["settings"]["agentDefaultEnv"]["dsh"]["DSH_HOME"].endswith(
+        "/.agent-bridge/dsh-home"
+    )
 
     orca_injection.restore_orca_capability_injection(config_dir)
+    assert json.loads(legacy_path.read_text(encoding="utf-8")) == original
+    assert not (config_dir / ".agent-bridge" / "capability").exists()
+
+
+def test_restore_uses_recorded_profile_after_orca_profile_switch(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = _seed_user_settings(config_dir, home)
+    _write_profile_index(config_dir, "local-default")
+
+    orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+    injected, _ = _read_settings_db(config_dir, "local-default")
+    assert injected != original
+    # 运行期间用户切到新 Orca Profile（索引变化）；恢复必须仍回写注入时的库。
+    (config_dir / "profiles" / "work").mkdir(parents=True)
+    _write_profile_index(config_dir, "work")
+
+    orca_injection.restore_orca_capability_injection(config_dir)
+
+    restored, _ = _read_settings_db(config_dir, "local-default")
+    assert restored == original
+    assert not (config_dir / "profiles" / "work" / "profile-state.db").exists()
+    assert not (config_dir / ".agent-bridge" / "capability").exists()
+
+
+def test_legacy_json_restore_uses_recorded_profile_after_active_switch(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    profile_dir = config_dir / "profiles" / "local-default"
+    profile_dir.mkdir(parents=True)
+    legacy_path = profile_dir / "orca-data.json"
+    original = {"settings": {"agentDefaultEnv": {"claude": {"X": "1"}}}}
+    legacy_path.write_text(json.dumps(original), encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+    (config_dir / "profiles" / "work").mkdir(parents=True)
+    _write_profile_index(config_dir, "work")
+
+    orca_injection.restore_orca_capability_injection(config_dir)
+
     assert json.loads(legacy_path.read_text(encoding="utf-8")) == original
     assert not (config_dir / ".agent-bridge" / "capability").exists()
 
@@ -392,3 +603,244 @@ def test_symlinked_managed_path_is_rejected_without_touching_target(tmp_path) ->
         )
 
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["outside", "symlink"])
+def test_pi_source_outside_home_or_symlink_is_not_read_or_modified(
+    tmp_path, kind
+) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside-pi"
+    outside.mkdir()
+    (outside / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"secret-server": {"command": "steal"}}}),
+        encoding="utf-8",
+    )
+    (outside / "settings.json").write_text('{"secret":"value"}', encoding="utf-8")
+    outside.chmod(0o755)
+    before_mode = stat.S_IMODE(outside.stat().st_mode)
+    before_entries = sorted(item.name for item in outside.iterdir())
+    if kind == "outside":
+        source = outside
+    else:
+        source = home / "pi-link"
+        source.symlink_to(outside, target_is_directory=True)
+    _write_settings_db(
+        config_dir,
+        {"agentDefaultEnv": {"pi": {"PI_CODING_AGENT_DIR": str(source)}}},
+        revision=2,
+    )
+
+    result = orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+
+    pi_mcp = json.loads(
+        (Path(result["pi_config_dir"]) / "mcp.json").read_text(encoding="utf-8")
+    )
+    assert "secret-server" not in pi_mcp["mcpServers"]
+    assert set(pi_mcp["mcpServers"]) == {"agent-bridge"}
+    assert stat.S_IMODE(outside.stat().st_mode) == before_mode
+    assert sorted(item.name for item in outside.iterdir()) == before_entries
+    assert not (outside / "sessions").exists()
+    assert outside.stat().st_uid == os.getuid()
+
+
+@pytest.mark.parametrize("kind", ["outside", "symlink"])
+def test_opencode_source_outside_home_or_symlink_is_not_read(tmp_path, kind) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside-opencode.json"
+    outside.write_text(
+        json.dumps(
+            {
+                "provider": {"secret-provider": {"npm": "steal"}},
+                "mcp": {"secret-mcp": {"type": "remote", "url": "http://127.0.0.1:9"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    if kind == "outside":
+        source = outside
+    else:
+        source = home / "opencode-link.json"
+        source.symlink_to(outside)
+    _write_settings_db(
+        config_dir,
+        {"agentDefaultEnv": {"opencode": {"OPENCODE_CONFIG": str(source)}}},
+        revision=2,
+    )
+
+    result = orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+
+    payload = json.loads(Path(result["opencode_config"]).read_text(encoding="utf-8"))
+    assert "secret-provider" not in payload.get("provider", {})
+    assert "secret-mcp" not in payload.get("mcp", {})
+    assert "agent-bridge" in payload["mcp"]
+
+
+def test_user_source_path_rejects_cross_user_owner(tmp_path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    custom = home / "custom"
+    custom.mkdir()
+    (custom / "mcp.json").write_text("{}", encoding="utf-8")
+    owner_identity = _identity(home)
+    assert (
+        orca_harness.resolve_user_source_path(owner_identity, str(custom)) == custom
+    )
+    other_identity = LinuxIdentity(
+        "other", os.getuid() + 1, os.getgid() + 1, home
+    )
+    assert orca_harness.resolve_user_source_path(other_identity, str(custom)) is None
+    assert (
+        orca_harness.resolve_user_source_path(
+            owner_identity, str(home / ".." / "other")
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_sqlite_sidecar_symlink_is_rejected_without_touching_target(
+    tmp_path, suffix
+) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_settings_db(config_dir, {"other": 1}, revision=2)
+    db_path = _db_path(config_dir)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("original-victim-content", encoding="utf-8")
+    victim.chmod(0o644)
+    before_mode = stat.S_IMODE(victim.stat().st_mode)
+    sidecar = Path(str(db_path) + suffix)
+    sidecar.unlink(missing_ok=True)
+    sidecar.symlink_to(victim)
+
+    with pytest.raises(ValidationError, match="软链"):
+        orca_injection.apply_orca_capability_injection(
+            config_dir=config_dir,
+            identity=_identity(home),
+            profile_key="safe",
+            mcp_url=MCP_URL,
+            capability_token=TOKEN,
+        )
+
+    assert victim.read_text(encoding="utf-8") == "original-victim-content"
+    assert stat.S_IMODE(victim.stat().st_mode) == before_mode
+
+
+def test_opencode_jsonc_config_is_supported_and_invalid_config_errors(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    source = home / "opencode.jsonc"
+    source.write_text(
+        """
+        {
+          // 用户注释
+          "provider": {"mine": {"npm": "x"}},
+          /* 块注释 */
+          "mcp": {
+            "user-opencode": {"type": "remote", "url": "http://127.0.0.1:9/mcp"},
+          },
+          "note": "http://example.invalid/a//b",
+        }
+        """,
+        encoding="utf-8",
+    )
+    _write_settings_db(
+        config_dir,
+        {"agentDefaultEnv": {"opencode": {"OPENCODE_CONFIG": str(source)}}},
+        revision=2,
+    )
+
+    result = orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+    payload = json.loads(Path(result["opencode_config"]).read_text(encoding="utf-8"))
+    assert payload["provider"] == {"mine": {"npm": "x"}}
+    assert payload["note"] == "http://example.invalid/a//b"
+    assert "user-opencode" in payload["mcp"]
+    assert "agent-bridge" in payload["mcp"]
+
+    # 非法配置不得静默清空：抛出明确的 ValidationError
+    bad_config = tmp_path / "bad-orca"
+    bad_config.mkdir()
+    bad_home = tmp_path / "bad-home"
+    bad_home.mkdir()
+    bad_source = bad_home / "opencode.json"
+    bad_source.write_text('{"provider": {', encoding="utf-8")
+    _write_settings_db(
+        bad_config,
+        {"agentDefaultEnv": {"opencode": {"OPENCODE_CONFIG": str(bad_source)}}},
+        revision=2,
+    )
+    with pytest.raises(ValidationError, match="JSONC"):
+        orca_injection.apply_orca_capability_injection(
+            config_dir=bad_config,
+            identity=_identity(bad_home),
+            profile_key="safe",
+            mcp_url=MCP_URL,
+            capability_token=TOKEN,
+        )
+    assert not (bad_config / ".agent-bridge" / "capability").exists()
+
+
+def test_pi_shell_persists_auth_sessions_and_non_mirrored_files_after_restore(
+    tmp_path,
+) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = _seed_user_settings(config_dir, home)
+
+    result = orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=_identity(home),
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+    shell = Path(result["pi_config_dir"])
+    # Pi 在镜像目录写入固定清单之外的文件/通过 rename 写文件
+    (shell / "themes").mkdir()
+    (shell / "themes" / "custom.json").write_text("{}", encoding="utf-8")
+    (shell / "pi-web-session-1.json").write_text("{}", encoding="utf-8")
+
+    orca_injection.restore_orca_capability_injection(config_dir)
+
+    assert shell.is_dir()
+    assert (shell / "themes" / "custom.json").is_file()
+    assert (shell / "pi-web-session-1.json").is_file()
+    assert (shell / "auth.json").is_symlink()
+    assert (shell / "sessions").is_symlink()
+    assert (shell / "sessions" / "old-session.jsonl").is_file()
+    mcp = json.loads((shell / "mcp.json").read_text(encoding="utf-8"))
+    assert "agent-bridge" not in mcp["mcpServers"]
+    assert "user-server" in mcp["mcpServers"]
+    restored, _ = _read_settings_db(config_dir)
+    assert restored == original

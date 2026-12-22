@@ -447,18 +447,31 @@ dshbot 仅提供 Web 工作台，不注册网页终端。
   日志摘要中。静态资源与 WebSocket 均复用站内代理，浏览器地址栏不暴露 Orca 动态
   端口；所有工作台 WebSocket（含 Orca 前缀路由）强制同源 Origin 校验。
 - **能力平面注入**：Orca 与 DSH/Pi 一样在入口页选择能力平面，进入或切换 Profile
-  会按需重启 Orca。Agent Bridge 在 Orca 停止时把托管设置写入其
-  `profile-state.db`（保留用户已有 Orca 设置），只配置 `pi`、`dsh`、`opencode`
-  三个 harness：
-  - Pi：隔离配置目录（软链镜像用户真实 Pi 配置、会话与扩展）并合并
+  会按需重启 Orca。Agent Bridge 在 Orca 停止时按修订号/哈希语义写入
+  `profile-state.db`（遗留 `orca-data.json` 写 JSON；保留用户已有 Orca 设置），
+  只托管 `pi`、`dsh`、`opencode` 三个 harness 的环境键，并在状态文件中记录注入时
+  的 `profile_id` 与 `store_kind`，恢复时精确回写原 Profile（不受运行期间切换
+  Orca active profile 影响）：
+  - Pi：`PI_CODING_AGENT_DIR` 指向持久镜像目录
+    `<ORCA_DATA>/.agent-bridge/pi-agent`，镜像用户真实 Pi 配置/会话/扩展并合并
     `mcp.json` 的 `agent-bridge` server；
-  - DSH：托管 `--patch` 覆盖文件（0600），并在 `agentCmdOverrides.dsh` 中把
-    `--patch` 插到宿主参数位置（复杂 shell 覆盖保持原样并跳过 DSH 注入）；
-  - OpenCode：通过 `OPENCODE_CONFIG` 追加合并后的配置（保留用户 provider/MCP，
-    不与 Orca 管理的 `OPENCODE_CONFIG_DIR` 冲突）。
+  - DSH：`agentDefaultEnv.dsh.DSH_HOME` 与 Orca 进程环境 `DSH_HOME` 指向持久镜像
+    目录 `<ORCA_DATA>/.agent-bridge/dsh-home`，在 `cordis.patch.yml` 追加 0600
+    托管 MCP 行；DSH TUI 与 Orca DSH Native Chat（ACP）都加载该 home patch，
+    不再改写用户的 `agentCmdOverrides.dsh`；启用能力平面前已创建的 DSH Native Chat
+    会保留原 `DSH_HOME` 路径而不会自动注入，新建会话生效；
+  - OpenCode：`OPENCODE_CONFIG` 指向合并后的托管配置（支持用户 `.jsonc` 注释/
+    尾逗号，非法配置明确报错而不是静默清空），同时把 `XDG_STATE_HOME` 隔离到本次
+    runtime 的 capability 目录，避免 OpenCode 2.x 后台服务在同组共享 Linux HOME
+    下复用他人服务。
   capability token 由 Orca 进程环境 `AGENT_BRIDGE_ORCA_CAPABILITY` 传给子进程，
-  不写入设置库或 Pi/OpenCode 配置。停止、回收或清空能力平面时恢复原设置并删除
-  托管目录；其他 harness 设置不受影响。模型接入仍沿用 Orca 自身配置。
+  不写入设置库或 Pi/OpenCode 配置。停止、回收或清空能力平面时恢复原设置、移除
+  Pi/DSH 镜像中的注入条目并保留镜像空壳，使 Orca 固化在 Native Chat 会话记录中的
+  配置目录仍可用；OpenCode 隔离状态目录随能力平面清理。进程未确认退出时不会
+  回写设置库。用户配置源路径必须逐段无软链、位于所属 Linux 用户 home 内且归属该
+  用户，绝不对用户源目录执行 root chmod/chown；SQLite 主库与 `-wal`/`-shm`/
+  `-journal` 均拒绝软链并以 `O_NOFOLLOW` 文件描述符收紧权限。模型接入仍沿用
+  Orca 自身配置。
 - **仅 Web**：Orca 不注册 `TERMINAL_ADAPTERS`，终端模式请求返回明确校验错误。
 - **配对链接复用边界**：Orca 每次启动打印的配对链接在 runtime 存活期间可重复用于
   多个浏览器（`orca pair --rotate` 才替换未使用 offer，已配对客户端保持访问），

@@ -202,6 +202,19 @@ class PopenDshLauncher:
                 start_new_session=True,
                 **demotion,
             )
+        except FileNotFoundError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(
+                f"可执行文件不存在：{executable}；请检查启动命令配置或先安装对应程序"
+            ) from exc
+        except PermissionError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(f"可执行文件无执行权限：{executable}") from exc
+        except OSError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(
+                f"无法启动可执行文件：{executable}（{exc.strerror or exc}）"
+            ) from exc
         finally:
             log_file.close()
         logger.info(

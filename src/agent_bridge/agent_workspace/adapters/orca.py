@@ -24,9 +24,10 @@ Web 客户端（``out/renderer`` 里的 ``web-index.html`` 与 ``assets/``），
   （``ws(s)://<bridge>/<prefix>/ws``）后再跳转到 ``web-index.html#pairing=...``；
   token 不经过 API 响应，也不进入上游日志之外的持久化状态（仅 0600 状态文件）。
 - **能力平面**：启动前由 :mod:`agent_bridge.agent_workspace.orca_injection`
-  在 Orca 停止时修改其 ``profile-state.db`` / ``orca-data.json`` 设置，把 Profile
-  MCP 注入 Orca 启动的 pi/dsh/opencode；capability 经进程环境
-  ``AGENT_BRIDGE_ORCA_CAPABILITY`` 传给子进程，停止/切换时恢复用户原设置。
+  修改 Orca 的 ``profile-state.db`` / ``orca-data.json`` 设置，把 Profile MCP
+  注入 Orca 启动的 pi/dsh/opencode（DSH 同时经进程环境 ``DSH_HOME`` 隔离 home
+  patch）；capability 经进程环境 ``AGENT_BRIDGE_ORCA_CAPABILITY`` 传给子进程，
+  确认进程退出后恢复用户原设置并保留 Pi/DSH 持久镜像空壳。
 """
 
 from __future__ import annotations
@@ -360,7 +361,7 @@ class OrcaWorkspaceAdapter:
         capability = workspace.capability if workspace is not None else None
         profile_key = str(workspace.profile_key or "") if workspace is not None else ""
         if capability is not None and profile_key:
-            orca_injection.apply_orca_capability_injection(
+            injected = orca_injection.apply_orca_capability_injection(
                 config_dir=config_dir,
                 identity=identity,
                 profile_key=profile_key,
@@ -369,6 +370,13 @@ class OrcaWorkspaceAdapter:
             )
             # cap 只经 Orca 进程环境传给由其启动的 pi/dsh/opencode，不写进设置库。
             env[orca_injection.ORCA_CAPABILITY_ENV] = capability.token
+            # Orca 的 DSH hook 服务读取 process.env.DSH_HOME；与设置里的
+            # agentDefaultEnv.dsh.DSH_HOME 指向同一持久镜像目录，使 TUI 与
+            # Native Chat/ACP 都加载托管 cordis.patch.yml，同时 Orca hooks 也落
+            # 在该隔离目录而不是用户真实 ~/.dsh。
+            dsh_home = str(injected.get("dsh_home") or "").strip()
+            if dsh_home:
+                env["DSH_HOME"] = dsh_home
         else:
             # 未选能力平面或缺少 capability：恢复用户设置并清理上一次注入文件。
             orca_injection.restore_orca_capability_injection(
@@ -409,12 +417,53 @@ class OrcaWorkspaceAdapter:
         # 平台 Cookie 与统计 Cookie 一律不透传。
         return None
 
-    def on_stopped(self, state: dict[str, Any], *, scope: str, runtime_key: str) -> None:
+    def _process_still_alive(
+        self, state: dict[str, Any], *, scope: str, runtime_key: str
+    ) -> bool:
+        """确认 Orca 主进程与带标记进程都已退出；未退出时不得改写设置库。"""
+        pid = int(state.get("pid") or 0)
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                return True
+            except OSError:
+                pass
+            else:
+                if not process_tree.process_is_zombie(pid):
+                    return True
+        mark = process_tree.runtime_mark_value(scope, runtime_key)
+        try:
+            return bool(
+                process_tree.marked_pids(mark, mark_env=self.mark_env)
+            )
+        except Exception:
+            logger.warning(
+                "Orca 进程标记检查失败 runtime=%s，按存活处理", runtime_key
+            )
+            return True
+
+    def on_stopped(
+        self, state: dict[str, Any], *, scope: str, runtime_key: str
+    ) -> bool:
         config_dir = str(state.get("config_dir") or "").strip()
         if not config_dir:
-            return
+            return True
+        if self._process_still_alive(state, scope=scope, runtime_key=runtime_key):
+            logger.warning(
+                "Orca Runtime 进程尚未确认退出，跳过能力平面注入恢复 "
+                "config_dir=%s scope=%s runtime=%s pid=%s",
+                config_dir,
+                scope,
+                runtime_key,
+                state.get("pid"),
+            )
+            return False
         try:
             orca_injection.restore_orca_capability_injection(Path(config_dir))
+            return True
         except Exception:
             logger.warning(
                 "Orca 能力平面注入恢复失败 config_dir=%s scope=%s runtime=%s",
@@ -423,6 +472,7 @@ class OrcaWorkspaceAdapter:
                 runtime_key,
                 exc_info=True,
             )
+            return False
 
     def on_recovered(self, state: dict[str, Any], *, scope: str, runtime_key: str) -> None:
         return None
