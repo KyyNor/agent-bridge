@@ -233,10 +233,10 @@ function backToList() {
           </label>
           <label class="space-y-2 text-sm">
             <span>API Key <span class="text-muted-foreground">（可选）</span></span>
-            <Input v-model="form.api_key" type="password" placeholder="留空时与 URL 一起使用公共模型配置" class="font-mono text-xs" />
+            <Input v-model="form.api_key" type="password" placeholder="留空时与 URL 一起使用公共模型连接" class="font-mono text-xs" />
           </label>
         </div>
-        <p class="-mt-2 text-xs text-muted-foreground">URL 和 API Key 同时留空时，默认使用「系统管理 → 公共模型配置」中的全量探测关键词模型连接；API Key 不会保存到评估记录。</p>
+        <p class="-mt-2 text-xs text-muted-foreground">URL 和 API Key 同时留空时，默认使用「系统设置 › 模型与接入 › 公共模型连接」中的全量探测关键词模型连接；API Key 不会保存到评估记录。</p>
         <div class="flex flex-wrap items-end gap-3">
           <label class="min-w-72 flex-1 space-y-2 text-sm">
             <span>待评估模型</span>

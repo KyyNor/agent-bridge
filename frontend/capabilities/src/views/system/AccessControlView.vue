@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Plus, RefreshCw, Users } from '@lucide/vue'
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from '../../api/client'
 import type { AccessActorContext, AccessGroup, AccessUser } from '../../api/types'
 import { Badge } from '../../components/ui/badge'
@@ -14,6 +14,7 @@ import { alert } from '../../composables/useConfirm'
 import AccessGroupManagementView from './AccessGroupManagementView.vue'
 
 const props = defineProps<{ routeKey: string }>()
+const route = useRoute()
 const router = useRouter()
 const context = ref<AccessActorContext | null>(null)
 const users = ref<AccessUser[]>([])
@@ -29,7 +30,7 @@ const editingGroupKey = ref('')
 const membershipSaving = ref(false)
 
 const UNASSIGNED_GROUP = '__unassigned__'
-const showingGroups = computed(() => props.routeKey === 'groups')
+const showingGroups = computed(() => props.routeKey === 'groups' || props.routeKey.startsWith('groups?') || route.query.tab === 'groups')
 const filteredUsers = computed(() => {
   const query = userSearch.value.trim().toLowerCase()
   if (!query) return users.value
@@ -108,11 +109,11 @@ async function saveMembership(user: AccessUser) {
 }
 
 function openGroupManagement() {
-  void router.push('/access-control/groups')
+  void router.push('/settings/users/groups')
 }
 
 function returnToUsers() {
-  void router.push('/access-control')
+  void router.push('/settings/users')
 }
 
 onMounted(load)
@@ -124,7 +125,7 @@ watch(() => props.routeKey, routeKey => {
 <template>
   <AccessGroupManagementView v-if="showingGroups" @back="returnToUsers" />
 
-  <div v-else class="space-y-5">
+  <div v-else id="users" class="scroll-mt-4 space-y-5">
     <Teleport to="#ph-actions" defer>
       <Button variant="outline" size="lg" :disabled="loading" @click="load"><RefreshCw :size="14" />刷新</Button>
       <Button v-if="context?.is_maintenance_admin" variant="outline" size="lg" @click="openGroupManagement">维护小组</Button>
@@ -146,13 +147,13 @@ watch(() => props.routeKey, routeKey => {
               </div>
             </div>
           </div>
-          <Badge v-if="context?.is_maintenance_admin" variant="secondary">映射维护员</Badge>
+          <Badge v-if="context?.is_maintenance_admin" variant="secondary">维护管理员</Badge>
           <Badge v-else variant="outline">普通成员</Badge>
         </CardContent>
       </Card>
 
       <div v-if="!context?.is_maintenance_admin" class="rounded-lg border border-border bg-card p-6 text-sm text-muted-foreground">
-        你可以查看自己的小组归属。用户、小组和归属关系由系统维护员统一管理。
+        你可以查看自己的小组归属。用户、小组和归属关系由维护管理员统一管理。
       </div>
 
       <Card v-else>

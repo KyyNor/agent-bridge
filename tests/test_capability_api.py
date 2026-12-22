@@ -772,15 +772,17 @@ def test_frontend_knowledge_navigation_groups_document_code_and_config() -> None
     assert "label: '资源管理'" not in source
     assert "key: 'knowledge', label: '文档知识'" in source
     assert "key: 'code-repos', label: '代码知识'" in source
-    assert "key: 'system-config', label: '系统管理'" in source
-    assert "KnowledgeProcessingConfigView" in router
+    assert "key: 'profiles', label: '能力平面'" in source
+    assert "key: 'settings', label: '系统设置'" in source
+    assert "SettingsLayout" in router
     assert "CodeRepoView" in router
-    assert "path: '/system-config'" in router
+    assert "path: '/settings'" in router
+    assert "path: '/system-config', redirect:" in router
     assert "path: '/code-repos/:routeKey" in router
     assert "BuiltinsView" not in router
     assert "path: '/builtins'" not in router
     assert source.count("label: '知识管理'") == 1
-    assert source.index("label: '调用观测'") < source.index("label: '系统管理'")
+    assert source.index("label: '调用观测'") < source.index("label: '系统设置'")
 
 
 def test_frontend_knowledge_copy_uses_document_and_code_knowledge_names() -> None:
@@ -817,27 +819,32 @@ def test_frontend_codegraph_detail_uses_single_query_panel() -> None:
     assert "searchInRepo('callers')" not in source
 
 
-def test_frontend_knowledge_processing_config_page_has_sync_config() -> None:
-    source = Path("frontend/capabilities/src/views/knowledge/KnowledgeProcessingConfigView.vue").read_text(encoding="utf-8")
+def test_frontend_settings_views_cover_sync_config_fields() -> None:
+    schedules = Path("frontend/capabilities/src/views/settings/SchedulesSettingsView.vue").read_text(encoding="utf-8")
+    retention = Path("frontend/capabilities/src/views/settings/RetentionSettingsView.vue").read_text(encoding="utf-8")
+    gateway = Path("frontend/capabilities/src/views/settings/GatewaySettingsView.vue").read_text(encoding="utf-8")
+    knowledge = Path("frontend/capabilities/src/views/settings/KnowledgeSettingsView.vue").read_text(encoding="utf-8")
+    scheduler_panel = Path("frontend/capabilities/src/components/settings/SchedulerStatusPanel.vue").read_text(encoding="utf-8")
 
-    assert "定时任务管理" in source
-    assert "code_sync_cron" in source
-    assert "retention_detail_days" in source
-    assert "retention_history_days" in source
-    assert "retention_cleanup_time" in source
-    assert "详情保留" in source
-    assert "历史保留" in source
-    assert "每日清理时间" in source
-    assert "mcp_timeout_seconds" in source
-    assert "MCP 超时" in source
-    assert "doc_sync_cron" in source
-    assert "workflow_start_time" in source
-    assert "workflow_stop_time" in source
-    assert "知识同步" in source
-    assert "工作流调度" in source
-    assert "最近进度" in source
-    assert "当前执行" in source
-    assert "grid-cols-[12rem_minmax(0,10rem)_1fr]" in source
+    assert "code_sync_cron" in schedules
+    assert "understand_cron" in schedules
+    assert "doc_sync_cron" in schedules
+    assert "workflow_start_time" in schedules
+    assert "workflow_stop_time" in schedules
+    assert "知识同步" in schedules
+    assert "工作流调度" in schedules
+    assert "retention_detail_days" in retention
+    assert "retention_history_days" in retention
+    assert "retention_cleanup_time" in retention
+    assert "详情保留" in retention
+    assert "历史保留" in retention
+    assert "每日清理时间" in retention
+    assert "mcp_timeout_seconds" in gateway
+    assert "MCP 超时" in gateway
+    assert "artifact_search_cache_ttl_hours" in knowledge
+    assert "产物检索缓存" in knowledge
+    assert "最近进度" in scheduler_panel
+    assert "当前执行" in scheduler_panel
 
 
 @pytest.mark.codegraph_cli

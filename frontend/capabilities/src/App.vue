@@ -21,14 +21,14 @@ import ErrorState from './components/ui/feedback/ErrorState.vue'
 const route = useRoute()
 const router = useRouter()
 const actorContext = ref<AccessActorContext | null>(null)
-const adminOnlyNavigationKeys = new Set(['system-config', 'access-control'])
+const adminOnlyNavigationKeys = new Set(['settings'])
 
 // 一级入口不显示分组标题；其余项目沿用现有的信息架构分组。
 const navigationGroups: NavGroup[] = [
   {
     items: [
       { key: 'dashboard', label: '平台概览', description: '查看平台运行状态和关键指标' },
-      { key: 'profiles', label: '知识平面', description: '管理能力访问策略和权限' },
+      { key: 'profiles', label: '能力平面', description: '管理能力访问策略和权限' },
       { key: 'workspace', label: 'Agent 工作台', description: '选择 Coding Agent、范围与能力平面后进入工作台' },
     ],
   },
@@ -52,10 +52,9 @@ const navigationGroups: NavGroup[] = [
     ],
   },
   {
-    label: '系统管理',
+    label: '系统设置',
     items: [
-      { key: 'system-config', label: '系统管理', description: '配置调度计划、公共模型、仓库分类和知识后端' },
-      { key: 'access-control', label: '小组权限', description: '维护用户与数据小组映射' },
+      { key: 'settings', label: '系统设置', description: '配置通用与安全、模型、工作台、知识后端、调度、数据保留与用户权限' },
       { key: 'model-evaluations', label: '模型评估', description: '以 Docker 隔离执行通用、数学、指令、代码和 Agent 评测' },
       { key: 'skills', label: 'Skill 管理', description: '维护内置技能提示词' },
       { key: 'scripts', label: '脚本管理', description: '管理受控脚本并在线测试运行' },
@@ -146,7 +145,7 @@ function returnToParent() {
         :show-back="Boolean(navMeta.backTo)"
         @back="returnToParent"
       />
-      <div class="min-w-0 p-7">
+      <div class="min-w-0 p-4 sm:p-7">
         <ErrorState
           v-if="authenticationRequired"
           :title="authenticationRequiredPresentation.title"

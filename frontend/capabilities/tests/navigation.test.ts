@@ -30,18 +30,21 @@ test('App delegates view selection to RouterView and no longer owns fragment his
 })
 
 test('navigation configuration reflects the confirmed information architecture', () => {
-  assert.match(app, /items: \[[\s\S]*key: 'dashboard', label: '平台概览'[\s\S]*key: 'profiles', label: '知识平面'[\s\S]*\],[\s\S]*label: '知识管理'/)
+  assert.match(app, /items: \[[\s\S]*key: 'dashboard', label: '平台概览'[\s\S]*key: 'profiles', label: '能力平面'[\s\S]*\],[\s\S]*label: '知识管理'/)
   assert.match(app, /label: '知识管理',[\s\S]*key: 'services'/)
   assert.doesNotMatch(app, /能力治理/)
   assert.doesNotMatch(app, /key: 'tools', label: '工具目录'/)
   assert.doesNotMatch(app, /key: 'tool-debug', label: '工具调试'/)
 })
 
-test('system management and access-control navigation are limited to maintenance administrators', () => {
-  assert.match(app, /const adminOnlyNavigationKeys = new Set\(\['system-config', 'access-control'\]\)/)
+test('system settings navigation is limited to maintenance administrators', () => {
+  assert.match(app, /const adminOnlyNavigationKeys = new Set\(\['settings'\]\)/)
   assert.match(app, /actorContext\.value\?\.is_maintenance_admin \|\| !adminOnlyNavigationKeys\.has\(item\.key\)/)
   assert.match(app, /!actor\.is_maintenance_admin && adminOnlyNavigationKeys\.has\(navKey\)/)
   assert.match(app, /router\.replace\(\{ name: 'dashboard' \}\)/)
+  assert.match(app, /label: '系统设置'[\s\S]*key: 'settings'/)
+  assert.doesNotMatch(app, /key: 'system-config'/)
+  assert.doesNotMatch(app, /key: 'access-control'/)
 })
 
 test('secondary capability tool pages use the shared page-header return pattern', () => {

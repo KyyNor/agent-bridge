@@ -111,7 +111,7 @@ test('拉取结果提示回显实际 Base URL 与来源', () => {
   const models = [{ id: 'm1', context_window: 128_000, context_source: 'models' }]
   assert.equal(
     workspaceModelFetchMessage({ base_url: 'http://public.example/v1', base_url_source: 'public_model_config', models }),
-    '已从 http://public.example/v1 获取 1 个模型（公共模型配置 Base URL）',
+    '已从 http://public.example/v1 获取 1 个模型（公共模型连接 Base URL）',
   )
   assert.equal(
     workspaceModelFetchMessage({ base_url: 'http://saved.example/v1', base_url_source: 'saved', models }),
@@ -128,7 +128,12 @@ test('配置页接入自动获取接口与共享表单/校验逻辑', () => {
   assert.match(types, /WorkspaceModelBaseUrlSource = 'form' \| 'saved' \| 'public_model_config'/)
   const client = readSrc('src/api/client.ts')
   assert.match(client, /fetchDshRuntimeModels:[\s\S]*?\/agent-workspace\/runtime-config\/models/)
-  const component = readSrc('src/components/dsh/DshConfigSection.vue')
+  const component = [
+    readSrc('src/views/settings/workspace/useWorkspaceRuntimeSettings.ts'),
+    readSrc('src/views/settings/workspace/WorkspaceRuntimePanel.vue'),
+    readSrc('src/views/settings/workspace/WorkspaceAiVisionPanel.vue'),
+    readSrc('src/views/settings/workspace/WorkspaceBrowserPanel.vue'),
+  ].join('\n')
   assert.match(component, /api\.fetchDshRuntimeModels\(/)
   assert.match(component, /ai_vision_enabled/)
   assert.match(component, /ai_vision_password/)

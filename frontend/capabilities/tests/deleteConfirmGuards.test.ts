@@ -22,11 +22,11 @@ test('knowledge document deletion requires explicit confirmation', () => {
 })
 
 test('knowledge backend deletion requires explicit confirmation', () => {
-  const file = source('src/views/knowledge/KnowledgeProcessingConfigView.vue')
+  const file = source('src/views/settings/KnowledgeSettingsView.vue')
   assertDeleteConfirmation(file, 'deleteBackend', /description:\s*`确定删除知识后端「\$\{slug\}」？/)
 })
 
 test('code repository category deletion requires explicit confirmation', () => {
-  const file = source('src/views/knowledge/KnowledgeProcessingConfigView.vue')
+  const file = source('src/views/settings/KnowledgeSettingsView.vue')
   assertDeleteConfirmation(file, 'deleteCategory', /description:\s*`确定删除代码仓库分类「\$\{key\}」？/)
 })

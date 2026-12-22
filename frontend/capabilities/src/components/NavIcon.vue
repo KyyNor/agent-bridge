@@ -33,6 +33,7 @@ const icon = computed(() => {
     'tool-debug': Bug,
     knowledge: BookOpen,
     'code-repos': GitBranch,
+    settings: Cog,
     'system-config': Cog,
     'access-control': Users,
     skills: FileCheck,
