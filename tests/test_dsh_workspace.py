@@ -1095,7 +1095,8 @@ def test_workspace_proxy_relays_websocket(service, home, passwd_lookup, monkeypa
         )
 
         with client.websocket_connect(
-            "/agent-workspace/ws", headers={"X-Agent-Bridge-User": "user1"}
+            "/agent-workspace/ws",
+            headers={"X-Agent-Bridge-User": "user1", "Origin": "http://testserver"},
         ) as websocket:
             websocket.send_text("你好，workspace")
             assert websocket.receive_text() == "你好，workspace"

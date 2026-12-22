@@ -26,7 +26,10 @@ from agent_bridge.agent_workspace.browser_service import (
     DEFAULT_BROWSER_MEMORY_MB,
     MAX_BROWSER_CONTAINERS,
 )
-from agent_bridge.agent_workspace.orca_versions import normalize_orca_command
+from agent_bridge.agent_workspace.orca_versions import (
+    DEFAULT_ORCA_SERVE_COMMAND,
+    normalize_orca_command,
+)
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
     normalize_pi_web_command,
@@ -684,7 +687,9 @@ class DshConfigService:
             resolved_base_url = self._public_config_base_url()
             source = "public_model_config" if resolved_base_url else ""
         pi_command = str(raw.get("pi_web_command") or "").strip() or DEFAULT_PI_WEB_COMMAND
-        orca_command = normalize_orca_command(str(raw.get("orca_command") or ""))
+        # 读路径保持宽松：历史脏值不得阻断全局配置读取、DSH/Pi 启动或空闲回收；
+        # 写入时 normalize_orca_command 严格校验。
+        orca_command = str(raw.get("orca_command") or "").strip() or DEFAULT_ORCA_SERVE_COMMAND
         catalog = raw.get("model_configs")
         if catalog is None:
             catalog = [

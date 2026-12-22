@@ -53,6 +53,9 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
                     "workspace_url": runtime.workspace_url("personal"),
                     "shared_workspace_url": runtime.workspace_url("shared"),
                     "supports_shared": runtime.adapter.supports_scope("shared"),
+                    "supports_profile": bool(
+                        getattr(runtime.adapter, "supports_profile", True)
+                    ),
                     "supports_terminal": (
                         True if terminals is None else runtime.adapter.slug in terminals
                     ),

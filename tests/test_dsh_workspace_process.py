@@ -166,7 +166,8 @@ def test_workspace_full_flow_with_real_process(client) -> None:
 
     # WebSocket 代理：echo 往返（前缀路径）
     with client.websocket_connect(
-        "/agent-workspace/ws", headers={**headers_user, "Cookie": session_cookie}
+        "/agent-workspace/ws",
+        headers={**headers_user, "Cookie": session_cookie, "Origin": "http://testserver"},
     ) as websocket:
         websocket.send_text("hello-dsh")
         assert websocket.receive_text() == "hello-dsh"

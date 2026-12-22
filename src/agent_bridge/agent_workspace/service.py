@@ -113,6 +113,10 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         self._reaper_stop = threading.Event()
         self._reaper_thread: threading.Thread | None = None
 
+    def _profile_supported(self) -> bool:
+        """该后端是否支持 Agent Bridge 能力平面（在 adapter 上声明）。"""
+        return bool(getattr(self.adapter, "supports_profile", True))
+
     # -- 对外生命周期入口 --
 
     def ensure_running(
@@ -141,7 +145,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                     and str(state.get("group_key") or "") != group_key
                 )
                 profile_changed = (
-                    scope != WORKSPACE_SCOPE_SHARED
+                    self._profile_supported()
+                    and scope != WORKSPACE_SCOPE_SHARED
                     and workspace is not None
                     and (state.get("profile_key") or None) != workspace.profile_key
                 )
@@ -217,6 +222,25 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         self._require_scope_supported(scope)
         cleaned_profile = str(profile_key or "").strip()
 
+        if not self._profile_supported():
+            # 该后端不注入 Agent Bridge 能力平面（如 Orca 自行管理 MCP）：
+            # 忽略 profile_key，不校验 Profile 权限、不签发 capability，也不因
+            # 入口页的能力平面变化触发重启。
+            if scope == WORKSPACE_SCOPE_SHARED:
+                return self._authorize_profileless_shared(normalized_user, directory=directory)
+            status = self.ensure_running(
+                normalized_user,
+                workspace=WorkspaceSelection(profile_key=None, directory=directory),
+                scope=scope,
+            )
+            logger.info(
+                "%s 工作台进入（该后端不注入能力平面）user=%s scope=%s",
+                self.adapter.display_name,
+                normalized_user,
+                scope,
+            )
+            return {**status, "profile_key": None, "workspace_url": self.workspace_url(scope)}
+
         if scope == WORKSPACE_SCOPE_SHARED:
             return self._authorize_shared_workspace(normalized_user, profile_key=cleaned_profile)
 
@@ -282,6 +306,33 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             status.get("status"),
         )
         return {**status, "profile_key": cleaned_profile, "workspace_url": self.workspace_url(scope)}
+
+    def _authorize_profileless_shared(
+        self, user_id: str, *, directory: WorkspaceDirectory | None = None
+    ) -> dict[str, Any]:
+        """不支持能力平面的后端的共享工作台进入：不做 Profile 权限校验与签发。"""
+        group_key = self._access.actor_group_key(user_id, required=True)
+        config = self._group_config(group_key)
+        linux_user = self._linux_user(config, group_key)
+        with self._lock:
+            status = self.ensure_running(
+                user_id,
+                workspace=WorkspaceSelection(profile_key=None, directory=directory),
+                scope=WORKSPACE_SCOPE_SHARED,
+            )
+        logger.info(
+            "%s 共享工作台授权完成（该后端不注入能力平面）user=%s shared=%s group=%s runtime_status=%s",
+            self.adapter.display_name,
+            user_id,
+            linux_user,
+            group_key,
+            status.get("status"),
+        )
+        return {
+            **status,
+            "profile_key": None,
+            "workspace_url": self.workspace_url("shared"),
+        }
 
     def _authorize_shared_workspace(
         self, user_id: str, *, profile_key: str
@@ -376,6 +427,9 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         workspace: WorkspaceSelection | None,
     ) -> WorkspaceSelection | None:
         """共享 Runtime 重启（进程退出/unhealthy 回收）时恢复 active profile。"""
+        if not self._profile_supported():
+            directory = workspace.directory if workspace is not None else None
+            return WorkspaceSelection(profile_key=None, directory=directory)
         if (
             scope != WORKSPACE_SCOPE_SHARED
             or workspace is not None
@@ -540,6 +594,9 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         runtime_key: str | None = None,
     ) -> dict[str, Any]:
         total_started = time.monotonic()
+        if not self._profile_supported():
+            directory = workspace.directory if workspace is not None else None
+            workspace = WorkspaceSelection(profile_key=None, directory=directory)
         linux_user = self._linux_user(config, group_key)
         if runtime_key is None:
             runtime_key = self._runtime_key(scope, user_id, linux_user)
@@ -784,7 +841,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             "linux_user": str(state.get("linux_user") or ""),
             "config_dir": str(state.get("config_dir") or ""),
             "status": status,
-            "profile_key": state.get("profile_key"),
+            "profile_key": state.get("profile_key") if self._profile_supported() else None,
             "working_directory": (state.get("directory") or {}).get("path", ""),
             "started_at": _epoch_to_iso(started_at),
             "last_access_at": _epoch_to_iso(last_access_at),

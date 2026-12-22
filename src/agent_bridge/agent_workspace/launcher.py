@@ -183,7 +183,14 @@ class PopenDshLauncher:
     ) -> DshProcessHandle:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         demotion = self._demotion_kwargs(identity)
-        log_file = log_path.open("ab")
+        # 运行日志可能包含后端打印的配对令牌/启动 secret：创建与重开都收紧到 0600。
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(log_fd, 0o600)
+            log_file = os.fdopen(log_fd, "ab")
+        except Exception:
+            os.close(log_fd)
+            raise
         try:
             process = subprocess.Popen(
                 command,

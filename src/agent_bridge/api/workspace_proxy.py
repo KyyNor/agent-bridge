@@ -581,6 +581,12 @@ class AgentWorkspaceProxyMiddleware:
                 if html is not None:
                     await _send_html(send, html)
                     return
+                logger.warning(
+                    "%s 工作台引导页不可用（未获取到配对入口），回落到上游页面 user=%s scope=%s",
+                    adapter.display_name,
+                    user_id,
+                    workspace_scope,
+                )
 
         if adapter.needs_proxy_auth():
             # 需要代理鉴权的后端（Pi）：由 adapter 用后端自己的凭据来源换取
@@ -643,7 +649,7 @@ class AgentWorkspaceProxyMiddleware:
             target=target,
             location_prefix=prefix,
             location_key="",
-            error_label="DSH workspace proxy failed",
+            error_label=f"{adapter.display_name} workspace proxy failed",
             response_header_builder=lambda headers: _workspace_response_headers(
                 headers, target=target, prefix=prefix
             ),
@@ -769,6 +775,7 @@ class AgentWorkspaceProxyMiddleware:
         target: str,
         upstream_path: str,
         auth_query: str,
+        display_name: str = "Workspace",
     ) -> httpx.Response | None:
         """发起一次 token→Cookie 交换请求；网络异常时返回 None。"""
         headers = _forward_headers_for_exchange(scope, target)
@@ -783,7 +790,11 @@ class AgentWorkspaceProxyMiddleware:
                 )
         except httpx.HTTPError as exc:
             logger.warning(
-                "DSH Workspace 首访鉴权请求失败 user=%s url=%s 原因=%s", user_id, exchange_url, exc
+                "%s Workspace 首访鉴权请求失败 user=%s url=%s 原因=%s",
+                display_name,
+                user_id,
+                exchange_url,
+                exc,
             )
             return None
 
@@ -821,10 +832,19 @@ class AgentWorkspaceProxyMiddleware:
         runtime = _resolve_runtime_service(self.service, agent)
 
         exchange = await self._perform_exchange(
-            scope, user_id=user_id, target=target, upstream_path=upstream_path, auth_query=auth_query
+            scope,
+            user_id=user_id,
+            target=target,
+            upstream_path=upstream_path,
+            auth_query=auth_query,
+            display_name=adapter.display_name,
         )
         if exchange is None:
-            await _send_plain(send, 502, b"DSH workspace proxy failed: exchange request error")
+            await _send_plain(
+                send,
+                502,
+                f"{adapter.display_name} workspace proxy failed: exchange request error".encode(),
+            )
             return
 
         pair = _session_cookie_pair(exchange.headers, authority)
@@ -838,14 +858,17 @@ class AgentWorkspaceProxyMiddleware:
                     )
                 except Exception as exc:
                     logger.warning(
-                        "DSH Workspace 重扫鉴权横幅失败 user=%s 原因=%s（沿用既有入口继续）",
+                        "%s Workspace 重扫鉴权横幅失败 user=%s 原因=%s（沿用既有入口继续）",
+                        adapter.display_name,
                         user_id,
                         exc,
                     )
                     refreshed = None
             if refreshed is not None and refreshed[1] != auth_query:
                 logger.info(
-                    "DSH Workspace 启动 token 已轮换 user=%s，使用最新鉴权入口重试换取", user_id
+                    "%s Workspace 启动 token 已轮换 user=%s，使用最新鉴权入口重试换取",
+                    adapter.display_name,
+                    user_id,
                 )
                 retry = await self._perform_exchange(
                     scope,
@@ -853,6 +876,7 @@ class AgentWorkspaceProxyMiddleware:
                     target=target,
                     upstream_path=refreshed[0],
                     auth_query=refreshed[1],
+                    display_name=adapter.display_name,
                 )
                 if retry is not None:
                     exchange = retry
@@ -860,7 +884,8 @@ class AgentWorkspaceProxyMiddleware:
 
         if pair is None:
             logger.warning(
-                "DSH Workspace 未换取到会话 Cookie user=%s status=%s（改按原请求直连代理）",
+                "%s Workspace 未换取到会话 Cookie user=%s status=%s（改按原请求直连代理）",
+                adapter.display_name,
                 user_id,
                 exchange.status_code,
             )
@@ -872,7 +897,7 @@ class AgentWorkspaceProxyMiddleware:
                 target=target,
                 location_prefix=prefix,
                 location_key="",
-                error_label="DSH workspace proxy failed",
+                error_label=f"{adapter.display_name} workspace proxy failed",
                 response_header_builder=lambda headers: _workspace_response_headers(
                     headers, target=target, prefix=prefix
                 ),
@@ -886,7 +911,8 @@ class AgentWorkspaceProxyMiddleware:
         else:
             follow_path, follow_query = upstream_path, ""
         logger.info(
-            "DSH Workspace 首访鉴权完成 user=%s status=%s follow=%s",
+            "%s Workspace 首访鉴权完成 user=%s status=%s follow=%s",
+            adapter.display_name,
             user_id,
             exchange.status_code,
             follow_path,
@@ -899,7 +925,7 @@ class AgentWorkspaceProxyMiddleware:
             target=target,
             location_prefix=prefix,
             location_key="",
-            error_label="DSH workspace proxy failed",
+            error_label=f"{adapter.display_name} workspace proxy failed",
             response_header_builder=lambda headers: _workspace_response_headers(
                 headers, target=target, prefix=prefix
             ),
@@ -963,10 +989,24 @@ class AgentWorkspaceProxyMiddleware:
         connect_message = await receive()
         if connect_message.get("type") != "websocket.connect":
             return
+        # 所有工作台 WebSocket（含前缀路由 /agent-workspace-orca*/ws 与逃逸路由）
+        # 必须通过同源 Origin 校验，防止跨站 WebSocket 劫持（CSWSH）。校验通过后
+        # 才解析身份与目标，避免恶意页面触发远端冷启动或上游连接。
+        if not _is_same_origin_websocket(scope):
+            logger.warning(
+                "拒绝非同源工作台 WebSocket 连接 path=%s origin=%s",
+                scope.get("path"),
+                _header_value(scope, "origin"),
+            )
+            await send(
+                {"type": "websocket.close", "code": 1008, "reason": "WebSocket Origin 校验失败"}
+            )
+            return
         # Request 会断言 http scope；HTTPConnection 对 websocket scope 同样
         # 提供 headers/cookies，可直接用于身份解析。
         from starlette.requests import HTTPConnection
 
+        adapter = self._adapter_for(agent)
         try:
             user_id = self.identity_resolver.resolve(HTTPConnection(scope)).user_id
             target = await self._resolve_target(user_id, workspace_scope, agent)
@@ -974,7 +1014,11 @@ class AgentWorkspaceProxyMiddleware:
             await send({"type": "websocket.close", "code": 1008, "reason": exc.message})
             return
         if target is None:
-            await send({"type": "websocket.close", "code": 1011, "reason": "DSH 工作台未运行"})
+            await send({
+                "type": "websocket.close",
+                "code": 1011,
+                "reason": f"{adapter.display_name} 工作台未运行",
+            })
             return
 
         target_parts = urlsplit(target)
@@ -982,7 +1026,6 @@ class AgentWorkspaceProxyMiddleware:
         query = scope.get("query_string", b"").decode("latin-1")
         upstream_url = urlunsplit((scheme, target_parts.netloc, upstream_path, query, ""))
         subprotocols = [str(item) for item in scope.get("subprotocols", [])]
-        adapter = self._adapter_for(agent)
         headers = _forward_ws_headers(scope, target, adapter)
 
         try:
@@ -1003,13 +1046,18 @@ class AgentWorkspaceProxyMiddleware:
                 await self._pump_websocket(upstream, receive, send)
         except (WebSocketException, OSError, asyncio.TimeoutError) as exc:
             logger.warning(
-                "DSH Workspace WebSocket 上游连接失败 user=%s url=%s 原因=%s",
+                "%s Workspace WebSocket 上游连接失败 user=%s url=%s 原因=%s",
+                adapter.display_name,
                 user_id,
                 upstream_path,
                 exc,
             )
             with suppress(Exception):
-                await send({"type": "websocket.close", "code": 1011, "reason": "无法连接 DSH 工作台"})
+                await send({
+                    "type": "websocket.close",
+                    "code": 1011,
+                    "reason": f"无法连接 {adapter.display_name} 工作台",
+                })
 
     async def _pump_websocket(self, upstream, receive: Receive, send: Send) -> None:
         """双向转发：任一方向结束即收尾，双向异常都关闭对端。"""
@@ -1048,7 +1096,7 @@ class AgentWorkspaceProxyMiddleware:
             for task in done:
                 task.result()
         except Exception:
-            logger.info("DSH Workspace WebSocket 连接结束", exc_info=True)
+            logger.info("Workspace WebSocket 连接结束", exc_info=True)
         finally:
             with suppress(Exception):
                 await send({
@@ -1070,6 +1118,10 @@ async def _send_html(send: Send, html: str) -> None:
         "headers": [
             (b"content-type", b"text/html; charset=utf-8"),
             (b"cache-control", b"no-store"),
+            (b"referrer-policy", b"no-referrer"),
+            (b"x-content-type-options", b"nosniff"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+            (b"content-security-policy", b"frame-ancestors 'self'"),
             (b"content-length", str(len(body)).encode("ascii")),
         ],
     })

@@ -439,12 +439,21 @@ dshbot 仅提供 Web 工作台，不注册网页终端。
   WebSocket E2EE 握手，不能靠代理注入 Cookie。根导航 `/agent-workspace-orca/`
   由 adapter 返回引导页，浏览器把配对入口中的 `endpoint` 改写为
   `ws(s)://<Agent Bridge 域名>/agent-workspace-orca/ws` 后再跳转到
-  `web-index.html#pairing=...`；配对 token 只保存在 0600 runtime 状态文件与
-  浏览器本地存储，不出现在用户态 API 响应或公开状态中。静态资源与 WebSocket
-  均复用站内代理，浏览器地址栏不暴露 Orca 动态端口。
+  `web-index.html#pairing=...`；服务端下发引导页前会剥离内部回环 endpoint（HTML
+  不含 `127.0.0.1:<port>`），响应带 `X-Frame-Options: SAMEORIGIN` /
+  `Content-Security-Policy: frame-ancestors 'self'` / `Referrer-Policy: no-referrer`
+  / `X-Content-Type-Options: nosniff`，解析失败只显示可读错误。配对 token 保存在
+  0600 runtime 状态文件与浏览器本地存储，不出现在用户态 API 响应、公开状态或失败
+  日志摘要中。静态资源与 WebSocket 均复用站内代理，浏览器地址栏不暴露 Orca 动态
+  端口；所有工作台 WebSocket（含 Orca 前缀路由）强制同源 Origin 校验。
 - **仅 Web**：Orca 不注册 `TERMINAL_ADAPTERS`，终端模式请求返回明确校验错误；
-  能力平面选择目前不注入 Orca 原生 MCP 配置（Orca 在自身工作台内管理 MCP
-  servers），模型接入沿用 Orca 自身配置。
+  Orca 不注入 Agent Bridge 能力平面（`supports_profile=false`）：入口页隐藏能力
+  平面选择并说明 Orca 在工作台内自行管理 MCP，后端忽略 `profile_key`、不签发
+  capability、不因 Profile 变化重启或使共享成员被拒；模型接入沿用 Orca 自身配置。
+- **配对链接复用边界**：Orca 每次启动打印的配对链接在 runtime 存活期间可重复用于
+  多个浏览器（`orca pair --rotate` 才替换未使用 offer，已配对客户端保持访问），
+  共享工作台成员复用同一静态链接；多浏览器同时真实 E2EE 配对未端到端验证，如遇
+  配对异常可停止并重新进入工作台获取新链接。
 
 ### DSH Workspace 与能力平面
 

@@ -28,6 +28,14 @@ const WORKSPACE_TERMINAL_SUPPORT: Record<WorkspaceAgent, boolean> = {
   orca: false,
 }
 
+/** Agent 是否注入 Agent Bridge 能力平面（Profile MCP；Orca 在工作台内自行管理 MCP）。 */
+const WORKSPACE_PROFILE_SUPPORT: Record<WorkspaceAgent, boolean> = {
+  dsh: true,
+  pi: true,
+  dshbot: true,
+  orca: false,
+}
+
 /**
  * 浏览器入口前缀（含尾斜杠）。与后端代理前缀一一对应：进入授权返回的
  * `workspace_url` 是权威值，本表只在授权完成前占位与路由解析时兜底。
@@ -56,6 +64,11 @@ export function normalizeWorkspaceAgent(value: unknown): WorkspaceAgent {
 /** Agent 是否提供网页终端。 */
 export function workspaceAgentSupportsTerminal(agent: WorkspaceAgent): boolean {
   return WORKSPACE_TERMINAL_SUPPORT[normalizeWorkspaceAgent(agent)]
+}
+
+/** Agent 是否支持注入 Agent Bridge 能力平面。 */
+export function workspaceAgentSupportsProfile(agent: WorkspaceAgent): boolean {
+  return WORKSPACE_PROFILE_SUPPORT[normalizeWorkspaceAgent(agent)]
 }
 
 /** 归一化工作空间范围；未知值回落为 personal。 */

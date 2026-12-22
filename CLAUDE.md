@@ -249,8 +249,14 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 `dsh/` 是 DSH 专属包：`DshRuntimeService` 现在是通用 runtime + DSH adapter 的薄壳
 （并保留 DSH 首访 token 入口维护）；`injection.py` 负责把模型接入写进 DSH 原生配置；
 `DshBotRuntimeService` 通过类属性替换 adapter 与状态目录复用同一生命周期。
-`/api/v1/agent-workspace/agents` 返回每个 Agent 的 `supports_shared` 与
-`supports_terminal`；dshbot 与 orca 仅 web（`supports_terminal=false`），前端据此禁用终端模式。
+`/api/v1/agent-workspace/agents` 返回每个 Agent 的 `supports_shared`、
+`supports_profile` 与 `supports_terminal`；dshbot 与 orca 仅 web
+（`supports_terminal=false`），前端据此禁用终端模式。`WorkspaceAgentAdapter.supports_profile`
+声明该后端是否注入 Agent Bridge 能力平面；为 `false`（当前仅 Orca）时通用
+runtime 忽略 `profile_key`：不校验 Profile 权限、不签发 capability、不落盘/展示
+`profile_key`、不因 Profile 变化触发重启，共享模式也不因无关 Profile 权限拒绝
+成员；前端入口页隐藏能力平面选择并说明该 Agent 自行管理 MCP，直达页不显示
+能力平面标签。
 
 ### DSH Bots 工作台
 
@@ -283,24 +289,46 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
 
 - **启动命令**：全局运行配置新增 `orca_command`（默认
   `orca-ide serve --port {port} --bind 127.0.0.1 --json`；只支持 `{port}` 占位符）。
+  写路径严格校验模板（必须包含 `{port}`、无未知/带格式占位符、换行、未闭合花括号或
+  引号，并验证 `format(port=...)` 与 `shlex.split`）；读取已存配置保持宽松（异常值
+  不阻断全局配置读取、DSH/Pi 启动或空闲回收，启动 Orca 时再明确报错）。
   `--json` 输出 `orca_server_ready` 行，其中 `pairing.url` / `webClientUrl` 是配对
   入口；管理员改用 AppImage 路径时 AppRun 会把 `serve` 路由到内置 CLI。不要附加
   `--no-pairing` 或 `--supervise`（后者会隐藏配对 URL）。缺少静态
-  Web 客户端（如仅 server 的 tarball）时启动明确失败并回收进程。
+  Web 客户端（如仅 server 的 tarball）时启动明确失败并回收进程。部署机需预装含静态
+  Web 客户端的 Orca 桌面发行包（AppImage/.deb/.rpm）；Linux AppImage 需 FUSE
+  （`/dev/fuse` + `libfuse2`）或 `--appimage-extract` / `APPIMAGE_EXTRACT_AND_RUN=1`
+  解包，文件对组映射 Linux 用户可执行；`ORCA_USER_DATA_PATH` 需本地盘（不支持
+  Unix socket / SQLite 共享内存的 NFS 会启动失败）。未安装 Orca 时入口仍显示，点击
+  会明确报错而非阻塞服务启动。
 - **隔离**：`ORCA_USER_DATA_PATH` 与 `ORCA_USER_DATA` 指向
   `<linux home>/.config/agent-bridge/orca/<runtime-owner>/`（个人 = 业务用户，共享 =
   Linux 用户；0700），Orca 的项目、worktree、终端、标签页、设备与会话状态都落在
-  该目录。状态目录 `orca-runtimes`、端口 `48900-48949`、进程标记
+  该目录。状态目录 `orca-runtimes`、端口 `49000-49049`（远程浏览器保持
+  `48900-48949`，工作台端口段须互斥并由护栏测试守护）、进程标记
   `AGENT_BRIDGE_ORCA_RUNTIME`、代理前缀个人 `/agent-workspace-orca/` 与共享
   `/agent-workspace-orca-shared/`；进程回收按主进程 + 后代 + 环境标记覆盖 Orca
-  脱离父进程的终端 daemon 与终端。
+  脱离父进程的终端 daemon 与终端。运行日志以追加模式写入且创建/重开均收紧到
+  0600；启动只扫描启动前日志偏移之后的新输出并校验端点端口与本次分配端口一致，
+  新输出 `pairing.available=false` 立即失败（不回溯上次运行已作废的配对入口）。
 - **鉴权与代理**：Orca Web 客户端由浏览器持有配对设备 token 完成 WebSocket E2EE
   握手，代理不能注入 Cookie。根导航 `/agent-workspace-orca/` 由 adapter 的
-  `browser_bootstrap_html` 返回引导页，浏览器把配对入口 `endpoint` 改写为
-  `ws(s)://<bridge>/<prefix>/ws` 后跳转 `web-index.html#pairing=...`；配对 URL 仅
-  存于 0600 runtime 状态文件与浏览器本地存储，不进入用户态 API 响应。静态资源
-  `/assets/**` 与 WebSocket 均经站内代理，浏览器不接触动态端口。Orca 仅提供 Web
-  工作台，不注册 `TERMINAL_ADAPTERS`；当前不注入能力平面或模型配置。
+  `browser_bootstrap_html` 返回引导页：服务端解码并剥离内部回环 `endpoint` 后再
+  下发（HTML 不含 `127.0.0.1:<port>` 或原始配对 URL），解析失败显示可读错误而不是
+  跳转原始回环地址；响应带 `X-Frame-Options: SAMEORIGIN`、
+  `Content-Security-Policy: frame-ancestors 'self'`、`Referrer-Policy: no-referrer`
+  与 `X-Content-Type-Options: nosniff`。浏览器把配对入口 `endpoint` 改写为
+  `ws(s)://<bridge>/<prefix>/ws` 后跳转 `web-index.html#pairing=...`；配对 URL 存于
+  0600 runtime 状态文件与浏览器本地存储，不进入用户态 API 响应，失败日志摘要与
+  聚合日志对 `orca://pair?code=`、`#pairing=`、`deviceToken` 脱敏。`pairing_entry()`
+  在状态缺少配对入口时按启动偏移重扫日志自愈，仍不可得则告警并回落上游页面。
+  静态资源 `/assets/**` 与 WebSocket 均经站内代理，浏览器不接触动态端口；所有
+  工作台 WebSocket（含前缀路由 `/agent-workspace-orca*/ws`）在入口强制同源 Origin
+  校验（缺失或跨域以 1008 关闭）。Orca 仅提供 Web 工作台，不注册
+  `TERMINAL_ADAPTERS`；当前不注入能力平面或模型配置（`supports_profile=false`）。
+  Orca 的配对链接在 runtime 存活期间可重复用于多个浏览器（`orca pair --rotate`
+  才会替换未使用 offer，已配对客户端保持访问），共享工作台多成员复用同一静态
+  链接；多浏览器同时真实配对尚未端到端验证，列入已知未验证项。
 
 DSH 插件版本钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5`（不升 0.3.0）的最新版本：
 `dsh-better-sidebar@0.33.0`、task-board/skill-explorer `0.4.21` 等（0.35.x / 0.4.28

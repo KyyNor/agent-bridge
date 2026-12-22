@@ -13,6 +13,7 @@ import {
   normalizeWorkspaceAgent,
   normalizeWorkspaceScope,
   workspaceAgentLabel,
+  workspaceAgentSupportsProfile,
   workspaceAgentSupportsTerminal,
   workspaceEntryUrl,
   workspaceTitle,
@@ -38,6 +39,7 @@ const agent = computed<WorkspaceAgent>(() => normalizeWorkspaceAgent(route.query
 const mode = normalizeWorkspaceMode(route.query.mode)
 const scope = computed(() => normalizeWorkspaceScope(route.query.scope))
 const agentLabel = computed(() => workspaceAgentLabel(agent.value))
+const profileSupported = computed(() => workspaceAgentSupportsProfile(agent.value))
 const title = computed(() => workspaceTitle(agent.value, scope.value))
 const displayTitle = computed(() => mode === 'browser' ? `远程浏览器 · ${title.value}` : title.value)
 // scope 与 agent 决定 iframe 指向的代理前缀：个人与共享是两个独立的工作台入口；
@@ -63,8 +65,9 @@ async function enterWorkspace(directory?: string) {
   errorMessage.value = ''
   stopKeepAlive()
   try {
+    const effectiveProfile = profileSupported.value ? requestedProfile || null : null
     if (mode === 'browser') {
-      const session = await api.startBrowserSession(agent.value, scope.value, requestedProfile || null)
+      const session = await api.startBrowserSession(agent.value, scope.value, effectiveProfile)
       window.location.replace(session.browser_url || '/agent-browser/')
       return
     }
@@ -75,10 +78,10 @@ async function enterWorkspace(directory?: string) {
     }
     if (mode === 'terminal' && scope.value !== 'personal') throw new Error('网页终端目前仅支持个人范围。')
     const result = mode === 'terminal'
-      ? await api.startTerminal(agent.value, workingDirectory.value, requestedProfile || null)
-      : await api.authorizeDshWorkspace(requestedProfile || null, scope.value, agent.value, mode)
+      ? await api.startTerminal(agent.value, workingDirectory.value, effectiveProfile)
+      : await api.authorizeDshWorkspace(effectiveProfile, scope.value, agent.value, mode)
     if (mode === 'terminal') workingDirectory.value = result.working_directory || workingDirectory.value
-    activeProfile.value = result.profile_key
+    activeProfile.value = profileSupported.value ? result.profile_key : null
     iframeSrc.value = result.workspace_url || workspaceEntryUrl(agent.value, scope.value)
     phase.value = 'active'
     iframeKey.value += 1
@@ -129,10 +132,10 @@ function stopKeepAlive() {
     <div class="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-4">
       <div class="flex items-center gap-3">
         <span class="text-sm font-medium">{{ displayTitle }}</span>
-        <span v-if="activeProfile" class="rounded-full bg-primary/10 px-2 py-px text-xs text-primary">
+        <span v-if="profileSupported && activeProfile" class="rounded-full bg-primary/10 px-2 py-px text-xs text-primary">
           能力平面：{{ activeProfile }}
         </span>
-        <span v-else-if="phase === 'active'" class="rounded-full bg-muted px-2 py-px text-xs text-muted-foreground">
+        <span v-else-if="profileSupported && phase === 'active'" class="rounded-full bg-muted px-2 py-px text-xs text-muted-foreground">
           未注入能力平面
         </span>
       </div>
