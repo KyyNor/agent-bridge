@@ -71,7 +71,7 @@ uv run agent-bridge server init
 uv run agent-bridge server status
 ```
 
-然后访问：
+然后访问（默认 `http` 模式；切换为 `https` 模式后对应改为 `https://`）：
 
 - 管理后台：<http://127.0.0.1:8765/agent-bridge/>
 - 健康检查：<http://127.0.0.1:8765/health>
@@ -86,6 +86,25 @@ uv run agent-bridge server stop
 `server status` 按 PID 进程是否存活报告“运行中”，“健康”单独反映 `/health` 是否可达。`server start` 遇到进程仍存活但健康检查未通过时会拒绝重复启动，需先执行 `server stop`。`server stop` 发送 SIGTERM 后等待进程真正退出（uvicorn 连接排空上限 10 秒 + 服务收尾上限 60 秒 + 余量），超时升级为 SIGKILL，确认退出后才删除 PID 文件。
 
 短命令 `agb` 与 `agent-bridge` 等价。当前 CLI 根命令只有 `server`、`profile`、`memory`；知识库、工作流、Agent 和系统管理通过管理后台或 HTTP API 管理。
+
+### HTTP / HTTPS 监听模式
+
+服务一次只启动一个 uvicorn 监听端口，由 `config/server.toml` 顶层 `mode` 切换监听模式（默认 `http`，旧配置无需修改）：
+
+```toml
+host = "127.0.0.1"
+port = 8765
+admins = ["root"]
+mode = "https"                                                    # "http"（默认）或 "https"
+ssl_certfile = "/root/agent-bridge/config/tls/fullchain.pem"      # https 模式必填
+ssl_keyfile = "/root/agent-bridge/config/tls/privkey.pem"         # https 模式必填
+```
+
+- **http 模式**（默认）：纯 HTTP，保持既有行为，也适用于放在 HTTPS 反向代理之后的部署。
+- **https 模式**：同一个端口直接由 uvicorn 以 TLS 提供 HTTPS（`--ssl-certfile` / `--ssl-keyfile`）。两种模式互斥，不做 HTTP + HTTPS 双端口，也不做自动跳转。`ssl_certfile` / `ssl_keyfile` 的相对路径按 `server.toml` 所在目录解析。
+- **证书要求**：PEM 格式证书（可含中间证书链）与 PEM 私钥；私钥建议仅服务账号可读（`chmod 600`）。用户浏览器必须信任该证书：内部 CA 需装入用户系统信任库；自签证书不被信任时 Selkies WebSocket、剪贴板与远程浏览器等功能仍会失败。HTTPS 部署（直连或反代）建议同时设置 `[identity] cookie_secure = true`。
+- **启动前校验**：https 模式缺少 `ssl_certfile` / `ssl_keyfile`、文件不存在或不可读、PEM 格式非法或证书与私钥不匹配、`mode` 取值非法时，`server start` 会在拉起子进程前明确报错，不会静默回退到 http；http 模式不要求证书字段。
+- **内置自访问**：`server start` / `server status` 的健康探测、CLI（`server init`、Hook）、脚本运行环境 `AGENT_BRIDGE_API_BASE`、Agent 运行 `.mcp.json` 与工作台能力平面注入都会按当前模式生成 `https://` 地址。健康探测仅对本机 `/health` 自检跳过证书校验；CLI/Hook 的本机自访问信任 `server.toml` 配置的证书，不放开外部请求的 TLS 校验。脚本、Coding Agent 与远程浏览器容器等独立进程仍需信任该证书（例如安装内部 CA，或设置 `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` 等运行时信任配置）。
 
 ## Agent 工作台（Workspace Runtime）
 
@@ -212,7 +231,13 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带
-  `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签。每次启动生成
+  `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签。`HARDEN_DESKTOP=true`
+  默认关闭 Selkies 文件传输与文件侧栏，因此启动参数显式设置
+  `SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 恢复
+  文件侧栏与上传/下载；不开启应用侧栏、终端或 sudo，其他 HARDEN 限制保持不变。上传文件
+  默认落地容器内 `~/Desktop`（位于持久 `/config` 下）；本地浏览器与容器之间因此多了一条
+  文件传输通道，访问仍需通过平台登录与每容器随机 Selkies Basic Auth，容器端口不直接暴露。
+  每次启动生成
   随机 Selkies Basic Auth 密钥（仅在当前启动期间保存于 0600 状态文件、0600 密钥文件与内存中），启用 `SELKIES_ENABLE_BASIC_AUTH=true` 且只允许目标回环 origin；平台代理在 HTTP
   与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。
 - 容器加入按 `$AGENT_BRIDGE_ROOT` 隔离的独立 bridge 网络。Docker 下创建网络时强制
@@ -238,14 +263,15 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   Linux 用户或工作台目标变化时会先回收旧容器再重建；仅空闲阈值变化不会重建。关闭
   远程浏览器开关后，已有容器会在下次代理访问或空闲回收扫描时被停止，新会话启动被拒绝。
 - 容器内 Chromium 访问 Agent Bridge 的地址由 `browser_internal_base_url` 配置，留空
-  时按服务监听地址推导为 `http://host.docker.internal:<port>`（回环监听自动替换主机名）。
-  Linux 宿主机需让服务监听可被容器访问的地址（例如 `server.toml` 的 `host = "0.0.0.0"`
-  或用内部反向代理/网桥地址）并用防火墙仅允许容器网段访问该端口；如内部走 HTTPS，
-  需把内部 CA 装入容器信任库并配置对应的 `browser_internal_base_url`。远程浏览器要求
+  时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<port>`（http 模式
+  `http`，https 模式 `https`；回环/通配监听自动替换主机名）。Linux 宿主机需让服务监听
+  可被容器访问的地址（例如 `server.toml` 的 `host = "0.0.0.0"` 或用内部反向代理/网桥
+  地址）并用防火墙仅允许容器网段访问该端口；如内部走 HTTPS（包括 `mode = "https"`），
+  需把内部 CA 或证书装入容器信任库并配置对应的 `browser_internal_base_url`。远程浏览器要求
   `[identity] sso_secret` 已配置：引导端点用它签发 12 小时 HttpOnly SSO Cookie（容器内
   地址为 HTTPS 时带 `Secure`），浏览器本地访问生产环境仍需 HTTPS 以满足 Selkies 的
   secure context 要求。
-- 生产环境通过 HTTPS 反向代理暴露 Agent Bridge 时，代理必须保留原始 `Host` 并传递
+- 生产环境通过 HTTPS 反向代理暴露 Agent Bridge 时使用默认 http 监听模式，代理必须保留原始 `Host` 并传递
   `X-Forwarded-Proto: https`，且 uvicorn 必须信任该代理来源（`server start` 启动的
   uvicorn 默认开启 `--proxy-headers`，默认仅信任本机回环代理；反向代理在其他地址时
   应为服务进程设置 `FORWARDED_ALLOW_IPS=<代理 IP>`，并禁止外部客户端直达服务端口伪造

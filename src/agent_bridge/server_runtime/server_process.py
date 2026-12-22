@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from agent_bridge.core.config import ROOT_ENV_VAR, AgentBridgePaths, load_server_config
+from agent_bridge.core.config import ROOT_ENV_VAR, AgentBridgePaths, ServerConfig, load_server_config
 
 logger = logging.getLogger(__name__)
 
@@ -110,12 +110,62 @@ def _server_alive(pid: int) -> bool:
     return True
 
 
-def _health_ok(host: str, port: int, *, timeout: float) -> bool:
+def _probe_host(host: str) -> str:
+    if host in {"", "0.0.0.0", "::", "[::]"}:
+        return "127.0.0.1"
+    return host
+
+
+def _health_url(config: ServerConfig) -> str:
+    return f"{config.base_url(host=_probe_host(config.host))}/health"
+
+
+def _health_get(url: str, config: ServerConfig, *, timeout: float) -> httpx.Response:
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if config.is_https:
+        # 仅本机健康自检：HTTPS 握手使用自签证书或 SAN 与探测主机不一致时仍可探测。
+        # 该放宽只作用于进程内 /health 探测，不改变对外服务与任何外部请求的 TLS 校验。
+        kwargs["verify"] = False
+    return httpx.get(url, **kwargs)
+
+
+def _health_ok(config: ServerConfig, *, timeout: float) -> bool:
     try:
-        response = httpx.get(f"http://{host}:{port}/health", timeout=timeout)
+        response = _health_get(_health_url(config), config, timeout=timeout)
     except httpx.HTTPError:
         return False
     return response.status_code == 200
+
+
+def build_uvicorn_command(config: ServerConfig) -> list[str]:
+    """按监听模式生成 uvicorn 启动参数；HTTP / HTTPS 互斥，只开一个端口。"""
+    command = [
+        sys.executable,
+        "-m",
+        "uvicorn",
+        "agent_bridge.api.app:create_app",
+        "--factory",
+        "--host",
+        config.host,
+        "--port",
+        str(config.port),
+        "--log-config",
+        _LOG_CONFIG_PATH,
+        "--ws-max-size",
+        str(WS_MAX_MESSAGE_BYTES),
+        "--timeout-graceful-shutdown",
+        str(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS),
+    ]
+    if config.is_https:
+        if not config.ssl_certfile or not config.ssl_keyfile:
+            raise ValueError("https 模式必须配置 ssl_certfile 与 ssl_keyfile")
+        command.extend([
+            "--ssl-certfile",
+            config.ssl_certfile,
+            "--ssl-keyfile",
+            config.ssl_keyfile,
+        ])
+    return command
 
 
 def _wait_exit(pid: int, timeout: float) -> bool:
@@ -142,7 +192,7 @@ def server_status(paths: AgentBridgePaths | None = None) -> dict[str, Any]:
     if not _server_alive(pid):
         return {"running": False, "healthy": False, "pid": pid}
     config = load_server_config(resolved)
-    return {"running": True, "healthy": _health_ok(config.host, config.port, timeout=2), "pid": pid}
+    return {"running": True, "healthy": _health_ok(config, timeout=2), "pid": pid}
 
 
 def start_server(paths: AgentBridgePaths | None = None) -> dict[str, Any]:
@@ -164,26 +214,17 @@ def start_server(paths: AgentBridgePaths | None = None) -> dict[str, Any]:
     config = load_server_config(resolved)
     env = os.environ.copy()
     env[ROOT_ENV_VAR] = str(resolved.root)
-    logger.info("服务进程启动 host=%s port=%s root=%s", config.host, config.port, resolved.root)
+    command = build_uvicorn_command(config)
+    logger.info(
+        "服务进程启动 host=%s port=%s mode=%s root=%s",
+        config.host,
+        config.port,
+        config.mode,
+        resolved.root,
+    )
     with resolved.server_log_path.open("ab") as log:
         process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                "agent_bridge.api.app:create_app",
-                "--factory",
-                "--host",
-                config.host,
-                "--port",
-                str(config.port),
-                "--log-config",
-                _LOG_CONFIG_PATH,
-                "--ws-max-size",
-                str(WS_MAX_MESSAGE_BYTES),
-                "--timeout-graceful-shutdown",
-                str(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS),
-            ],
+            command,
             stdout=log,
             stderr=log,
             env=env,
@@ -191,7 +232,7 @@ def start_server(paths: AgentBridgePaths | None = None) -> dict[str, Any]:
         )
     resolved.server_pid_path.write_text(str(process.pid), encoding="utf-8")
     logger.info("uvicorn 子进程已拉起 pid=%s", process.pid)
-    health_url = f"http://{config.host}:{config.port}/health"
+    health_url = _health_url(config)
     deadline = time.monotonic() + _STARTUP_HEALTH_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -199,12 +240,18 @@ def start_server(paths: AgentBridgePaths | None = None) -> dict[str, Any]:
             logger.error("服务进程在健康检查通过前退出 pid=%s 日志=%s", process.pid, resolved.server_log_path)
             raise RuntimeError(f"server exited before health check passed; see log: {resolved.server_log_path}")
         try:
-            response = httpx.get(health_url, timeout=0.5)
+            response = _health_get(health_url, config, timeout=0.5)
         except httpx.HTTPError:
             time.sleep(0.1)
             continue
         if response.status_code == 200:
-            logger.info("健康检查通过 pid=%s host=%s port=%s", process.pid, config.host, config.port)
+            logger.info(
+                "健康检查通过 pid=%s host=%s port=%s mode=%s",
+                process.pid,
+                config.host,
+                config.port,
+                config.mode,
+            )
             return {"running": True, "pid": process.pid}
         time.sleep(0.1)
     logger.error("服务在 15 秒内未通过健康检查 pid=%s 日志=%s", process.pid, resolved.server_log_path)

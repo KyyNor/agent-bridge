@@ -27,6 +27,7 @@ from agent_bridge.core.config import (
     AgentBridgePaths,
     load_identity_config,
     load_logging_config,
+    load_server_admins,
     load_server_config,
 )
 from agent_bridge.core.logging import setup_logging
@@ -306,7 +307,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     if admins is None:
         @app.middleware("http")
         async def _reload_admins_if_dynamic(request: Request, call_next):
-            reloaded = load_server_config(resolved_paths).admins
+            reloaded = load_server_admins(resolved_paths)
             if reloaded != service.access.admins:
                 service.access.admins = reloaded
                 service.access.bootstrap_admin_memberships()

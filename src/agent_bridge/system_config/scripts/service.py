@@ -872,7 +872,7 @@ class ScriptService:
     ) -> dict[str, str]:
         try:
             config = load_server_config(self.paths)
-            base_url = f"http://127.0.0.1:{config.port}"
+            base_url = f"{config.scheme}://127.0.0.1:{config.port}"
         except Exception:
             base_url = ""
         workflow = envelope.get("workflow") if isinstance(envelope.get("workflow"), dict) else {}

@@ -410,7 +410,7 @@ def profile_rules(
 @profile_app.command("use")
 def profile_use(
     profile: Annotated[str, typer.Argument(help="要激活的 Profile 标识")],
-    url: Annotated[str, typer.Option("--url", help="Agent Bridge MCP 地址")] = "http://127.0.0.1:8765/mcp",
+    url: Annotated[str | None, typer.Option("--url", help="Agent Bridge MCP 地址（默认按 server.toml 监听模式推导）")] = None,
     scope: Annotated[str | None, typer.Option("--scope", help="配置范围: project 或 user")] = None,
     yes: Annotated[bool, typer.Option("--yes", help="覆盖已有配置")] = False,
 ) -> None:
@@ -422,7 +422,7 @@ def profile_use(
 @profile_app.command("sync", hidden=True)
 def profile_sync(
     profile: Annotated[str, typer.Argument()],
-    url: Annotated[str, typer.Option("--url")] = "http://127.0.0.1:8765/mcp",
+    url: Annotated[str | None, typer.Option("--url")] = None,
     scope: Annotated[str, typer.Option("--scope")] = "project",
     quiet: Annotated[bool, typer.Option("--quiet", hidden=True)] = False,
     hook_id: Annotated[str, typer.Option("--agent-bridge-hook-id", hidden=True)] = "",

@@ -49,7 +49,7 @@ def _run_client(call: Callable[[AgentBridgeClient], T]) -> T:
     except httpx.HTTPError as exc:
         typer.echo(f"服务不可用: {exc}", err=True)
         raise typer.Exit(1) from None
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
 

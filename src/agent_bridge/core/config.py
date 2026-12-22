@@ -4,6 +4,8 @@ import json
 import os
 import re
 import sqlite3
+import ssl
+import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,12 +79,38 @@ class AgentBridgePaths:
         return self.root / "profiles"
 
 
+DEFAULT_SERVER_HOST = "127.0.0.1"
+DEFAULT_SERVER_PORT = 8765
+DEFAULT_LOCAL_SERVER_URL = f"http://{DEFAULT_SERVER_HOST}:{DEFAULT_SERVER_PORT}"
+_WILDCARD_SERVER_HOSTS = {"", "0.0.0.0", "::", "[::]"}
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     host: str
     port: int
     admins: set[str]
     default_backend: str | None = None
+    #: 监听模式：``http``（默认，纯 HTTP）或 ``https``（同端口直接 TLS）。
+    #: 两种模式互斥，一次只监听一个端口，不做双端口或自动跳转。
+    mode: str = "http"
+    #: https 模式必填的 PEM 证书链与私钥路径；加载时已解析为绝对路径。
+    ssl_certfile: str | None = None
+    ssl_keyfile: str | None = None
+
+    @property
+    def is_https(self) -> bool:
+        return self.mode == "https"
+
+    @property
+    def scheme(self) -> str:
+        return "https" if self.is_https else "http"
+
+    def base_url(self, *, host: str | None = None) -> str:
+        target = self.host if host is None else host
+        if ":" in target and not target.startswith("["):
+            target = f"[{target}]"
+        return f"{self.scheme}://{target}:{self.port}"
 
 
 def load_identity_config(paths: AgentBridgePaths):
@@ -213,6 +241,10 @@ def load_server_config(paths: AgentBridgePaths) -> ServerConfig:
             f"port = 8765\n"
             f"admins = [{json.dumps(admin)}]\n"
             f"\n"
+            f"# mode = \"http\"                   # 监听模式：\"http\"（默认）或 \"https\"；一次只监听一个端口\n"
+            f"# ssl_certfile = \"\"               # https 模式必填：PEM 证书（可含中间证书链）\n"
+            f"# ssl_keyfile = \"\"                # https 模式必填：PEM 私钥（建议权限 0600）\n"
+            f"\n"
             f"# [identity]  # 内部统一登录与 CLI 身份入口\n"
             f"# sso_secret = \"\"                # SSO JWT 校验密钥；Web 登录启用时必填\n"
             f"# sso_algorithm = \"HS256\"        # 与总账户系统签发算法一致\n"
@@ -235,12 +267,152 @@ def load_server_config(paths: AgentBridgePaths) -> ServerConfig:
         )
     raw = tomllib.loads(paths.server_config_path.read_text(encoding="utf-8"))
     admins = {str(item) for item in raw.get("admins", ["root"])}
+    mode = _parse_server_mode(raw)
+    ssl_certfile: str | None = None
+    ssl_keyfile: str | None = None
+    if mode == "https":
+        config_dir = paths.server_config_path.parent
+        raw_certfile = raw.get("ssl_certfile")
+        raw_keyfile = raw.get("ssl_keyfile")
+        # 先校验两个字段都已配置，避免只缺一个时先报另一个文件不存在。
+        _ensure_tls_field_configured(raw_certfile, field="ssl_certfile")
+        _ensure_tls_field_configured(raw_keyfile, field="ssl_keyfile")
+        ssl_certfile, cert_sig = _resolve_tls_file(
+            raw_certfile, field="ssl_certfile", config_dir=config_dir
+        )
+        ssl_keyfile, key_sig = _resolve_tls_file(
+            raw_keyfile, field="ssl_keyfile", config_dir=config_dir
+        )
+        _validate_tls_cert_pair(ssl_certfile, cert_sig, ssl_keyfile, key_sig)
     return ServerConfig(
-        host=str(raw.get("host", "127.0.0.1")),
-        port=int(raw.get("port", 8765)),
+        host=str(raw.get("host", DEFAULT_SERVER_HOST)),
+        port=int(raw.get("port", DEFAULT_SERVER_PORT)),
         admins=admins,
         default_backend=raw.get("default_backend"),
+        mode=mode,
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
     )
+
+
+def load_server_admins(paths: AgentBridgePaths) -> set[str]:
+    """仅读取 ``admins`` 列表（供每请求动态刷新使用，不重复校验 TLS 文件）。"""
+    if not paths.server_config_path.exists():
+        return load_server_config(paths).admins
+    raw = tomllib.loads(paths.server_config_path.read_text(encoding="utf-8"))
+    return {str(item) for item in raw.get("admins", ["root"])}
+
+
+def _parse_server_mode(raw: dict) -> str:
+    raw_mode = raw.get("mode", "http")
+    if not isinstance(raw_mode, str):
+        raise ValueError('server.toml 的 mode 必须是字符串 "http" 或 "https"')
+    mode = raw_mode.strip().lower()
+    if mode not in {"http", "https"}:
+        raise ValueError(f'server.toml 的 mode 必须是 "http" 或 "https"（当前: {raw_mode!r}）')
+    return mode
+
+
+def _ensure_tls_field_configured(raw: object, *, field: str) -> None:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f'server.toml 的 mode = "https" 时必须配置 {field}（PEM 文件路径）'
+        )
+
+
+def _resolve_tls_file(raw: object, *, field: str, config_dir: Path) -> tuple[str, tuple[int, int]]:
+    _ensure_tls_field_configured(raw, field=field)
+    assert isinstance(raw, str)
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = config_dir / candidate
+    try:
+        resolved = candidate.resolve(strict=False)
+        info = resolved.stat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"https 模式 {field} 文件不存在: {candidate}") from exc
+    except OSError as exc:
+        raise ValueError(f"https 模式 {field} 文件不可读: {candidate}: {exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"https 模式 {field} 不是普通文件: {resolved}")
+    if stat.S_IMODE(info.st_mode) & 0o444 == 0:
+        raise ValueError(f"https 模式 {field} 文件不可读（无读取权限）: {resolved}")
+    try:
+        with resolved.open("rb") as handle:
+            handle.read(1)
+    except OSError as exc:
+        raise ValueError(f"https 模式 {field} 文件不可读: {resolved}: {exc}") from exc
+    return str(resolved), (info.st_mtime_ns, info.st_size)
+
+
+_VALIDATED_TLS_PAIRS: dict[tuple[str, int, int, str, int, int], None] = {}
+
+
+def _validate_tls_cert_pair(
+    certfile: str,
+    cert_sig: tuple[int, int],
+    keyfile: str,
+    key_sig: tuple[int, int],
+) -> None:
+    """用 OpenSSL 实际加载证书链与私钥，提前发现格式错误或不匹配。"""
+    cache_key = (certfile, cert_sig[0], cert_sig[1], keyfile, key_sig[0], key_sig[1])
+    if cache_key in _VALIDATED_TLS_PAIRS:
+        return
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        raise ValueError(
+            "https 模式证书或私钥格式非法（或证书与私钥不匹配）: "
+            f"cert={certfile} key={keyfile}: {exc}"
+        ) from exc
+    if len(_VALIDATED_TLS_PAIRS) >= 32:
+        _VALIDATED_TLS_PAIRS.clear()
+    _VALIDATED_TLS_PAIRS[cache_key] = None
+
+
+def load_optional_server_config(paths: AgentBridgePaths | None = None) -> ServerConfig | None:
+    resolved = paths or AgentBridgePaths.from_root()
+    if not resolved.server_config_path.exists():
+        return None
+    return load_server_config(resolved)
+
+
+def local_server_ssl_context(config: ServerConfig) -> ssl.SSLContext | None:
+    """HTTPS 模式下本机自访问使用的校验上下文。
+
+    仅用于 CLI/Hook 经 server.toml 推导出的本机自访问地址：信任该 server.toml 配置的
+    ``ssl_certfile``，并关闭主机名校验以兼容 ``127.0.0.1`` 访问部署在域名证书下的场景；
+    HTTP 模式返回 ``None``（保持 httpx 默认校验）。外部请求与显式 ``--url`` 不受影响。
+    """
+    if not config.is_https:
+        return None
+    if not config.ssl_certfile:
+        raise ValueError("https 模式缺少 ssl_certfile")
+    context = ssl.create_default_context()
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cafile=config.ssl_certfile)
+    context.check_hostname = False
+    return context
+
+
+def local_server_target(paths: AgentBridgePaths | None = None) -> tuple[str, ssl.SSLContext | None]:
+    """本机自访问目标（base URL + 可选 TLS 校验上下文），按 server.toml 模式和端口解析。"""
+    config = load_optional_server_config(paths)
+    if config is None:
+        return DEFAULT_LOCAL_SERVER_URL, None
+    host = "127.0.0.1" if config.host in _WILDCARD_SERVER_HOSTS else config.host
+    return config.base_url(host=host), local_server_ssl_context(config)
+
+
+def local_server_base_url(paths: AgentBridgePaths | None = None) -> str:
+    base_url, _verify = local_server_target(paths)
+    return base_url
+
+
+def local_mcp_url(paths: AgentBridgePaths | None = None) -> str:
+    return f"{local_server_base_url(paths)}/mcp"
 
 
 # 容量单位 → 字节数（十进制 KB/MB/GB 与二进制 KiB/MiB/GiB 均支持）

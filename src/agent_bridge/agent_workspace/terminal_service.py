@@ -1,7 +1,7 @@
 """个人终端复用公共 runtime；代理只取得当前登录用户的已登记目标。"""
 from __future__ import annotations
 
-from agent_bridge.agent_runtime.service import DEFAULT_MCP_URL
+from agent_bridge.core.config import local_mcp_url
 from agent_bridge.agent_workspace.launcher import PopenDshLauncher
 from agent_bridge.agent_workspace.service import WorkspaceRuntimeService
 from agent_bridge.core.domain import AccessDenied, ValidationError
@@ -12,11 +12,12 @@ from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 
 class TerminalRuntimeService(WorkspaceRuntimeService):
     def __init__(self, *, adapter_type, paths, configs, access, admins, launcher=None, passwd_lookup=None,
-                 mcp_url=DEFAULT_MCP_URL, memory=None):
+                 mcp_url=None, memory=None):
         launcher = launcher or PopenDshLauncher()
-        adapter = adapter_type(configs=configs, launcher=launcher, mcp_url=mcp_url, memory=memory)
+        resolved_mcp_url = mcp_url or local_mcp_url(paths)
+        adapter = adapter_type(configs=configs, launcher=launcher, mcp_url=resolved_mcp_url, memory=memory)
         super().__init__(adapter=adapter, paths=paths, configs=configs, access=access, admins=admins,
-                         launcher=launcher, passwd_lookup=passwd_lookup, mcp_url=mcp_url,
+                         launcher=launcher, passwd_lookup=passwd_lookup, mcp_url=resolved_mcp_url,
                          state_dir_name=adapter.slug + "-terminal-runtimes")
 
     def _file_identity(self, user_id):

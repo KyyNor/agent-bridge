@@ -32,6 +32,7 @@ CLI 根命令只有 `server`、`profile`、`memory`。不要在文档中添加�
 - 当前按内部可信 VM 设计。Web 身份来自总账户系统 JWT 换取的 HttpOnly Cookie；CLI、MCP 与 Agent 运行身份来自当前 Linux 用户名对应的 `X-Agent-Bridge-User`。两条入口统一解析为稳定用户 ID，`server.toml` 的 `admins` 仅作为维护旁路。
 - 浏览器允许通过全局管理员密码临时切换为 `server.toml admins` 中的维护身份，裸访问与已有 SSO 会话均可进入。首次提交原子初始化密码；只持久化 PBKDF2-SHA256 哈希与随机会话密钥，管理员 Cookie 为 HttpOnly、有效期 12 小时。改密必须验证当前密码并轮换会话密钥，使全部旧会话立即失效。该入口沿用内网信任边界，不扩展验证码、外部 IdP、功能 RBAC 或前端路由权限。
 - 本阶段不增加互联网级认证；部署方负责监听地址、内网访问和反向代理边界。
+- 监听模式由 `server.toml` 顶层 `mode = "http" | "https"` 切换（默认 http，旧配置兼容），两种模式互斥、一次只监听一个 uvicorn 端口，不做 HTTP+HTTPS 双端口或跳转；`https` 必须配置 `ssl_certfile` / `ssl_keyfile`（PEM 证书链与私钥，相对路径按 `server.toml` 目录解析），`load_server_config` 启动前校验缺失、不存在/不可读、格式非法或不匹配并明确报错，禁止回退 http；`build_uvicorn_command` 仅在 https 追加 `--ssl-certfile` / `--ssl-keyfile`。所有本机自访问地址（`server start`/`status` 健康探测、CLI 与 Hook、脚本 `AGENT_BRIDGE_API_BASE`、Agent MCP 与工作台 MCP URL、`browser_internal_base_url` 推导）统一使用 `core/config.py` 的 `scheme` / `local_server_base_url` / `local_mcp_url` 或 `local_server_target`，不得写死 `http://127.0.0.1:<port>`。HTTPS 下健康探测仅对本机 `/health` 使用 `verify=False`，CLI 本机自访问用 `local_server_ssl_context` 信任配置的证书；外部请求与显式 URL 保持默认 TLS 校验。反向代理部署继续用 http 模式，https 模式用于直连；用户浏览器必须信任证书（内部 CA 需装入系统信任库；自签不受信任时 Selkies/WebSocket/剪贴板失败），HTTPS 部署建议 `[identity] cookie_secure = true`。
 - 浏览器前端不得读取、缓存或拼接身份 Header；未识别调用者的后端请求必须明确返回 401。
 - `server_runtime/` 只负责 uvicorn 服务进程；`agent_runtime/` 负责 Coding Agent 执行，不要混用。
 - `server_runtime/server_process.py` 以 PID 存活（并校验 cmdline 防 PID 复用）判断服务运行，`/health` 只作为 `healthy` 附加信息；不得再用健康检查结果决定是否重复启动。`stop_server` 必须确认进程退出（超时升级 SIGKILL）后才删除 PID 文件。
@@ -470,19 +471,25 @@ bridge 网络，不等价于 ICC=false，且旧版本不支持，不传该参数
 段）；`rm -f` 把 Podman 的 `no such container`/`no container with name or ID` 视为
 已清理。环境另固定 `PUID`/`PGID`（组
 映射 Linux 用户）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
-`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<引导 URL>`。
+`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<引导 URL>`；并显式设置
+`SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 覆盖
+`HARDEN_DESKTOP=true` 的默认关闭，恢复文件侧栏与上传/下载（不要打开
+`SELKIES_UI_SIDEBAR_SHOW_APPS`、终端/sudo 或其他 HARDEN 限制）。上传默认落地容器内
+`~/Desktop`（位于持久 `/config` 下）；本地浏览器与容器之间因此多了一条文件传输通道，
+仍须平台登录 + 每容器随机 Selkies Basic Auth，不直接暴露容器端口。
 挂载 `<linux home>` 同路径读写（按 Owner 需求）和
 `$AGENT_BRIDGE_ROOT/data/browser-profiles/<user-key>/` 到 `/config`；root 运行时创建
 目录后 chown 到目标 Linux uid/gid。容器配置项（开关、镜像、空闲阈值、最大容器数 1–50
 （与端口池一致）、内存、CPU、`browser_internal_base_url`）持久化在
 `dsh_runtime_config` 并与现有运行配置共用 edit_token 快照；`browser_internal_base_url`
-留空时按服务监听地址推导为 `http://host.docker.internal:<svc port>`（回环/通配监听替换
-主机名）。容器复用必须同时匹配 target/group_key/linux_user 和镜像/内存/CPU/内部地址
+留空时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<svc port>`（http
+模式 `http`、https 模式 `https`；回环/通配监听替换主机名）。容器复用必须同时匹配 target/group_key/linux_user 和镜像/内存/CPU/内部地址
 指纹；这些配置或组映射/组归属变化时下次进入先回收重建，仅空闲阈值变化不重建；关闭
 开关后已有容器由代理访问或回收扫描停止、新会话明确拒绝。全局服务锁只做短暂内存/状态
 预留（端口选择、并发槽位、状态预写），Docker/HTTP 探测与删除在锁外执行；`stop_all`/
 `recover` 并行回收。PR/README 必须保留部署前提：Linux 宿主需让容器可达服务端口、防火墙
-限制来源、HTTPS 内部入口需 CA 信任、生产用户浏览器需 HTTPS、HTTPS 反向代理需保留
+限制来源、HTTPS 内部入口需 CA 信任（含 `mode = "https"` 时容器内浏览器需信任证书）、
+生产用户浏览器需 HTTPS、HTTPS 反向代理部署继续使用默认 http 监听模式并需保留
 `Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn 信任该代理来源（默认仅信任回环；其他
 代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止不可信客户端直达服务端口），否则明文
 Origin 校验会误拒 HTTPS 页面/WS。

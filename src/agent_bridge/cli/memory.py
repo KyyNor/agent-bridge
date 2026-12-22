@@ -113,7 +113,10 @@ def _hook_project_dir(payload: dict) -> Path:
 def claude_code_hook(
     action: Annotated[str, typer.Argument(help="claude-mem hook action")],
     profile: Annotated[str, typer.Option("--profile", help="Agent Bridge profile key")],
-    server_url: Annotated[str, typer.Option("--server-url", help="Agent Bridge API base URL")] = "http://127.0.0.1:8765",
+    server_url: Annotated[
+        str | None,
+        typer.Option("--server-url", help="Agent Bridge API base URL（默认按 server.toml 监听模式推导）"),
+    ] = None,
     scope: Annotated[str, typer.Option("--scope", help="Agent Bridge hook scope", hidden=True)] = "",
     event: Annotated[str | None, typer.Option("--event", help="Claude Code hook event name")] = None,
     matcher: Annotated[str | None, typer.Option("--matcher", help="Claude Code hook matcher")] = None,
@@ -131,7 +134,10 @@ def claude_code_hook(
             payload = {"value": payload}
         if scope == "user" and _project_has_agent_bridge_memory_hook(_hook_project_dir(payload)):
             raise typer.Exit(0)
-        client = AgentBridgeClient(server_url, default_user(getpass.getuser()))
+        if server_url:
+            client = AgentBridgeClient(server_url, default_user(getpass.getuser()))
+        else:
+            client = AgentBridgeClient.local(linux_user=default_user(getpass.getuser()))
         result = client.post_memory_hook(
             action,
             {

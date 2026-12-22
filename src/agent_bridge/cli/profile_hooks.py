@@ -36,9 +36,9 @@ def retrieval_probe_hook(
         typer.Option("--profile", help="Agent Bridge profile key"),
     ],
     server_url: Annotated[
-        str,
-        typer.Option("--server-url", help="Agent Bridge API base URL"),
-    ] = "http://127.0.0.1:8765",
+        str | None,
+        typer.Option("--server-url", help="Agent Bridge API base URL（默认按 server.toml 监听模式推导）"),
+    ] = None,
     timeout: Annotated[
         int,
         typer.Option("--timeout", min=1, max=30, help="探测超时秒数"),
@@ -59,7 +59,10 @@ def retrieval_probe_hook(
         prompt = str(payload.get("prompt") or "").strip()
         if not prompt:
             return
-        client = AgentBridgeClient(server_url, default_user(getpass.getuser()))
+        if server_url:
+            client = AgentBridgeClient(server_url, default_user(getpass.getuser()))
+        else:
+            client = AgentBridgeClient.local(linux_user=default_user(getpass.getuser()))
         result = client.post_retrieval_probe_hook(
             {
                 "profile_key": profile,

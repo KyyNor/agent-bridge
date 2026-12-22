@@ -48,6 +48,7 @@ from agent_bridge.agent_runtime.trace import (
     ToolTimingTracker,
     externalize_event_payloads,
 )
+from agent_bridge.core.config import local_mcp_url
 from agent_bridge.core.ids import new_run_id
 from agent_bridge.core.domain import AgentBridgeError, ConflictError, NotFound, ValidationError
 
@@ -112,7 +113,7 @@ class AgentService:
             )
         else:
             self.coding_agents = create_coding_agent_registry()
-        self.mcp_url = mcp_url or DEFAULT_MCP_URL
+        self.mcp_url = mcp_url or local_mcp_url(paths)
         self.base_run_dir: Path = paths.run_dir / "agent-runs"
         self.control_registry = RunControlRegistry()
         self.live_events = LiveAgentRunEventHub()

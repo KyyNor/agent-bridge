@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.agent_runtime.service import DEFAULT_MCP_URL
+from agent_bridge.core.config import local_mcp_url
 from agent_bridge.agent_workspace.adapters.dsh import (
     DSH_HOST,
     DSH_MAX_INSTANCES,
@@ -102,7 +102,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
         mcp_url: str | None = None,
         memory=None,
     ) -> None:
-        resolved_mcp_url = mcp_url or DEFAULT_MCP_URL
+        resolved_mcp_url = mcp_url or local_mcp_url(paths)
         adapter = self.adapter_class(
             configs=configs,
             launcher=launcher,

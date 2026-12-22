@@ -1129,6 +1129,10 @@ class BrowserContainerService:
             "--env", f"CUSTOM_USER={SELKIES_AUTH_USER}",
             "--env", f"SELKIES_BASIC_AUTH_PASSWORD_FILE={SELKIES_AUTH_PASSWORD_FILE}",
             "--env", f"SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:{port}",
+            # 镜像在 HARDEN_DESKTOP=true 下默认关闭 Selkies 文件传输与文件侧栏；
+            # 仅显式恢复上传/下载和文件侧栏，不打开应用侧栏、终端或 sudo。
+            "--env", "SELKIES_FILE_TRANSFERS=upload,download",
+            "--env", "SELKIES_UI_SIDEBAR_SHOW_FILES=true",
             "--env", f"SUBFOLDER={BROWSER_PROXY_PREFIX}",
             "--env", f"CHROME_CLI={bootstrap_url}",
             image,
@@ -1385,7 +1389,7 @@ class BrowserContainerService:
             host = "host.docker.internal"
         elif ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        return f"http://{host}:{server.port}"
+        return f"{server.scheme}://{host}:{server.port}"
 
     def _container_name(self, user_id: str) -> str:
         digest = hashlib.sha256(f"{self.paths.root}:{user_id}".encode("utf-8")).hexdigest()[:12]

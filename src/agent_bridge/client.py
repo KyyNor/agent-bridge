@@ -3,19 +3,43 @@
 from __future__ import annotations
 
 import getpass
+import ssl
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+
 class AgentBridgeClient:
-    def __init__(self, base_url: str, linux_user: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        linux_user: str,
+        *,
+        verify: bool | ssl.SSLContext = True,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.linux_user = linux_user
+        self.verify = verify
+
+    @classmethod
+    def local(cls, *, linux_user: str | None = None) -> "AgentBridgeClient":
+        """构造访问本机服务的客户端，按 ``server.toml`` 模式使用 http 或 https。"""
+        from agent_bridge.core.config import local_server_target
+
+        try:
+            base_url, verify = local_server_target()
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"读取 server.toml 配置失败: {exc}") from exc
+        return cls(
+            base_url=base_url,
+            linux_user=linux_user or getpass.getuser(),
+            verify=verify if verify is not None else True,
+        )
 
     @classmethod
     def from_config(cls) -> "AgentBridgeClient":
-        return cls(base_url="http://127.0.0.1:8765", linux_user=getpass.getuser())
+        return cls.local()
 
     def _headers(self) -> dict[str, str]:
         return {"X-Agent-Bridge-User": self.linux_user}
@@ -32,9 +56,14 @@ class AgentBridgeClient:
         raise RuntimeError(str(detail))
 
     def _request(self, method: str, path: str, *, timeout: float = 10.0, **kwargs: Any) -> httpx.Response:
-        response = getattr(httpx, method.lower())(
-            f"{self.base_url}{path}", headers=self._headers(), timeout=timeout, **kwargs,
-        )
+        request_kwargs: dict[str, Any] = {
+            "headers": self._headers(),
+            "timeout": timeout,
+            **kwargs,
+        }
+        if self.verify is not True:
+            request_kwargs["verify"] = self.verify
+        response = getattr(httpx, method.lower())(f"{self.base_url}{path}", **request_kwargs)
         self._raise(response)
         return response
 

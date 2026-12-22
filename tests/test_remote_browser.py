@@ -275,6 +275,10 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert env["SELKIES_BASIC_AUTH_PASSWORD_FILE"] == "/run/agent-bridge-selkies-password"
     assert "PASSWORD" not in env
     assert env["SELKIES_ALLOWED_ORIGINS"] == f"http://127.0.0.1:{port}"
+    # HARDEN_DESKTOP 下显式恢复 Selkies 文件上传/下载与文件侧栏，其余 HARDEN 限制保持关闭。
+    assert env["SELKIES_FILE_TRANSFERS"] == "upload,download"
+    assert env["SELKIES_UI_SIDEBAR_SHOW_FILES"] == "true"
+    assert "SELKIES_UI_SIDEBAR_SHOW_APPS" not in env
     assert env["SUBFOLDER"] == BROWSER_PROXY_PREFIX
     state_path = service.browser._state_path("user1")
     assert state_path.exists()
@@ -1417,3 +1421,24 @@ def test_availability_podman_pull_hint(service, linux_home) -> None:
     availability = service.browser.availability()
     assert availability["available"] is False
     assert "podman pull" in availability["reason"]
+
+
+def test_browser_internal_base_url_follows_https_server_mode(
+    service, wm_paths, self_signed_cert
+) -> None:
+    cert, key = self_signed_cert
+    wm_paths.config_dir.mkdir(parents=True, exist_ok=True)
+    wm_paths.server_config_path.write_text(
+        'host = "0.0.0.0"\nport = 8765\nadmins = ["root"]\n'
+        'mode = "https"\n'
+        f'ssl_certfile = "{cert}"\nssl_keyfile = "{key}"\n',
+        encoding="utf-8",
+    )
+    # 未显式配置 browser_internal_base_url 时，按 server.toml 的监听模式推导 scheme。
+    assert service.browser._internal_base_url({"internal_base_url": ""}) == "https://host.docker.internal:8765"
+    assert service.browser.session_cookie_secure() is True
+    # 显式配置仍优先，可覆盖为反代/内部地址。
+    assert (
+        service.browser._internal_base_url({"internal_base_url": "http://bridge.internal:9000/"})
+        == "http://bridge.internal:9000"
+    )

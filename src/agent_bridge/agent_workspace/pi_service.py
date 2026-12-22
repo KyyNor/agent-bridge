@@ -18,7 +18,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.agent_runtime.service import DEFAULT_MCP_URL
+from agent_bridge.core.config import local_mcp_url
 from agent_bridge.agent_workspace.adapters.pi import PiWorkspaceAdapter
 from agent_bridge.agent_workspace.launcher import PopenDshLauncher
 from agent_bridge.agent_workspace.pi_versions import (
@@ -53,7 +53,7 @@ class PiRuntimeService(WorkspaceRuntimeService):
         mcp_url: str | None = None,
         memory=None,
     ) -> None:
-        resolved_mcp_url = mcp_url or DEFAULT_MCP_URL
+        resolved_mcp_url = mcp_url or local_mcp_url(paths)
         adapter = PiWorkspaceAdapter(
             configs=configs,
             launcher=launcher,
