@@ -82,6 +82,18 @@ class PluginInstallFailure:
     installed_version: str | None = None
 
 
+@dataclass(frozen=True)
+class CleanupOutcome:
+    """受管 profile 清理结果：记录实际删除项与未完成项。"""
+
+    removed: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.failed
+
+
 def plugin_list_path() -> Path:
     return Path(__file__).parent / PLUGIN_LIST_FILENAME
 
@@ -169,19 +181,16 @@ def ensure_build_blocks(profile_dir: Path) -> bool:
     return True
 
 
-def plugin_install_lock_paths(config_dir: Path, profile_dir: Path) -> tuple[Path, ...]:
-    """插件安装器的运行锁可能位于 profile 或 DSH_HOME 下，两者均在受管目录内。"""
-    return (
-        Path(profile_dir) / PLUGIN_MANAGER_DIRNAME / PLUGIN_MANAGER_RUN_FILENAME,
-        Path(config_dir) / PLUGIN_MANAGER_DIRNAME / PLUGIN_MANAGER_RUN_FILENAME,
-    )
+def plugin_install_lock_paths(profile_dir: Path) -> tuple[Path, ...]:
+    """插件安装器运行锁仅位于当前受管 profile 目录内，避免误删同 DSH_HOME 其他 profile 的锁。"""
+    return (Path(profile_dir) / PLUGIN_MANAGER_DIRNAME / PLUGIN_MANAGER_RUN_FILENAME,)
 
 
-def has_plugin_install_lock(config_dir: Path, profile_dir: Path) -> bool:
-    """是否存在遗留的插件安装运行锁（需在启动任何 dsh 插件命令前清理）。"""
+def has_plugin_install_lock(profile_dir: Path) -> bool:
+    """当前受管 profile 内是否存在遗留安装运行锁（需在启动 dsh 插件命令前清理）。"""
     return any(
         path.exists() or path.is_symlink()
-        for path in plugin_install_lock_paths(config_dir, profile_dir)
+        for path in plugin_install_lock_paths(profile_dir)
     )
 
 
@@ -192,10 +201,13 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def _remove_managed_entry(path: Path) -> bool:
-    """删除受管目录内的文件/目录条目；不跟随符号链接到外部目标。"""
+def _remove_managed_entry(path: Path) -> tuple[bool, bool]:
+    """删除受管目录内的文件/目录条目；返回 ``(已删除, 失败)``。
+
+    不跟随符号链接删除外部目标：符号链接条目只 unlink 链接本身。
+    """
     if not path.exists() and not path.is_symlink():
-        return False
+        return False, False
     try:
         if path.is_symlink() or path.is_file():
             path.unlink()
@@ -203,32 +215,42 @@ def _remove_managed_entry(path: Path) -> bool:
             shutil.rmtree(path)
         else:
             path.unlink()
-        return True
+        return True, False
     except OSError as exc:
         logger.warning("DSH 插件恢复清理失败 path=%s 原因=%s", path, exc)
-        return False
+        return False, True
 
 
-def clear_plugin_install_locks(config_dir: Path, profile_dir: Path) -> list[Path]:
-    """清理遗留插件安装锁（只删除受管目录内的 ``.plugin-manager/run.json``）。"""
-    removed: list[Path] = []
-    root = Path(config_dir)
-    for path in plugin_install_lock_paths(config_dir, profile_dir):
+def clear_plugin_install_locks(profile_dir: Path) -> CleanupOutcome:
+    """清理当前受管 profile 内遗留的 ``.plugin-manager/run.json`` 锁。"""
+    root = Path(profile_dir)
+    removed: list[str] = []
+    failed: list[str] = []
+    for path in plugin_install_lock_paths(profile_dir):
         if not path.exists() and not path.is_symlink():
             continue
         if not _is_within(path.parent, root):
-            logger.warning("DSH 插件安装锁位于受管目录外，跳过清理 path=%s", path)
+            logger.warning(
+                "DSH 插件安装锁位于受管 profile 外，跳过清理 path=%s profile=%s",
+                path,
+                root,
+            )
+            failed.append(str(path))
             continue
         if path.is_dir() and not path.is_symlink():
             logger.warning("DSH 插件安装锁路径为目录，跳过清理 path=%s", path)
+            failed.append(str(path))
             continue
-        if _remove_managed_entry(path):
-            removed.append(path)
-    return removed
+        was_removed, remove_failed = _remove_managed_entry(path)
+        if was_removed:
+            removed.append(str(path))
+        elif remove_failed:
+            failed.append(str(path))
+    return CleanupOutcome(tuple(removed), tuple(failed))
 
 
-def remove_managed_profile_dependencies(config_dir: Path, profile_dir: Path) -> list[str]:
-    """删除受管 profile 内可重建的依赖产物，返回已清理条目名。
+def remove_managed_profile_dependencies(config_dir: Path, profile_dir: Path) -> CleanupOutcome:
+    """删除受管 profile 内可重建的依赖产物，返回实际清理结果。
 
     仅处理当前 profile 的 ``node_modules`` 与 ``pnpm-lock.yaml``；保留
     ``package.json``、profile 配置文件以及 DSH_HOME 下其他文件。调用方需先
@@ -241,31 +263,45 @@ def remove_managed_profile_dependencies(config_dir: Path, profile_dir: Path) -> 
             profile_dir,
             config_dir,
         )
-        return []
+        return CleanupOutcome(failed=(f"profile_outside:{profile}",))
     removed: list[str] = []
+    failed: list[str] = []
     for name in PROFILE_DEPENDENCY_ENTRIES:
-        if _remove_managed_entry(profile / name):
+        was_removed, remove_failed = _remove_managed_entry(profile / name)
+        if was_removed:
             removed.append(name)
-    return removed
+        elif remove_failed:
+            failed.append(name)
+    return CleanupOutcome(tuple(removed), tuple(failed))
+
+
+_DSH_ENGINE_MARKERS = (
+    "not compatible",
+    "incompatible",
+    "unsupported",
+    "does not satisfy",
+    "requires",
+    "required",
+    "mismatch",
+)
 
 
 def classify_plugin_failure(output: str) -> str:
     """把 pnpm/dsh 插件安装失败输出归为可操作诊断类别。"""
     text = output or ""
     upper = text.upper()
-    if "EEXIST" in upper or "ENOTEMPTY" in upper or "ERR_PNPM_EEXIST" in upper:
+    # 仅认 pnpm 的显式错误码，或同时包含 rename/node_modules 上下文的 EEXIST；
+    # 避免任意文件操作 EEXIST/ENOTEMPTY 触发受管 profile 破坏性清理。
+    if "ERR_PNPM_EEXIST" in upper or "ERR_PNPM_ENOTEMPTY" in upper:
+        return "eexist"
+    if "EEXIST" in upper and "RENAME" in upper and "NODE_MODULES" in upper:
         return "eexist"
     lower = text.lower()
-    for marker in (
-        "skipping profile bundle",
-        "engines.dsh",
-        "requires dsh",
-        "unsupported dsh",
-        "not compatible with",
-        "are not compatible",
-    ):
-        if marker in lower:
-            return "version_mismatch"
+    if "skipping profile bundle" in lower:
+        return "version_mismatch"
+    references_dsh = "engines.dsh" in lower or "@deepseek-ai/dsh" in lower
+    if references_dsh and any(marker in lower for marker in _DSH_ENGINE_MARKERS):
+        return "version_mismatch"
     return "generic"
 
 
@@ -275,7 +311,10 @@ def is_recoverable_plugin_failure(kind: str) -> bool:
 
 def plugin_failure_hint(kind: str) -> str:
     if kind == "eexist":
-        return "旧 profile 升级冲突（ERR_PNPM_EEXIST），需清理受管 profile 的 node_modules/pnpm-lock.yaml 后重装"
+        return (
+            "旧 profile 升级冲突（ERR_PNPM_EEXIST），需清理受管 profile 的"
+            " node_modules/pnpm-lock.yaml/.plugin-manager/run.json 后重装"
+        )
     if kind == "version_mismatch":
         return "插件版本与当前 DSH 运行时不兼容（可能报 skipping profile bundle），请升级受管插件"
     return "请检查工作台日志后重试"
@@ -307,17 +346,32 @@ def installed_plugin_version(profile_dir: Path, spec: str) -> str | None:
     return version if isinstance(version, str) and version else None
 
 
-def installed_version_mismatches(profile_dir: Path, specs: list[str]) -> list[tuple[str, str, str]]:
-    """返回 ``(包名, 已安装版本, 要求版本)`` 不匹配列表。"""
-    mismatches: list[tuple[str, str, str]] = []
+def installed_version_mismatches(
+    profile_dir: Path, specs: list[str]
+) -> list[tuple[str, str | None, str]]:
+    """返回精确版本插件的 ``(包名, 已安装版本或 None, 要求版本)`` 列表。
+
+    已安装包缺失或 package.json 不可读时按 ``None`` 报告为不一致，避免
+    marker 与磁盘脱节后仍被当作已安装。
+    """
+    mismatches: list[tuple[str, str | None, str]] = []
     for spec in specs:
         expected = spec_version(spec)
         if not expected:
             continue
         actual = installed_plugin_version(profile_dir, spec)
-        if actual is not None and actual != expected:
+        if actual != expected:
             mismatches.append((spec_package_name(spec), actual, expected))
     return mismatches
+
+
+def format_installed_mismatch(package: str, actual: str | None, expected: str) -> str:
+    if actual is None:
+        return f"{package} 未安装（要求 {expected}）"
+    return (
+        f"{package} 已安装 {actual}，要求 {expected}"
+        "（旧版本与当前 DSH 运行时不兼容，可能报 skipping profile bundle）"
+    )
 
 
 def describe_tui_plugin_failure(
@@ -326,36 +380,39 @@ def describe_tui_plugin_failure(
     specs: list[str],
     failures: list[PluginInstallFailure] | None = None,
 ) -> str:
-    """构造 TUI 插件安装失败的用户可见提示（保留既有前缀，补充版本/EEXIST 诊断）。"""
-    details: list[str] = []
-    mismatches = installed_version_mismatches(profile_dir, specs)
-    seen: set[str] = set()
-    for package, actual, expected in mismatches:
-        seen.add(package)
-        details.append(
-            f"{package} 已安装 {actual}，要求 {expected}"
-            "（旧版本与当前 DSH 运行时不兼容，可能报 skipping profile bundle）"
-        )
+    """构造 TUI 插件安装失败的用户可见提示（保留既有前缀，补充修复步骤）。"""
+    issues: dict[str, tuple[str | None, str]] = {}
     for failure in failures or []:
-        if failure.installed_version is None:
-            continue
         package = spec_package_name(failure.spec)
         expected = spec_version(failure.spec)
-        if package in seen or expected is None or failure.installed_version == expected:
+        if expected is None:
             continue
-        seen.add(package)
-        details.append(
-            f"{package} 已安装 {failure.installed_version}，要求 {expected}"
-            "（旧版本与当前 DSH 运行时不兼容，可能报 skipping profile bundle）"
-        )
+        if failure.installed_version is not None and failure.installed_version != expected:
+            issues.setdefault(package, (failure.installed_version, expected))
+    mismatches = installed_version_mismatches(profile_dir, specs)
+    for package, actual, expected in mismatches:
+        existing = issues.get(package)
+        if existing is None or (existing[0] is None and actual is not None):
+            issues[package] = (actual, expected)
+    details: list[str] = [
+        format_installed_mismatch(package, actual, expected)
+        for package, (actual, expected) in issues.items()
+    ]
     kinds = {failure.kind for failure in failures or []}
     if "eexist" in kinds:
         details.append(
             "pnpm 替换旧包目录报 ERR_PNPM_EEXIST，已尝试清理受管 profile 的"
             " node_modules/pnpm-lock.yaml 并重试"
         )
-    if "version_mismatch" in kinds and not mismatches:
+    if "version_mismatch" in kinds and not issues:
         details.append("检测到插件版本与当前 DSH 运行时不兼容（skipping profile bundle）")
+    if "lock_failed" in kinds:
+        details.append("受管 profile 的残留 pnpm 进程或 .plugin-manager/run.json 锁未能清理")
+    if details:
+        details.append(
+            "仍失败请清理该用户 profile 的 node_modules、pnpm-lock.yaml 与"
+            " .plugin-manager/run.json 后重试"
+        )
     base = "DSH TUI 插件未安装完成，请检查工作台日志后重试"
     if not details:
         return base

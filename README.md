@@ -316,14 +316,18 @@ node-pty 的能力（如 dsh-better-sidebar 的终端）由插件自身降级并
 pnpm 策略与旧 profile 恢复：受管 profile 的 `pnpm-workspace.yaml` 会合并写入
 `minimumReleaseAge: 0`（保留用户已有的其余键），避免 pnpm 11 默认 1440 分钟的
 发布龄期校验因老 profile 旧锁文件条目在内网源缺 metadata 时失败；受管插件均钉住
-精确版本。若发现遗留 `.plugin-manager/run.json` 锁，会限定清理当前受管 profile
-目录内的 `node_modules`、`pnpm-lock.yaml` 与锁文件，并按命令行包含该 profile
-路径且属于目标 Linux 用户的限定终止残留 pnpm 进程；`dsh plugin add` 报
+精确版本。若发现当前受管 profile 目录内遗留 `.plugin-manager/run.json` 锁，
+会限定清理该 profile 的 `node_modules`、`pnpm-lock.yaml` 与锁文件（不触碰
+DSH_HOME 根级锁，避免误删同 DSH_HOME 其他 profile 的锁），并按命令行包含该
+profile 路径且属于目标 Linux 用户的限定终止残留 pnpm 进程；`dsh plugin add` 报
 `ERR_PNPM_EEXIST`（旧 profile 包目录内嵌 `node_modules`，pnpm 11 原地升级重命名
 冲突）时，只在受管 profile 内清理并重试一次（重置安装标记后重装完整名单，保留
-`package.json` 等用户配置）。Web/TUI/DSH Bots 的受管 profile 目录与策略互相
-隔离；其他失败仍不阻塞启动并在下次启动自动重试。内网 npm 镜像缺包/500 属于
-运维侧配置，本仓库无法替代。
+`package.json` 等用户配置）。写入成功指纹前与指纹命中路径都会校验精确版本插件
+实际存在且版本一致；缺失/不一致时不写成功状态、重置标记并清理受管 profile 后
+重装（按提示手工清理后下次启动会重装）。TUI 启动失败的报错会包含旧版本不兼容/
+EEXIST 诊断及手工清理 `node_modules`、`pnpm-lock.yaml`、`.plugin-manager/run.json`
+的步骤。Web/TUI/DSH Bots 的受管 profile 目录与策略互相隔离；其他失败仍不阻塞
+启动并在下次启动自动重试。内网 npm 镜像缺包/500 属于运维侧配置，本仓库无法替代。
 
 ### DSH Bots
 

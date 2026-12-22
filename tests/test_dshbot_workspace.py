@@ -68,9 +68,31 @@ class FakeLauncher:
         self.order.append(("start", process.pid))
         return process
 
+    @staticmethod
+    def _materialize_added_package(command: list[str], env: dict[str, str]) -> None:
+        if len(command) < 6 or command[1] != "plugin" or command[4] != "add":
+            return
+        dsh_home = env.get("DSH_HOME")
+        if not dsh_home:
+            return
+        profile = command[3]
+        spec = command[5]
+        if "@" in spec[1:]:
+            name, _, version = spec.rpartition("@")
+        else:
+            name, version = spec, "0.0.0"
+        package_dir = (
+            Path(dsh_home) / "profiles" / profile / "node_modules" / Path(*name.split("/"))
+        )
+        package_dir.mkdir(parents=True, exist_ok=True)
+        (package_dir / "package.json").write_text(
+            json.dumps({"name": name, "version": version}), encoding="utf-8"
+        )
+
     def run_once(self, *, command, env, cwd, identity, timeout_seconds):
         self.once_calls.append(list(command))
         self.order.append(("install", command[-1]))
+        self._materialize_added_package(list(command), dict(env))
         return RunCommandResult(returncode=0, stdout="installed", stderr="")
 
 

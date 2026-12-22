@@ -102,13 +102,13 @@ class DshTerminalAdapter(TerminalAdapter, DshWorkspaceAdapter):
         mismatches = plugins.installed_version_mismatches(profile_dir, specs)
         if mismatches:
             detail = "；".join(
-                f"{package} 已安装 {actual}，要求 {expected}"
+                plugins.format_installed_mismatch(package, actual, expected)
                 for package, actual, expected in mismatches
             )
             message = (
-                f"DSH TUI 插件版本不匹配：{detail}"
-                "（旧版本与当前 DSH 运行时不兼容，可能报 skipping profile bundle）；"
-                "请清理该用户 profile 的 node_modules 与 pnpm-lock.yaml 后重新进入终端"
+                f"DSH TUI 插件版本不匹配：{detail}；"
+                "请清理该用户 profile 的 node_modules、pnpm-lock.yaml 与"
+                " .plugin-manager/run.json 后重新进入终端"
             )
             logger.warning(
                 "DSH TUI 插件版本不匹配 user=%s profile=%s mismatches=%s",

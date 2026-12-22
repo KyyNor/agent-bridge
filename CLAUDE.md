@@ -454,12 +454,17 @@ DSH 专属语义（`dsh/`）：
   源上全量校验失败）：pnpm 10 默认拦截依赖构建并留待定告警，node-pty 又无 Linux
   预编译、构建需工具链与 Node headers——默认跳过保证整份名单装得上，终端等能力
   由插件自行降级。Web/TUI/DSH Bots 的受管 profile 共用该逻辑但各自隔离目录。
-  插件安装遇到遗留 `.plugin-manager/run.json` 锁时，仅清理当前受管 profile
-  目录内的 `node_modules`、`pnpm-lock.yaml` 与锁文件，并按命令行含该 profile
-  路径且属目标 Linux 用户的限定终止残留 pnpm 进程；`dsh plugin add` 报
-  `ERR_PNPM_EEXIST` 等可恢复冲突时只在受管 profile 内清理并重试一次（重置
+  插件安装遇到当前受管 profile 目录内遗留的 `.plugin-manager/run.json` 锁
+  （不触碰 DSH_HOME 根级锁，避免误删同 DSH_HOME 其他 profile 的锁）时，仅清理
+  该 profile 的 `node_modules`、`pnpm-lock.yaml` 与锁文件，并按命令行含该
+  profile 路径且属目标 Linux 用户的限定终止残留 pnpm 进程；`dsh plugin add`
+  报 `ERR_PNPM_EEXIST` 等可恢复冲突时只在受管 profile 内清理并重试一次（重置
   marker 后重装完整名单，不动 `package.json` 等用户配置），其他失败保持
-  「下次启动自动重试」。TUI 启动失败会带出旧插件版本不兼容/EEXIST 的明确提示；
+  「下次启动自动重试」。写入成功指纹前必须校验精确版本插件确实存在且版本
+  一致；指纹命中路径同样轻量校验 marker 与实际版本，缺失/不一致时不写成功
+  状态、重置 marker 并清理受管 profile 后重装（手动清理后下次启动会重装）。
+  TUI 启动失败会带出旧插件版本不兼容/EEXIST 的明确提示及手工清理
+  `node_modules`、`pnpm-lock.yaml`、`.plugin-manager/run.json` 的步骤；
   Web/DSH Bots 失败仍只记 warning 不阻塞启动。
 - `dsh_group_configs`/`dsh_runtime_config` 两张表经 `DshConfigRepository` 持久化；
   `api_key` 沿用“只返回 api_key_set + clear_api_key”的敏感配置模式。

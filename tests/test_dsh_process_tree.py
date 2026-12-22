@@ -140,3 +140,20 @@ def test_pnpm_processes_for_path_matches_only_scoped_pnpm(tmp_path: Path) -> Non
     )
     # 没有 /proc 时退回 ps 或空集，不抛错
     assert process_tree.pnpm_processes_for_path(profile, proc_root=proc) == {100, 101}
+
+
+def test_pnpm_processes_for_path_ps_fallback(monkeypatch) -> None:
+    from agent_bridge.agent_workspace import process_tree as impl
+
+    class Completed:
+        stdout = (
+            "  100  501 pnpm --dir /tmp/home/profiles/tui add x\n"
+            "  101  501 pnpm --dir /tmp/home/profiles/web add x\n"
+            "  102  501 node /usr/local/bin/dsh --dir /tmp/home/profiles/tui\n"
+            "  103  999 pnpm --dir /tmp/home/profiles/tui add x\n"
+        )
+
+    monkeypatch.setattr(impl, "_default_proc_root", lambda: None)
+    monkeypatch.setattr(impl.subprocess, "run", lambda *args, **kwargs: Completed())
+    matched = impl.pnpm_processes_for_path("/tmp/home/profiles/tui", uid=501)
+    assert matched == {100}
