@@ -107,7 +107,8 @@ def test_backend_config_missing_required_field(tmp_path: Path):
 def test_legacy_pageindex_backend_config_is_skipped_with_warning(tmp_path: Path, caplog) -> None:
     paths = AgentBridgePaths.from_root(tmp_path)
     _write_config(paths.config_dir, (
-        'host = "127.0.0.1"\nport = 8765\nadmins = ["root"]\n\n'
+        'host = "127.0.0.1"\nport = 8765\nadmins = ["root"]\n'
+        'default_backend = "pageindex-main"\n\n'
         '[backends.mock]\nbackend_type = "mock"\n\n'
         '[backends.pageindex-main]\nbackend_type = "pageindex"\n'
         'base_url = "http://litellm.internal/v1"\n'
@@ -116,6 +117,7 @@ def test_legacy_pageindex_backend_config_is_skipped_with_warning(tmp_path: Path,
         backends = load_backend_configs(paths)
     assert [b.slug for b in backends] == ["mock"]
     assert "PageIndex 后端配置已忽略" in caplog.text
+    assert "default_backend 指向已移除的 PageIndex 后端" in caplog.text
     assert "litellm.internal" not in caplog.text
 
 
