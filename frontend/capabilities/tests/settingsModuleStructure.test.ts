@@ -137,6 +137,20 @@ test('各设置模块保留原有配置项、危险确认与可见错误反馈',
   assert.match(gateway, /listTopLevelMcpTools/)
 })
 
+test('公共模型连接支持清空回未配置状态（二次确认与成功/失败提示）', () => {
+  const models = read('src/views/settings/ModelsSettingsView.vue')
+  assert.match(models, /clearRetrievalProbeLlmConfig/)
+  assert.match(models, /清空配置/)
+  assert.match(models, /confirm\(\{/)
+  assert.match(models, /确认清空/)
+  assert.match(models, /base_url: ''/)
+  assert.match(models, /model: ''/)
+  assert.match(models, /clear_api_key: true/)
+  assert.match(models, /公共模型连接已清空/)
+  assert.match(models, /清空公共模型连接失败/)
+  assert.match(models, /retrievalProbeLlmConfigured/)
+})
+
 test('用户与权限页沿用现有页面并统一维护管理员术语', () => {
   const view = read('src/views/system/AccessControlView.vue')
   const groups = read('src/views/system/AccessGroupManagementView.vue')

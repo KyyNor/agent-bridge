@@ -950,6 +950,21 @@ class AgentWorkspaceProxyMiddleware:
         target = runtime.require_runtime_target(user_id, scope=workspace_scope)
         if target is not None:
             return target
+        browser = getattr(self.service, "browser", None)
+        is_stopping = getattr(browser, "is_stopping", None)
+        if callable(is_stopping):
+            try:
+                stopping = bool(is_stopping(user_id))
+            except Exception:
+                stopping = False
+            if stopping:
+                logger.info(
+                    "远程浏览器正在停止，跳过工作台按需启动 agent=%s user=%s scope=%s",
+                    agent,
+                    user_id,
+                    workspace_scope,
+                )
+                return None
         logger.info(
             "工作台按需启动 agent=%s user=%s scope=%s", agent, user_id, workspace_scope
         )

@@ -23,10 +23,14 @@ from starlette.websockets import WebSocketDisconnect
 import base64
 
 from agent_bridge.agent_workspace.browser_service import (
+    ALLOWED_NEXT_PREFIXES,
     BROWSER_BOOTSTRAP_PATH,
     BROWSER_BOOTSTRAP_TTL_SECONDS,
+    BROWSER_CHROMIUM_STARTUP_FLAGS,
     BROWSER_PROXY_PREFIX,
+    BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS,
     CHROME_SPKI_FLAG,
+    PODMAN_STOP_GRACE_SECONDS,
     BrowserBootstrapTicketRegistry,
     BrowserContainerError,
     DockerCliBrowserRuntime,
@@ -222,6 +226,12 @@ def test_bootstrap_ticket_is_one_time_scoped_and_expires() -> None:
     second = registry.issue(user_id="user1", user_name="用户一", next_path="/agent-workspace-pi-shared/")
     assert registry.consume(first) is None
     assert registry.consume(second)["next_path"] == "/agent-workspace-pi-shared/"
+    assert "/agent-workspace-orca/" in ALLOWED_NEXT_PREFIXES
+    assert "/agent-workspace-orca-shared/" in ALLOWED_NEXT_PREFIXES
+    orca_token = registry.issue(
+        user_id="user1", user_name="用户一", next_path="/agent-workspace-orca/"
+    )
+    assert registry.consume(orca_token)["next_path"] == "/agent-workspace-orca/"
     for bad in ("https://evil.example/", "//evil.example/", "/agent-bridge/", "/agent-workspace"):
         with pytest.raises(ValidationError):
             registry.issue(user_id="user1", user_name="用户一", next_path=bad)
@@ -297,9 +307,11 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert state["target_key"].startswith("dsh:personal:")
     assert state["image"] == "lscr.io/linuxserver/chromium:version-4e17f678"
     assert state["memory_mb"] == 2048 and state["cpus"] == 2.0
-    bootstrap_url = env["CHROME_CLI"]
-    # http 模式不追加证书公钥指纹放行参数。
-    assert CHROME_SPKI_FLAG not in bootstrap_url
+    chrome_cli = env["CHROME_CLI"]
+    # 启动参数固定带 crash restore 抑制；http 模式不追加证书公钥指纹放行参数。
+    assert chrome_cli.startswith(BROWSER_CHROMIUM_STARTUP_FLAGS + " ")
+    assert CHROME_SPKI_FLAG not in chrome_cli
+    bootstrap_url = chrome_cli.split(" ")[-1]
     assert bootstrap_url.startswith("http://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH)
     ticket = parse_qs(urlsplit(bootstrap_url).query)["ticket"][0]
     consumed = service.browser.consume_bootstrap_ticket(ticket)
@@ -638,6 +650,7 @@ def _install_workspace_authorizer(service) -> None:
         "dsh": ("/agent-workspace/", "/agent-workspace-shared/"),
         "pi": ("/agent-workspace-pi/", "/agent-workspace-pi-shared/"),
         "dshbot": ("/agent-workspace-dshbot/", "/agent-workspace-dshbot-shared/"),
+        "orca": ("/agent-workspace-orca/", "/agent-workspace-orca-shared/"),
     }
 
     class FakeWorkspaceRuntime:
@@ -685,7 +698,7 @@ def browser_app(wm_paths, tmp_path):
 
 def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
     app, service, docker, _home = browser_app
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         headers = {"X-Agent-Bridge-User": "user1"}
         # 未登录拒绝
         assert client.post("/api/v1/agent-workspace/browser/session", json={"agent": "dsh"}).status_code == 401
@@ -710,7 +723,8 @@ def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
         assert len(docker.runs) == 1
 
         chrome_cli = _env_value(docker.runs[0]["args"], "CHROME_CLI")
-        ticket = parse_qs(urlsplit(chrome_cli).query)["ticket"][0]
+        assert chrome_cli.startswith(BROWSER_CHROMIUM_STARTUP_FLAGS + " ")
+        ticket = parse_qs(urlsplit(chrome_cli.split(" ")[-1]).query)["ticket"][0]
         bootstrap = client.get(
             f"{BROWSER_BOOTSTRAP_PATH}?ticket={ticket}", follow_redirects=False
         )
@@ -748,7 +762,7 @@ def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
             )
             proxied = client.get(
                 "/agent-browser/assets/app.js",
-                headers={**cookie_headers, "Origin": "http://testserver"},
+                headers={**cookie_headers, "Origin": "http://localhost"},
             )
             assert proxied.status_code == 200
             assert proxied.text == "selkies-app"
@@ -785,6 +799,87 @@ def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
 
         # 服务退出 stop_all 清理（容器已在停止接口移除）
         assert all(not info["running"] for info in docker.containers.values())
+
+
+def test_browser_api_accepts_orca_and_bootstraps_orca_workspace(browser_app) -> None:
+    app, service, docker, _home = browser_app
+    with TestClient(app, base_url="http://localhost") as client:
+        headers = {"X-Agent-Bridge-User": "user1"}
+        response = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "orca", "scope": "personal", "profile_key": "profile-a"},
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["agent"] == "orca"
+        assert payload["workspace_url"] == "/agent-workspace-orca/"
+        assert payload["profile_key"] == "profile-a"
+        assert len(docker.runs) == 1
+        chrome_cli = _env_value(docker.runs[0]["args"], "CHROME_CLI")
+        assert BROWSER_CHROMIUM_STARTUP_FLAGS in chrome_cli
+        ticket = parse_qs(urlsplit(chrome_cli).query)["ticket"][0]
+        bootstrap = client.get(
+            f"{BROWSER_BOOTSTRAP_PATH}?ticket={ticket}", follow_redirects=False
+        )
+        assert bootstrap.status_code == 303
+        assert bootstrap.headers["location"] == "/agent-workspace-orca/"
+
+        shared = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "orca", "scope": "shared", "profile_key": None},
+        )
+        assert shared.status_code == 200, shared.text
+        assert shared.json()["workspace_url"] == "/agent-workspace-orca-shared/"
+        assert shared.json()["agent"] == "orca"
+
+
+def test_browser_api_rejects_insecure_external_http_and_allows_local_or_proxy_https(browser_app) -> None:
+    app, _service, docker, _home = browser_app
+    headers = {"X-Agent-Bridge-User": "user1"}
+    with TestClient(app, base_url="http://10.0.0.222:18080") as client:
+        rejected = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "orca", "scope": "personal"},
+        )
+        assert rejected.status_code == 400, rejected.text
+        assert "HTTPS" in rejected.json()["detail"]
+        assert docker.runs == []
+        proxied = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers={**headers, "X-Forwarded-Proto": "https"},
+            json={"agent": "orca", "scope": "personal"},
+        )
+        assert proxied.status_code == 200, proxied.text
+    with TestClient(app, base_url="http://127.0.0.1:18080") as client:
+        local = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "dsh", "scope": "personal"},
+        )
+        assert local.status_code == 200, local.text
+    with TestClient(app, base_url="https://10.0.0.222:18443") as client:
+        secure = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "pi", "scope": "personal"},
+        )
+        assert secure.status_code == 200, secure.text
+
+
+def test_secure_context_helper_cases() -> None:
+    from agent_bridge.api.routes.workspace_browser import browser_request_secure_context_ok
+
+    assert browser_request_secure_context_ok("https", "10.0.0.222:18443")
+    assert browser_request_secure_context_ok("wss", "10.0.0.222:18443")
+    assert browser_request_secure_context_ok("http", "localhost:18080")
+    assert browser_request_secure_context_ok("http", "127.0.0.1:18080")
+    assert browser_request_secure_context_ok("http", "[::1]:18080")
+    assert browser_request_secure_context_ok("http", "10.0.0.222:18080", "https")
+    assert not browser_request_secure_context_ok("http", "10.0.0.222:18080")
+    assert not browser_request_secure_context_ok("http", "10.0.0.222:18080", "http")
 
 
 def test_browser_proxy_accepts_https_origin_behind_tls_reverse_proxy(browser_app) -> None:
@@ -827,7 +922,7 @@ def test_browser_api_degrades_when_docker_unavailable(browser_app) -> None:
     app, service, _docker, _home = browser_app
     service.browser._docker = FakeDocker(available=False)
     service.browser._clear_availability_cache()
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         headers = {"X-Agent-Bridge-User": "user1"}
         catalog = client.get("/api/v1/agent-workspace/agents", headers=headers)
         assert catalog.status_code == 200
@@ -886,7 +981,7 @@ def test_browser_websocket_proxy_relays_large_binary_frames_and_checks_origin(br
     server = _EchoWebSocketServer()
     server.start()
     try:
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://localhost") as client:
             headers = {"X-Agent-Bridge-User": "user1"}
             created = client.post(
                 "/api/v1/agent-workspace/browser/session",
@@ -1081,6 +1176,192 @@ def test_cli_runtime_detects_runtime_kind_and_caches() -> None:
     assert status["runtime"] == "docker"
     assert status["network_isolation"] == "icc_disabled"
     assert status["version"] == "29.8.2"
+
+
+def test_podman_remove_stops_with_grace_then_rm_force() -> None:
+    calls: list[tuple[list[str], float | None]] = []
+
+    def handler(args, *, timeout=None):
+        calls.append((list(args), timeout))
+        if args[:2] == ["stop", "-t"]:
+            assert args == ["stop", "-t", str(PODMAN_STOP_GRACE_SECONDS), "ref-1"]
+            return _completed(args)
+        if args[:2] == ["rm", "-f"]:
+            return _completed(args)
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = handler
+    assert runtime.remove("ref-1") is True
+    assert [args for args, _ in calls] == [
+        ["stop", "-t", str(PODMAN_STOP_GRACE_SECONDS), "ref-1"],
+        ["rm", "-f", "ref-1"],
+    ]
+
+
+def test_podman_remove_continues_after_stop_failure_and_is_idempotent() -> None:
+    calls: list[list[str]] = []
+
+    def handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args[0] == "stop":
+            return _completed(args, rc=125, stderr="Error: unexpected stop failure")
+        if args[0] == "rm":
+            return _completed(args, stdout="ref-2\n")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = handler
+    assert runtime.remove("ref-2") is True
+    assert calls == [
+        ["stop", "-t", str(PODMAN_STOP_GRACE_SECONDS), "ref-2"],
+        ["rm", "-f", "ref-2"],
+    ]
+
+    def missing_handler(args, *, timeout=None):
+        if args[0] == "stop":
+            return _completed(args, rc=125, stderr="Error: no such container ref-3")
+        return _completed(args, rc=125, stderr="Error: no container with name or ID ref-3 found")
+
+    missing = DockerCliBrowserRuntime(docker_bin="podman")
+    missing._run = missing_handler
+    assert missing.remove("ref-3") is True
+
+    def timed_out(args, *, timeout=None):
+        if args[0] == "stop":
+            raise subprocess.TimeoutExpired(args, timeout or 0)
+        return _completed(args, stdout="ref-4\n")
+
+    timeout_runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    timeout_runtime._run = timed_out
+    assert timeout_runtime.remove("ref-4") is True
+
+    def failed_rm(args, *, timeout=None):
+        if args[0] == "stop":
+            return _completed(args)
+        return _completed(args, rc=125, stderr="Error: container is stopping")
+
+    failing = DockerCliBrowserRuntime(docker_bin="podman")
+    failing._run = failed_rm
+    assert failing.remove("ref-5") is False
+
+
+def test_docker_remove_keeps_single_rm_force_call() -> None:
+    calls: list[list[str]] = []
+
+    def handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args == ["version"]:
+            return _completed(args, stdout="Docker version 29.8.2, build abc\n")
+        if args[:2] == ["rm", "-f"]:
+            return _completed(args)
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="docker")
+    runtime._run = handler
+    assert runtime.remove("docker-ref") is True
+    assert calls == [["version"], ["rm", "-f", "docker-ref"]]
+
+
+def test_stop_user_session_marks_stopping_and_suppresses_runtime_autostart(
+    browser_app, monkeypatch
+) -> None:
+    app, service, docker, _home = browser_app
+    with TestClient(app, base_url="http://localhost") as client:
+        headers = {"X-Agent-Bridge-User": "user1"}
+        created = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "dsh", "scope": "personal"},
+        )
+        assert created.status_code == 200, created.text
+        entered = threading.Event()
+        release = threading.Event()
+        original_remove = docker.remove
+
+        def blocking_remove(ref: str) -> bool:
+            entered.set()
+            assert release.wait(5), "测试未释放 remove"
+            return original_remove(ref)
+
+        monkeypatch.setattr(docker, "remove", blocking_remove)
+        result: dict = {}
+
+        def run_stop():
+            result["payload"] = service.browser.stop_user_session("user1")
+
+        thread = threading.Thread(target=run_stop)
+        thread.start()
+        assert entered.wait(5)
+        assert service.browser.is_stopping("user1") is True
+
+        # 工作台代理在远程浏览器停止窗口内不得按需启动 runtime。
+        from agent_bridge.api.workspace_proxy import AgentWorkspaceProxyMiddleware
+        from agent_bridge.access_control.identity import IdentityConfig, RequestIdentityResolver
+
+        ensure_calls: list[str] = []
+
+        class FakeRuntime:
+            def require_runtime_target(self, user_id: str, *, scope: str = "personal"):
+                return None
+
+            def ensure_running(self, user_id: str, **kwargs):
+                ensure_calls.append(user_id)
+                return {"status": "running"}
+
+        class FakeService:
+            browser = service.browser
+
+            def workspace_runtime(self, agent: str, *, mode: str = "web"):
+                return FakeRuntime()
+
+        middleware = AgentWorkspaceProxyMiddleware(
+            app=lambda *args: None,
+            service=FakeService(),
+            identity_resolver=RequestIdentityResolver(IdentityConfig()),
+        )
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/agent-workspace/",
+            "query_string": b"",
+            "headers": [(b"x-agent-bridge-user", b"user1")],
+        }
+        sent: list[dict] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        asyncio.run(middleware(scope, receive, send))
+        assert ensure_calls == []
+        assert any(msg.get("status") == 404 for msg in sent if msg["type"] == "http.response.start")
+
+        release.set()
+        thread.join(timeout=5)
+        assert result["payload"] == {"user_id": "user1", "stopped": True}
+        assert service.browser.is_stopping("user1") is False
+        assert docker.runs
+
+
+def test_stop_user_session_failure_keeps_short_autostart_cooldown(browser_app, monkeypatch) -> None:
+    app, service, docker, _home = browser_app
+    with TestClient(app, base_url="http://localhost") as client:
+        headers = {"X-Agent-Bridge-User": "user1"}
+        created = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "pi", "scope": "personal"},
+        )
+        assert created.status_code == 200, created.text
+        monkeypatch.setattr(docker, "remove", lambda ref: False)
+        stopped = service.browser.stop_user_session("user1")
+        assert stopped["stopped"] is False
+        assert service.browser.is_stopping("user1") is True
+        service.browser._autostart_suppressed_until["user1"] = time.monotonic() - 1
+        assert service.browser.is_stopping("user1") is False
 
 
 def test_podman_status_version_fallbacks_and_unavailable() -> None:
@@ -1287,6 +1568,15 @@ def test_cli_runtime_podman_lifecycle_commands() -> None:
 
     def handler(args, *, timeout=None):
         calls.append(list(args))
+        if args[:2] == ["stop", "-t"]:
+            ref = args[3]
+            if ref == "gone":
+                return _completed(
+                    args,
+                    rc=125,
+                    stderr='Error: no container with name or ID "gone" found: no such container\n',
+                )
+            return _completed(args)
         if args[:2] == ["rm", "-f"]:
             if args[2] == "gone":
                 return _completed(
@@ -1370,6 +1660,12 @@ def test_service_starts_and_stops_podman_container_via_cli(service, linux_home, 
                 if ref in {cid, info["name"]}:
                     return _completed(args, stdout="true\n" if info["running"] else "false\n")
             return _completed(args, rc=1, stderr="no such container")
+        if args[:2] == ["stop", "-t"]:
+            ref = args[3]
+            for cid, info in containers.items():
+                if ref in {cid, info["name"]}:
+                    info["running"] = False
+            return _completed(args)
         if args[:2] == ["rm", "-f"]:
             ref = args[2]
             for cid, info in containers.items():
@@ -1566,13 +1862,15 @@ def test_https_mode_chrome_cli_scopes_spki_and_rebuilds_on_cert_rotation(
     expected = _expected_spki_fingerprint(cert)
     chrome_cli = _env_value(args, "CHROME_CLI")
     parts = chrome_cli.split(" ")
-    assert len(parts) == 2
-    assert parts[0] == f"{CHROME_SPKI_FLAG}={expected}"
-    assert parts[1].startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
+    startup_flags = BROWSER_CHROMIUM_STARTUP_FLAGS.split(" ")
+    assert parts[:len(startup_flags)] == startup_flags
+    assert parts[len(startup_flags)] == f"{CHROME_SPKI_FLAG}={expected}"
+    assert len(parts) == len(startup_flags) + 2
+    assert parts[-1].startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
     # 只放行该证书公钥指纹，不使用全局忽略证书错误的参数。
     assert all("--ignore-certificate-errors" != token for token in args)
     assert all(not token.startswith("--ignore-certificate-errors=") for token in args)
-    ticket = parse_qs(urlsplit(parts[1]).query)["ticket"][0]
+    ticket = parse_qs(urlsplit(parts[-1]).query)["ticket"][0]
     assert service.browser.consume_bootstrap_ticket(ticket)["user_id"] == "user1"
 
     # 证书轮换后（SPKI 变化）下次进入必须重建容器并换用新指纹。
@@ -1586,7 +1884,8 @@ def test_https_mode_chrome_cli_scopes_spki_and_rebuilds_on_cert_rotation(
     rotated_expected = _expected_spki_fingerprint(cert)
     assert rotated_expected != expected
     rotated_cli = _env_value(docker.runs[1]["args"], "CHROME_CLI")
-    assert rotated_cli.split(" ")[0] == f"{CHROME_SPKI_FLAG}={rotated_expected}"
+    rotated_parts = rotated_cli.split(" ")
+    assert rotated_parts[len(startup_flags)] == f"{CHROME_SPKI_FLAG}={rotated_expected}"
     assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
 
 
@@ -1613,5 +1912,8 @@ def test_https_mode_spki_failure_keeps_plain_bootstrap_url(
     assert session["status"] == "running"
     chrome_cli = _env_value(docker.runs[0]["args"], "CHROME_CLI")
     assert CHROME_SPKI_FLAG not in chrome_cli
-    assert chrome_cli.startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
+    assert chrome_cli.startswith(
+        BROWSER_CHROMIUM_STARTUP_FLAGS + " https://host.docker.internal:8765"
+        + BROWSER_BOOTSTRAP_PATH + "?ticket="
+    )
     assert any("SPKI" in record.getMessage() for record in caplog.records)

@@ -117,7 +117,7 @@ class DshWorkspaceAuthorizeRequest(BaseModel):
 class WorkspaceBrowserSessionRequest(DshWorkspaceAuthorizeRequest):
     """远程浏览器进入参数：目标 Agent、范围与能力平面。"""
 
-    agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot)$")
+    agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot|orca)$")
 
 
 class ChangeAdminPasswordRequest(BaseModel):
@@ -516,8 +516,9 @@ class ClaudeMemConfigRequest(BaseModel):
 
 
 class RetrievalProbeLlmConfigRequest(BaseModel):
-    base_url: str = Field(min_length=1, max_length=2048)
-    model: str = Field(min_length=1, max_length=256)
+    # base_url 与 model 同时为空表示清空公共模型连接，回到未配置状态。
+    base_url: str = Field(max_length=2048)
+    model: str = Field(max_length=256)
     api_key: str | None = Field(default=None, max_length=4096)
     clear_api_key: bool = False
     expected_edit_token: str | None = None

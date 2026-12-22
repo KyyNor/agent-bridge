@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
   WEB_WORKSPACE_DISABLED_REASON,
   WEB_WORKSPACE_ENABLED,
   currentWebWorkspaceUnavailableReason,
   normalizeWorkspaceMode,
+  remoteBrowserSecurityReason,
   webWorkspaceUnavailableReason,
 } from '../src/lib/workspaceBrowser'
 const features = { hasOwn: true, clone: true, colorMix: true }
@@ -30,4 +32,23 @@ test('未知内核按特性检测；Web 工作台临时停用时默认改为网�
   // 缺省或未知值不再默认选中 Web。
   assert.equal(normalizeWorkspaceMode('bad'), 'terminal')
   assert.equal(normalizeWorkspaceMode(undefined), 'terminal')
+})
+
+test('远程浏览器要求安全上下文：HTTPS、localhost 与回环地址允许，外部 HTTP 禁用并说明原因', () => {
+  const context = (isSecureContext: boolean, protocol: string, hostname: string) => ({
+    isSecureContext, protocol, hostname,
+  })
+  assert.equal(remoteBrowserSecurityReason(context(true, 'https:', '10.0.0.222')), null)
+  // 反向代理终止 TLS 时浏览器看到 HTTPS（isSecureContext=true），不受影响。
+  assert.equal(remoteBrowserSecurityReason(context(true, 'https:', 'bridge.internal')), null)
+  assert.equal(remoteBrowserSecurityReason(context(true, 'http:', 'localhost')), null)
+  assert.equal(remoteBrowserSecurityReason(context(false, 'http:', 'localhost')), null)
+  assert.equal(remoteBrowserSecurityReason(context(false, 'http:', '127.0.0.1')), null)
+  assert.equal(remoteBrowserSecurityReason(context(false, 'http:', '[::1]')), null)
+  assert.equal(
+    remoteBrowserSecurityReason(context(false, 'http:', '10.0.0.222')),
+    REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
+  )
+  assert.match(REMOTE_BROWSER_INSECURE_CONTEXT_REASON, /HTTPS/)
+  assert.match(REMOTE_BROWSER_INSECURE_CONTEXT_REASON, /localhost/)
 })

@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { currentWebWorkspaceUnavailableReason, type WorkspaceMode } from '../../lib/workspaceBrowser'
+import {
+  currentRemoteBrowserUnavailableReason,
+  currentWebWorkspaceUnavailableReason,
+  type WorkspaceMode,
+} from '../../lib/workspaceBrowser'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ExternalLink } from '@lucide/vue'
@@ -44,6 +48,7 @@ const selectedProfile = ref('')
 const agent = ref<WorkspaceAgent>(DEFAULT_WORKSPACE_AGENT)
 const scope = ref<WorkspaceScope>('personal')
 const webUnavailableReason = currentWebWorkspaceUnavailableReason()
+const browserSecurityReason = computed(() => currentRemoteBrowserUnavailableReason())
 const mode = ref<WorkspaceMode>(defaultWorkspaceMode(webUnavailableReason))
 const runtime = ref<DshRuntimeStatus | null>(null)
 const actionError = ref('')
@@ -65,10 +70,13 @@ const terminalSupported = computed(() =>
 const browserSupported = computed(() =>
   descriptor.value ? descriptor.value.supports_browser !== false : false)
 const browserAvailable = computed(() =>
-  browserSupported.value && descriptor.value?.browser_available !== false)
+  browserSupported.value
+  && descriptor.value?.browser_available !== false
+  && !browserSecurityReason.value)
 const browserUnavailableReason = computed(() => {
   if (!descriptor.value) return '无法获取远程浏览器状态。'
   if (!browserSupported.value) return `${agentLabel.value} 暂不支持远程浏览器。`
+  if (browserSecurityReason.value) return browserSecurityReason.value
   return descriptor.value.browser_unavailable_reason || ''
 })
 

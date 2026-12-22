@@ -9,6 +9,7 @@ import {
   normalizeFixedAgentRuntimeConfig,
   supportedEffortsFor,
 } from '@/lib/agentRuntimeConfig'
+import { confirm } from '@/composables/useConfirm'
 import { useSettingsAnchorScroll } from '@/composables/useSettingsAnchorScroll'
 import { useUnsavedChangesGuard } from '@/composables/useUnsavedChangesGuard'
 import { Badge } from '@/components/ui/badge'
@@ -82,6 +83,51 @@ async function loadRetrievalProbeLlmConfig() {
     retrievalProbeLlmLoadError.value = error?.message || '无法加载公共模型连接配置'
   } finally {
     retrievalProbeLlmLoading.value = false
+  }
+}
+
+const retrievalProbeLlmConfigured = computed(() => Boolean(
+  retrievalProbeLlmConfig.value
+  && (
+    retrievalProbeLlmConfig.value.base_url
+    || retrievalProbeLlmConfig.value.model
+    || retrievalProbeLlmConfig.value.api_key_set
+  ),
+))
+
+async function clearRetrievalProbeLlmConfig() {
+  if (!retrievalProbeLlmConfig.value) return
+  const accepted = await confirm({
+    title: '清空公共模型连接',
+    description: '清空后全量检索探测、Agent 工作台默认 Base URL 与模型评估默认回退都会回到未配置状态，需要重新填写才能使用。API Key 也会一并清除。',
+    destructive: true,
+    confirmText: '确认清空',
+  })
+  if (!accepted) return
+  retrievalProbeLlmSaving.value = true
+  retrievalProbeLlmError.value = ''
+  retrievalProbeLlmMessage.value = ''
+  try {
+    const saved = await api.saveRetrievalProbeLlmConfig({
+      base_url: '',
+      model: '',
+      api_key: null,
+      clear_api_key: true,
+      expected_edit_token: retrievalProbeLlmConfig.value.edit_token,
+    })
+    retrievalProbeLlmConfig.value = saved
+    retrievalProbeLlmBaseline.value = { base_url: saved.base_url, model: saved.model }
+    retrievalProbeLlmForm.value = {
+      base_url: saved.base_url,
+      model: saved.model,
+      api_key: '',
+      clear_api_key: false,
+    }
+    retrievalProbeLlmMessage.value = '公共模型连接已清空，后续调用回到未配置状态'
+  } catch (error: any) {
+    retrievalProbeLlmError.value = error?.message || '清空公共模型连接失败'
+  } finally {
+    retrievalProbeLlmSaving.value = false
   }
 }
 
@@ -179,6 +225,14 @@ onMounted(() => {
         <Badge variant="outline">原：公共模型配置</Badge>
       </template>
       <template #actions>
+        <Button
+          variant="outline"
+          size="sm"
+          :disabled="retrievalProbeLlmLoading || retrievalProbeLlmSaving || !retrievalProbeLlmConfigured"
+          @click="clearRetrievalProbeLlmConfig"
+        >
+          清空配置
+        </Button>
         <Button variant="outline" size="sm" :disabled="retrievalProbeLlmLoading" @click="loadRetrievalProbeLlmConfig">刷新</Button>
       </template>
 
