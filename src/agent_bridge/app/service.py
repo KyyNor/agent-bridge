@@ -63,6 +63,7 @@ from agent_bridge.knowledge_management.memory.service import MemoryService
 from agent_bridge.core.defaults import DEFAULT_MCP_TIMEOUT_SECONDS
 from agent_bridge.core.editing import attach_edit_token, require_edit_token
 from agent_bridge.storage.sqlite import SQLiteStore
+from agent_bridge.storage.migrations.pageindex import remove_pageindex_data
 from agent_bridge.system_config.scripts.service import ScriptService
 from agent_bridge.system_config.skills.service import SkillService
 from agent_bridge.system_config.plugin_update_scheduler import PluginUpdateScheduler
@@ -558,6 +559,8 @@ class AgentBridgeService:
         # The follow-up migrations use these memberships to backfill historical ownership.
         self.access.bootstrap_admin_memberships()
         self.store.finish_schema_initialization()
+        # PageIndex 后端已移除：在 registry 构建与服务就绪前一次性清理存量数据。
+        remove_pageindex_data(self.paths, self.store)
         self.business_ledgers.init_schema()
 
     def validate_workflow_draft(self, *, actor: str, workflow: dict[str, Any]) -> dict[str, Any]:

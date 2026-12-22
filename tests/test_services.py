@@ -60,17 +60,17 @@ def test_kb_upload_sync_policy_can_differ_per_backend(wm_paths, tmp_path: Path) 
     service = _service_with_mock_backend(wm_paths, tmp_path)
     kb = service.create_kb(actor="root", slug="frontend-docs", name="Frontend Docs", description="")
     service.store.ensure_backend_target(kb["id"], "ragflow", "ragflow")
-    service.store.ensure_backend_target(kb["id"], "pageindex", "pageindex")
+    service.store.ensure_backend_target(kb["id"], "weknora", "weknora")
     service.store.update_backend_target_config(kb["id"], "ragflow", {"chat_id": "keep-me"})
 
     updated = service.update_kb_sync_policy(
         "root",
         kb["slug"],
-        backend_sync_on_upload={"mock": True, "ragflow": False, "pageindex": False},
+        backend_sync_on_upload={"mock": True, "ragflow": False, "weknora": False},
     )
 
     policies = {target["slug"]: target["sync_on_upload"] for target in updated["backend_targets"]}
-    assert policies == {"mock": True, "pageindex": False, "ragflow": False}
+    assert policies == {"mock": True, "ragflow": False, "weknora": False}
     ragflow = next(target for target in service.store.list_backend_targets(kb["id"]) if target["slug"] == "ragflow")
     assert json.loads(ragflow["config_json"]) == {"chat_id": "keep-me", "sync_on_upload": False}
 
@@ -1421,25 +1421,23 @@ def test_align_backends_no_registry_is_noop(wm_paths):
     service.align_backends()
 
 
-def test_admin_can_add_pageindex_backend(wm_paths, tmp_path: Path) -> None:
+def test_admin_cannot_add_removed_pageindex_backend(wm_paths, tmp_path: Path) -> None:
     service = _service_with_mock_backend(wm_paths, tmp_path)
 
-    row = service.add_backend(
-        "root",
-        "pageindex-main",
-        "pageindex",
-        base_url="http://litellm.internal/v1",
-        api_key="internal-key",
-        embedding_model_id="openai/local-chat",
-        summary_model_id="openai/local-chat",
-    )
+    with pytest.raises(ValidationError, match="unsupported backend type: pageindex"):
+        service.add_backend(
+            "root",
+            "pageindex-main",
+            "pageindex",
+            base_url="http://litellm.internal/v1",
+            api_key="internal-key",
+            embedding_model_id="openai/local-chat",
+            summary_model_id="openai/local-chat",
+        )
 
-    assert row["slug"] == "pageindex-main"
-    assert row["backend_type"] == "pageindex"
-    assert row["api_key_set"] is True
-    assert row["runtime_status"] == "active"
+    assert service.store.get_backend("pageindex-main") is None
     assert service.registry is not None
-    assert service.registry.get("pageindex-main") is not None
+    assert service.registry.get("pageindex-main") is None
 
 
 def test_search_with_default_backend(wm_paths, tmp_path: Path, monkeypatch) -> None:

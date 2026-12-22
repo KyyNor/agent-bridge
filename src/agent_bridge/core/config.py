@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -10,6 +11,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ROOT = Path("/root/agent-bridge")
 ROOT_ENV_VAR = "AGENT_BRIDGE_ROOT"
@@ -507,6 +510,13 @@ def load_backend_configs(paths: AgentBridgePaths) -> list[BackendConfig]:
     for slug, section in backends_raw.items():
         if "backend_type" not in section:
             raise ValueError(f"backend '{slug}' missing required field: backend_type")
+        if str(section["backend_type"]).strip().lower() == "pageindex":
+            # PageIndex 后端已移除；保留用户原有 server.toml，不自动改写文件。
+            logger.warning(
+                "server.toml 中的 PageIndex 后端配置已忽略（该后端已移除） backend=%s",
+                slug,
+            )
+            continue
         result.append(BackendConfig(
             slug=slug,
             backend_type=section["backend_type"],

@@ -72,13 +72,13 @@ def test_align_backends_backfills_existing_target_missing_jobs(wm_paths, tmp_pat
 
     # Simulates a migrated/config-edited database: the target row exists, but
     # historical docs were never enqueued for that backend.
-    svc.store.ensure_backend_target(kb_id, slug="pageindex", backend_type="pageindex")
+    svc.store.ensure_backend_target(kb_id, slug="custom", backend_type="custom")
 
-    svc.add_backend("root", slug="pageindex", backend_type="mock")
+    svc.add_backend("root", slug="custom", backend_type="mock")
 
-    pageindex_jobs = svc.store.list_all_jobs(backend_slug="pageindex")
+    custom_jobs = svc.store.list_all_jobs(backend_slug="custom")
     pending_create = [
-        job for job in pageindex_jobs
+        job for job in custom_jobs
         if job["doc_id"] == doc["id"]
         and job["operation"] == "create"
         and job["status"] == "pending"
@@ -88,7 +88,7 @@ def test_align_backends_backfills_existing_target_missing_jobs(wm_paths, tmp_pat
 
 def test_new_kb_sync_policy_follows_default_and_keeps_explicit_choices(wm_paths, tmp_path: Path) -> None:
     svc = _service(wm_paths)
-    for slug in ("weknora", "ragflow", "pageindex"):
+    for slug in ("weknora", "ragflow", "custom"):
         svc.add_backend("root", slug=slug, backend_type="mock")
     kb = svc.create_kb("root", "docs", "Docs", "")
     svc.update_kb_defaults("root", "docs", default_backend_slug="weknora")
@@ -98,7 +98,7 @@ def test_new_kb_sync_policy_follows_default_and_keeps_explicit_choices(wm_paths,
         return {target["slug"]: target for target in summary["backend_targets"]}
 
     assert {slug: target["sync_policy"] for slug, target in targets().items()} == {
-        "pageindex": "paused", "ragflow": "paused", "weknora": "scheduled",
+        "custom": "paused", "ragflow": "paused", "weknora": "scheduled",
     }
     svc.update_kb_sync_policy("root", "docs", backend_sync_policies={"ragflow": "immediate"})
     doc = svc.add_document("root", _write_doc(tmp_path, "doc.md"), ["docs"], later=True)
@@ -107,19 +107,19 @@ def test_new_kb_sync_policy_follows_default_and_keeps_explicit_choices(wm_paths,
     assert svc.sync_kb("root", "docs", backend="weknora")["succeeded"] == 1
     assert svc.store.get_sync_state(doc["id"], kb["id"], "weknora")["status"] == "synced"
     assert targets()["ragflow"]["backend_kb_id"] is None
-    assert targets()["pageindex"]["backend_kb_id"] is not None  # 创建时曾是默认检索后端
-    assert svc.store.get_sync_state(doc["id"], kb["id"], "pageindex") is None
-    assert svc.sync_kb("root", "docs", backend="pageindex")["processed"] == 0
+    assert targets()["custom"]["backend_kb_id"] is not None  # 创建时曾是默认检索后端
+    assert svc.store.get_sync_state(doc["id"], kb["id"], "custom") is None
+    assert svc.sync_kb("root", "docs", backend="custom")["processed"] == 0
 
     # 换默认后端后，继承默认的两项随之变化，显式设置保持。
-    svc.update_kb_defaults("root", "docs", default_backend_slug="pageindex")
+    svc.update_kb_defaults("root", "docs", default_backend_slug="custom")
     assert {slug: target["sync_policy"] for slug, target in targets().items()} == {
-        "pageindex": "scheduled", "ragflow": "immediate", "weknora": "paused",
+        "custom": "scheduled", "ragflow": "immediate", "weknora": "paused",
     }
     next_doc = svc.add_document("root", _write_doc(tmp_path, "next.md"), ["docs"], later=True)
     svc.doc_sync_scheduler._run_sync()
     for doc_id in (doc["id"], next_doc["id"]):
-        for backend in ("ragflow", "pageindex"):
+        for backend in ("ragflow", "custom"):
             assert svc.store.get_sync_state(doc_id, kb["id"], backend)["status"] == "synced"
     assert svc.store.get_sync_state(next_doc["id"], kb["id"], "weknora") is None
     assert any(

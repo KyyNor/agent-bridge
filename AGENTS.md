@@ -15,7 +15,7 @@
 
 - 通用 MCP `execute` 仅兼容平铺参数收纳和无冲突合并；在 SDK 参数解析前完成，不改对外标准 Schema。目标 Schema 校验在统一执行审计内完成，不强转、不猜测包装字段、不联网解析 Schema 引用；冲突与校验失败不得执行目标工具。
 
-- 文档知识后端实现 `BackendAdapter`；可选能力通过独立 runtime-checkable Protocol 表达。
+- 文档知识后端实现 `BackendAdapter`；可选能力通过独立 runtime-checkable Protocol 表达。PageIndex 后端已移除，升级启动迁移 `remove_pageindex_v1` 自动清理其数据库配置与 `data/backend/pageindex/` 工作区数据，保留其它后端、知识库文档与原始归档，并对旧 `server.toml` 的 PageIndex 配置跳过告警。
 - MCP 服务配置响应只返回 Header 名称和掩码。逐项编辑通过 `header_updates` 保留未提交的值，`null` 删除。同步失败记录安全分类与上游状态码，禁止把原始异常、响应正文或 Header 值写入用户可见错误。上游鉴权失败与平台登录失败使用不同的 HTTP 状态。
 - 能力来源实现 `CapabilitySourceAdapter` 并注册到来源 registry。
 - 能力工具不维护 `tool_type` 四分类且移除「工具目录」页面：导入、同步、列表和详情不得返回或校验工具类型；执行仅校验服务已启用、工具 `status = active` 并经过资源范围与 Profile 来源授权。Profile pin 以 `(profile_key, service_key)` 唯一，pin 一个 MCP 服务即生成该服务全部 active 工具的 `pin_*` 顶层工具；自动 pin 按服务的 `metamcp_execute` 成功调用量聚合，比例模式对候选服务数向上取整。旧 `profile_pin_rules` 含 `tool_type` 的行由幂等启动迁移按服务去重，并清空 `profile_pin_settings.auto_cache_json`。

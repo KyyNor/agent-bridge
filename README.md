@@ -760,6 +760,8 @@ Draft 2020-12 Schema 中的 `$defs` 及其本地 `$ref` 会自动转换为 Draft
 
 文档知识库详情中的「上传同步策略」按后端选择「上传后立即同步」「定时同步」或「暂不同步」。新建知识库的默认检索后端为定时同步，其余后端暂不同步。切换默认检索后端时，尚未单独设置的后端会跟随变化，已手动设置的策略继续生效。升级前的知识库沿用原策略。
 
+PageIndex 内置后端已移除。升级到新版本首次启动时会在服务就绪前自动清理存量 PageIndex 数据：删除 PageIndex 后端配置、知识库后端目标、同步任务/状态、目录映射，清空知识库默认检索后端与 Profile 检索后端对它的引用，并安全删除 `data/backend/pageindex/` 工作区目录。知识库本身、文档、原始归档、其他后端配置与工作区均保留；清理以 `data_retention_meta` 的 `remove_pageindex_v1` marker 守卫，只执行一次且重复启动幂等。旧 `server.toml` 中残留的 PageIndex 配置会被跳过并记录 warning，不会自动改写原文件；如需新增或编辑知识后端，请使用 RagFlow、Weknora 或 Mock。
+
 管理后台上传完成后只触发设为立即同步的后端。定时任务按 `doc_sync_cron` 执行定时同步，并处理立即同步后端的待办和失败重试。暂不同步的后端保留待办和远端数据，恢复同步后继续处理。手动同步也跳过暂不同步的后端。HTTP 上传的 `later` 默认为 `true`，显式传 `false` 可立即处理已启用同步的后端。
 
 例如，设 Weknora 为默认检索后端，并让其他后端暂不同步。API 可用 `PUT /api/v1/kbs/team-docs/sync-policy` 提交 `{"backend_sync_policies":{"weknora":"scheduled","ragflow":"paused"}}`，也可用 `POST /api/v1/kbs/team-docs/sync?backend=weknora` 立即处理 Weknora 的待办。
