@@ -15,10 +15,12 @@ DSH 的配置目录、共享语义、空闲回收与 capability 记账全部由�
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
 import shlex
+import signal
 import time
 from pathlib import Path
 from typing import Any
@@ -61,6 +63,8 @@ DSH_STOP_GRACE_SECONDS = 5.0
 PLUGIN_INSTALL_TIMEOUT_SECONDS = 240.0
 # 一次 runtime 启动内插件安装的总预算。
 PLUGIN_INSTALL_TOTAL_BUDGET_SECONDS = 600.0
+# 清理受管 profile 残留 pnpm 进程时 SIGTERM 的等待上限。
+PLUGIN_STALE_PROCESS_GRACE_SECONDS = 2.0
 
 # DSH 启动横幅：``dsh web: http://127.0.0.1:<port>/?token=<launch-token>``（可能附带 LAN 地址）
 _DSH_WEB_URL_RE = re.compile(r"dsh web:\s*(?P<url>https?://[^\s()]+)")
@@ -295,6 +299,151 @@ class DshWorkspaceAdapter:
             )
             return None
 
+    def _write_plugin_marker(
+        self,
+        config_dir: Path,
+        marker_path: Path,
+        specs: list[str],
+        identity: LinuxIdentity,
+    ) -> None:
+        plugins.write_installed_specs(config_dir, specs)
+        try:
+            marker_path.chmod(0o600)
+        except OSError:
+            logger.warning("DSH 插件 marker chmod 失败 path=%s", marker_path)
+        plugins.ensure_marker_owner(marker_path, uid=identity.uid, gid=identity.gid)
+
+    @staticmethod
+    def _plugin_pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # EPERM：进程存在但无权限探测，按存活处理。
+            return True
+        except OSError as exc:
+            # 仅 ESRCH 表示进程不存在；其余错误按存活处理，避免误删运行中的文件。
+            return exc.errno != errno.ESRCH
+        return True
+
+    @classmethod
+    def _plugin_pid_active(cls, pid: int) -> bool:
+        return cls._plugin_pid_alive(pid) and not process_tree.process_is_zombie(pid)
+
+    def _invalidate_plugin_state(self, state_path: Path, *, user_id: str) -> None:
+        try:
+            state_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "DSH 插件状态文件删除失败 path=%s user=%s 原因=%s",
+                state_path,
+                user_id,
+                exc,
+            )
+
+    def _terminate_plugin_processes(self, pids: set[int]) -> set[int]:
+        """终止已限定的残留 pnpm 进程（SIGTERM→SIGKILL），返回仍存活的 pid。"""
+        targets = process_tree.discard_own_process(set(pids))
+        if not targets:
+            return set()
+        for pid in sorted(targets):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + PLUGIN_STALE_PROCESS_GRACE_SECONDS
+        while time.monotonic() < deadline and any(
+            self._plugin_pid_active(pid) for pid in targets
+        ):
+            time.sleep(0.05)
+        alive = {pid for pid in targets if self._plugin_pid_active(pid)}
+        if alive:
+            logger.warning(
+                "DSH 插件残留 pnpm 进程 SIGTERM 后未退出，升级为 SIGKILL pids=%s",
+                sorted(alive),
+            )
+            for pid in sorted(alive):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + PLUGIN_STALE_PROCESS_GRACE_SECONDS
+            while time.monotonic() < deadline and any(
+                self._plugin_pid_active(pid) for pid in alive
+            ):
+                time.sleep(0.05)
+        return {pid for pid in targets if self._plugin_pid_active(pid)}
+
+    def _cleanup_profile_pnpm_processes(
+        self, user_id: str, *, profile_dir: Path, identity: LinuxIdentity
+    ) -> set[int]:
+        """清理命令行引用本受管 profile 的残留 pnpm 进程；返回未清理掉的 pid。"""
+        pids = process_tree.pnpm_processes_for_path(profile_dir, uid=identity.uid)
+        if not pids:
+            return set()
+        logger.warning(
+            "检测到引用受管 profile 的残留 pnpm 进程，开始清理 user=%s profile=%s pids=%s",
+            user_id,
+            profile_dir,
+            sorted(pids),
+        )
+        survivors = self._terminate_plugin_processes(pids)
+        if survivors:
+            logger.warning(
+                "DSH 插件残留 pnpm 进程清理后仍存活 user=%s profile=%s pids=%s",
+                user_id,
+                profile_dir,
+                sorted(survivors),
+            )
+        return survivors
+
+    def _reset_managed_profile(
+        self,
+        user_id: str,
+        *,
+        identity: LinuxIdentity,
+        config_dir: Path,
+        profile_dir: Path,
+    ) -> tuple[bool, list[str]]:
+        """清理受管 profile 的旧依赖/锁文件；返回 ``(是否全部完成, 已清理项)``。"""
+        survivors = self._cleanup_profile_pnpm_processes(
+            user_id, profile_dir=profile_dir, identity=identity
+        )
+        if survivors:
+            return False, []
+        deps = plugins.remove_managed_profile_dependencies(config_dir, profile_dir)
+        labels = list(deps.removed)
+        if not deps.ok:
+            logger.warning(
+                "DSH 插件恢复：受管 profile 依赖清理未完成 user=%s profile=%s 已清理=%s 失败=%s",
+                user_id,
+                profile_dir,
+                ",".join(labels) or "(无)",
+                ",".join(deps.failed),
+            )
+            return False, labels
+        locks = plugins.clear_plugin_install_locks(profile_dir)
+        labels.extend(locks.removed)
+        if not locks.ok:
+            logger.warning(
+                "DSH 插件恢复：受管 profile 安装锁清理未完成 user=%s profile=%s 已清理=%s 失败=%s",
+                user_id,
+                profile_dir,
+                ",".join(labels) or "(无)",
+                ",".join(locks.failed),
+            )
+            return False, labels
+        logger.warning(
+            "DSH 插件恢复：已清理受管 profile 残留 user=%s profile=%s 清理项=%s",
+            user_id,
+            profile_dir,
+            ",".join(labels) or "(无)",
+        )
+        return True, labels
+
     def _install_plugins(
         self,
         user_id: str,
@@ -303,16 +452,23 @@ class DshWorkspaceAdapter:
         config_dir: Path,
         dsh_binary: str,
         specs: list[str],
-    ) -> None:
-        """在 web 进程启动前按名单补装插件（幂等、可断点续装、指纹跳过）。"""
+    ) -> list[plugins.PluginInstallFailure]:
+        """在 web 进程启动前按名单补装插件（幂等、可断点续装、指纹跳过）。
+
+        返回本次安装中失败条目的诊断；失败/超时仍不阻塞启动、不写成功指纹，
+        下次启动自动重试。仅当 pnpm 报出受管 profile 可恢复的旧目录冲突
+        （ERR_PNPM_EEXIST）、发现遗留安装锁，或标记/指纹与实际安装版本不符时，
+        清理受管 profile 的旧依赖并重装；其他失败保持下次启动重试语义。
+        """
+        failures: list[plugins.PluginInstallFailure] = []
         if not specs:
-            return
+            return failures
         runner = getattr(self._launcher, "run_once", None)
         if runner is None:
             logger.warning(
                 "DSH 插件安装跳过：当前 launcher 不支持一次性命令 user=%s", user_id
             )
-            return
+            return failures
         # 预算上限可由 ``agent_bridge.dsh.service`` 模块级常量覆盖（既有用例据此
         # 模拟预算耗尽）；默认取本模块常量。
         total_budget = getattr(
@@ -323,14 +479,31 @@ class DshWorkspaceAdapter:
         fingerprint = plugins.compute_plugin_fingerprint(specs)
         state_path = plugins.plugin_state_path(config_dir)
         plugin_state = plugins.read_plugin_state(config_dir)
-        if plugin_state is not None and plugin_state.get("fingerprint") == fingerprint:
+        profile_dir = plugins.profile_dir_for(config_dir, self.plugin_profile)
+        marker_path = plugins.plugin_marker_path(config_dir)
+        state_hit = plugin_state is not None and plugin_state.get("fingerprint") == fingerprint
+        marker_complete = set(specs) <= set(plugins.read_installed_specs(config_dir))
+        integrity_issues = plugins.installed_version_mismatches(profile_dir, specs)
+        if state_hit and marker_complete and not integrity_issues:
             logger.info(
                 "DSH 插件依赖未变化，跳过安装 user=%s config_dir=%s fingerprint=%s",
                 user_id,
                 config_dir,
                 fingerprint[:19],
             )
-            return
+            return failures
+        if state_hit:
+            logger.warning(
+                "DSH 插件依赖指纹命中但安装校验未通过，将清理受管 profile 后重装 user=%s config_dir=%s marker_complete=%s issues=%s",
+                user_id,
+                config_dir,
+                marker_complete,
+                ",".join(
+                    f"{package}:{actual}!={expected}"
+                    for package, actual, expected in integrity_issues
+                )
+                or "(无)",
+            )
         logger.info(
             "DSH 插件依赖发生变化，开始安装 user=%s config_dir=%s count=%d",
             user_id,
@@ -339,9 +512,64 @@ class DshWorkspaceAdapter:
         )
         env = self._plugin_env(identity, config_dir)
         cwd = identity.home if identity.home.is_dir() else config_dir
-        profile_dir = plugins.profile_dir_for(config_dir, self.plugin_profile)
+        budget_deadline = time.monotonic() + total_budget
+        recovery_used = False
+
+        def reset_profile(reason: str) -> tuple[bool, list[str]]:
+            ok, labels = self._reset_managed_profile(
+                user_id,
+                identity=identity,
+                config_dir=config_dir,
+                profile_dir=profile_dir,
+            )
+            # 清理会移除或可能已部分移除 node_modules；不再信任旧 marker 与指纹。
+            self._invalidate_plugin_state(state_path, user_id=user_id)
+            self._write_plugin_marker(config_dir, marker_path, [], identity)
+            if ok:
+                logger.warning(
+                    "DSH 插件恢复清理完成 reason=%s user=%s profile=%s 清理项=%s",
+                    reason,
+                    user_id,
+                    profile_dir,
+                    ",".join(labels) or "(无)",
+                )
+            else:
+                logger.warning(
+                    "DSH 插件恢复清理未完成 reason=%s user=%s profile=%s 已清理=%s",
+                    reason,
+                    user_id,
+                    profile_dir,
+                    ",".join(labels) or "(无)",
+                )
+            return ok, labels
+
+        # 遗留安装锁会阻塞后续 dsh 插件命令；指纹命中但实际安装校验失败也需重建。
+        had_lock = plugins.has_plugin_install_lock(profile_dir)
+        if had_lock or state_hit:
+            reasons = []
+            if had_lock:
+                reasons.append("install_lock")
+            if state_hit:
+                reasons.append("fingerprint_integrity")
+            recovery_used = True
+            ok, _labels = reset_profile("+".join(reasons))
+            if not ok:
+                failures.append(
+                    plugins.PluginInstallFailure(
+                        spec=specs[0],
+                        exit_code=-1,
+                        output="stale plugin install lock or profile busy",
+                        kind="lock_failed",
+                    )
+                )
+                logger.warning(
+                    "DSH 插件安装前恢复清理失败，跳过本次安装且不写成功指纹 user=%s profile=%s",
+                    user_id,
+                    profile_dir,
+                )
+                return failures
         # profile 模板（package.json + pnpm-workspace.yaml）由 dsh 在首次插件
-        # 命令时生成；先落初始化，才能在其上写构建声明。
+        # 命令时生成；先落初始化，才能在其上写构建策略声明。
         if not (profile_dir / "package.json").exists():
             init = self._run_dsh_plugin_command(
                 runner,
@@ -361,56 +589,151 @@ class DshWorkspaceAdapter:
         plugins.ensure_build_blocks(profile_dir)
         installed = plugins.read_installed_specs(config_dir)
         succeeded: list[str] = list(installed)
-        marker_path = plugins.plugin_marker_path(config_dir)
         attempted = 0
-        budget_deadline = time.monotonic() + total_budget
-        for spec in specs:
-            if spec in installed:
-                continue
-            if time.monotonic() >= budget_deadline:
+        while True:
+            pending = [spec for spec in specs if spec not in succeeded]
+            if pending:
+                restart = False
+                for spec in pending:
+                    if time.monotonic() >= budget_deadline:
+                        logger.warning(
+                            "DSH 插件安装超出总预算 %.0fs，剩余条目下次启动重试 user=%s 剩余=%d",
+                            total_budget,
+                            user_id,
+                            sum(1 for item in specs if item not in succeeded),
+                        )
+                        break
+                    attempted += 1
+                    started = time.monotonic()
+                    result = self._run_dsh_plugin_command(
+                        runner,
+                        user_id=user_id,
+                        command=plugins.build_install_command(
+                            dsh_binary, spec, profile=self.plugin_profile
+                        ),
+                        env=env,
+                        cwd=cwd,
+                        identity=identity,
+                    )
+                    if result is None:
+                        continue
+                    exit_code = result.returncode
+                    output = result.combined_output
+                    elapsed = time.monotonic() - started
+                    if exit_code != 0:
+                        kind = plugins.classify_plugin_failure(output)
+                        mismatches = plugins.installed_version_mismatches(profile_dir, [spec])
+                        installed_version = next(
+                            (actual for _pkg, actual, _expected in mismatches if actual is not None),
+                            None,
+                        )
+                        failures.append(
+                            plugins.PluginInstallFailure(
+                                spec=spec,
+                                exit_code=exit_code,
+                                output=output,
+                                kind=kind,
+                                installed_version=installed_version,
+                            )
+                        )
+                        logger.warning(
+                            "DSH 插件安装失败 user=%s plugin=%s exit=%s 耗时=%.1fs 诊断=%s 建议=%s 输出尾部=%s（下次启动重试）",
+                            user_id,
+                            spec,
+                            exit_code,
+                            elapsed,
+                            kind,
+                            plugins.plugin_failure_hint(kind),
+                            output[-500:] or "(空)",
+                        )
+                        if (
+                            not recovery_used
+                            and plugins.is_recoverable_plugin_failure(kind)
+                            and time.monotonic() < budget_deadline
+                        ):
+                            recovery_used = True
+                            ok, _labels = reset_profile(f"error:{kind}")
+                            if ok:
+                                succeeded = []
+                                restart = True
+                                logger.warning(
+                                    "DSH 插件升级失败，已清理受管 profile 并重试一次 user=%s plugin=%s",
+                                    user_id,
+                                    spec,
+                                )
+                                break
+                            logger.warning(
+                                "DSH 插件恢复清理未完成 user=%s plugin=%s（保留失败状态，下次启动重试）",
+                                user_id,
+                                spec,
+                            )
+                        continue
+                    succeeded.append(spec)
+                    self._write_plugin_marker(config_dir, marker_path, succeeded, identity)
+                    logger.info(
+                        "DSH 插件安装完成 user=%s plugin=%s 耗时=%.1fs",
+                        user_id,
+                        spec,
+                        elapsed,
+                    )
+                if restart:
+                    continue
+                if not set(specs) <= set(succeeded):
+                    break
+            # 写成功指纹前校验精确版本包确实存在且版本一致；缺失/旧版本不得写成功状态。
+            issues = plugins.installed_version_mismatches(profile_dir, specs)
+            if not issues:
+                break
+            logger.warning(
+                "DSH 插件标记齐全但实际安装校验未通过，不写成功指纹 user=%s profile=%s issues=%s",
+                user_id,
+                profile_dir,
+                ",".join(
+                    f"{package}:{actual}!={expected}"
+                    for package, actual, expected in issues
+                ),
+            )
+            for package, actual, expected in issues:
+                spec = next(
+                    (
+                        item
+                        for item in specs
+                        if plugins.spec_package_name(item) == package
+                    ),
+                    package,
+                )
+                failures.append(
+                    plugins.PluginInstallFailure(
+                        spec=spec,
+                        exit_code=-1,
+                        output=f"expected={expected} actual={actual}",
+                        kind="missing" if actual is None else "version_mismatch",
+                        installed_version=actual,
+                    )
+                )
+            if not recovery_used and time.monotonic() < budget_deadline:
+                recovery_used = True
+                ok, _labels = reset_profile("integrity")
+                if ok:
+                    succeeded = []
+                    logger.warning(
+                        "DSH 插件安装校验失败，已清理受管 profile 并重装一次 user=%s",
+                        user_id,
+                    )
+                    continue
                 logger.warning(
-                    "DSH 插件安装超出总预算 %.0fs，剩余条目下次启动重试 user=%s 剩余=%d",
-                    total_budget,
+                    "DSH 插件恢复清理未完成，保留失败状态 user=%s profile=%s",
                     user_id,
-                    sum(1 for item in specs if item not in succeeded),
+                    profile_dir,
                 )
                 break
-            attempted += 1
-            started = time.monotonic()
-            result = self._run_dsh_plugin_command(
-                runner,
-                user_id=user_id,
-                command=plugins.build_install_command(dsh_binary, spec, profile=self.plugin_profile),
-                env=env,
-                cwd=cwd,
-                identity=identity,
-            )
-            if result is None:
-                continue
-            exit_code = result.returncode
-            elapsed = time.monotonic() - started
-            if exit_code != 0:
-                logger.warning(
-                    "DSH 插件安装失败 user=%s plugin=%s exit=%s 耗时=%.1fs 输出尾部=%s（下次启动重试）",
-                    user_id,
-                    spec,
-                    exit_code,
-                    elapsed,
-                    result.combined_output[-500:] or "(空)",
-                )
-                continue
-            succeeded.append(spec)
-            plugins.write_installed_specs(config_dir, succeeded)
-            try:
-                marker_path.chmod(0o600)
-            except OSError:
-                logger.warning("DSH 插件 marker chmod 失败 path=%s", marker_path)
-            plugins.ensure_marker_owner(marker_path, uid=identity.uid, gid=identity.gid)
-            logger.info(
-                "DSH 插件安装完成 user=%s plugin=%s 耗时=%.1fs", user_id, spec, elapsed
-            )
-        if set(specs) <= set(succeeded):
-            # 只有全部所需插件成功安装才写入成功指纹；失败/超时留待下次重试。
+            # 无法再恢复：清空 marker，避免 TUI 误判插件齐全后启动。
+            self._write_plugin_marker(config_dir, marker_path, [], identity)
+            break
+        if set(specs) <= set(succeeded) and not plugins.installed_version_mismatches(
+            profile_dir, specs
+        ):
+            # 只有全部所需插件成功安装且实际存在/版本一致才写入成功指纹。
             plugins.write_plugin_state(config_dir, fingerprint=fingerprint, specs=specs)
             try:
                 state_path.chmod(0o600)
@@ -424,6 +747,7 @@ class DshWorkspaceAdapter:
                     len(specs),
                     fingerprint[:19],
                 )
+        return failures
 
     # -- 注入 --
 

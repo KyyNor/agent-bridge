@@ -26,6 +26,7 @@ KEY/PASSWORD/SECRET/TOKEN（大小写不敏感），否则会被后端的环境�
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -169,6 +170,121 @@ def marked_pids(
             continue
         if needle in environ:
             matched.add(int(entry.name))
+    return matched
+
+
+def _is_pnpm_token(token: str) -> bool:
+    """判断命令行 token 是否是可执行 pnpm（含 ``pnpm.cjs`` 等入口）。"""
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name == "pnpm" or name.startswith("pnpm.")
+
+
+def _command_mentions_pnpm(parts: list[str]) -> bool:
+    for part in parts:
+        for token in part.split():
+            if _is_pnpm_token(token):
+                return True
+    return False
+
+
+def _command_references_path(text: str, needle: str) -> bool:
+    """判断命令行文本是否引用了指定路径（按路径边界避免前缀误中）。"""
+    if not needle or needle not in text:
+        return False
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_.-]){re.escape(needle)}(?![A-Za-z0-9_.-])"
+    )
+    return bool(pattern.search(text))
+
+
+def pnpm_processes_for_path(
+    path: Path | str,
+    *,
+    uid: int | None = None,
+    proc_root: Path | None = None,
+) -> set[int]:
+    """定位命令行引用了指定 profile 路径的残留 pnpm 进程。
+
+    只匹配命令行中出现 pnpm 标记（``pnpm`` / ``pnpm.cjs`` 等）且引用该
+    profile 路径的进程；``uid`` 非空时只匹配该 Linux 用户拥有的进程，避免
+    清理残留安装时误杀同机其他用户或其他工作台/其他 profile 的进程。
+    Linux 读 ``/proc/<pid>/cmdline``；无 ``/proc`` 时回退 ``ps``。永不抛错。
+    """
+    needle = str(path).rstrip("/")
+    if not needle:
+        return set()
+    own_pid = os.getpid()
+    root = proc_root if proc_root is not None else _default_proc_root()
+    matched: set[int] = set()
+    if root is not None:
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return matched
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid <= 1 or pid == own_pid:
+                continue
+            if uid is not None:
+                try:
+                    if entry.stat().st_uid != uid:
+                        continue
+                except OSError:
+                    continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            argv = [
+                part.decode("utf-8", errors="replace")
+                for part in raw.split(b"\x00")
+                if part
+            ]
+            if not argv:
+                continue
+            if not _command_mentions_pnpm(argv):
+                continue
+            if not any(_command_references_path(part, needle) for part in argv):
+                continue
+            matched.add(pid)
+        return matched
+    return _pnpm_processes_from_ps(needle, uid=uid)
+
+
+def _pnpm_processes_from_ps(needle: str, *, uid: int | None) -> set[int]:
+    try:
+        completed = subprocess.run(
+            ["ps", "-axo", "pid=,uid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=_PS_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    own_pid = os.getpid()
+    matched: set[int] = set()
+    for line in completed.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            owner_uid = int(parts[1])
+        except ValueError:
+            continue
+        if pid <= 1 or pid == own_pid:
+            continue
+        if uid is not None and owner_uid != uid:
+            continue
+        command = parts[2]
+        if not _command_mentions_pnpm([command]):
+            continue
+        if not _command_references_path(command, needle):
+            continue
+        matched.add(pid)
     return matched
 
 

@@ -232,7 +232,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
     def _build_env(self, *args: Any, **kwargs: Any) -> dict[str, str]:
         return self.adapter._build_env(*args, **kwargs)
 
-    def _install_plugins(self, *args: Any, **kwargs: Any) -> None:
+    def _install_plugins(self, *args: Any, **kwargs: Any) -> Any:
         # 插件安装走服务当前的 launcher：既有测试通过替换 ``service.dsh._launcher``
         # 注入 fake launcher，adapter 必须读到同一实例。
         self.adapter._launcher = self._launcher

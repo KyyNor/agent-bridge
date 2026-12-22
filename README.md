@@ -150,7 +150,8 @@ modern 与 legacy 构建都明确面向 Chrome 90（6.x 原始包含旧内核不
 Node ≥24.9.0）、可用的 `pi` 与 `dsh` CLI。
 DSH 验证版本为 `@deepseek-ai/dsh@0.2.2-rc.5`（不升 0.3.0）；TUI 使用社区插件
 `@deepseek-harness-tui/dsh-tui@0.21.3`，单独锁在 `dsh/dsh-tui-plugins.txt`，启动前安装
-到 `tui` profile。TUI 插件失败会拒绝启动、下次重试，Web 插件不会装进 TUI profile。
+到 `tui` profile。TUI 插件失败会拒绝启动、下次重试，并在报错中提示旧插件版本与当前
+DSH 运行时不兼容或 pnpm 升级冲突；Web 插件不会装进 TUI profile。
 社区 TUI 首次可能显示仅面向 DeepSeek 官方密钥的向导；已使用平台模型接入时按 Esc
 跳过，模型与能力平面已由平台配置，无需重复输入密钥。
 部署机可预先执行：
@@ -311,6 +312,22 @@ DSH ≥0.3.0）。插件在 **web 进程启动之前**
 node-pty 的能力（如 dsh-better-sidebar 的终端）由插件自身降级并给出提示。
 内网若需要终端能力：把 node-pty 移出 `BLOCKED_BUILDS` 并预置 python3/make/g++
 与匹配 Node 版本的 headers（`nodedir` 或 `~/.cache/node-gyp/<版本>/`）。
+
+pnpm 策略与旧 profile 恢复：受管 profile 的 `pnpm-workspace.yaml` 会合并写入
+`minimumReleaseAge: 0`（保留用户已有的其余键），避免 pnpm 11 默认 1440 分钟的
+发布龄期校验因老 profile 旧锁文件条目在内网源缺 metadata 时失败；受管插件均钉住
+精确版本。若发现当前受管 profile 目录内遗留 `.plugin-manager/run.json` 锁，
+会限定清理该 profile 的 `node_modules`、`pnpm-lock.yaml` 与锁文件（不触碰
+DSH_HOME 根级锁，避免误删同 DSH_HOME 其他 profile 的锁），并按命令行包含该
+profile 路径且属于目标 Linux 用户的限定终止残留 pnpm 进程；`dsh plugin add` 报
+`ERR_PNPM_EEXIST`（旧 profile 包目录内嵌 `node_modules`，pnpm 11 原地升级重命名
+冲突）时，只在受管 profile 内清理并重试一次（重置安装标记后重装完整名单，保留
+`package.json` 等用户配置）。写入成功指纹前与指纹命中路径都会校验精确版本插件
+实际存在且版本一致；缺失/不一致时不写成功状态、重置标记并清理受管 profile 后
+重装（按提示手工清理后下次启动会重装）。TUI 启动失败的报错会包含旧版本不兼容/
+EEXIST 诊断及手工清理 `node_modules`、`pnpm-lock.yaml`、`.plugin-manager/run.json`
+的步骤。Web/TUI/DSH Bots 的受管 profile 目录与策略互相隔离；其他失败仍不阻塞
+启动并在下次启动自动重试。内网 npm 镜像缺包/500 属于运维侧配置，本仓库无法替代。
 
 ### DSH Bots
 

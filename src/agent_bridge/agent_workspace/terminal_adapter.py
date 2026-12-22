@@ -1,6 +1,7 @@
 """网页终端适配：复用 Agent 注入，PTY 与 Web 工作台隔离托管。"""
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import shutil
@@ -14,6 +15,8 @@ from agent_bridge.agent_workspace.launcher import ensure_user_config_dir
 from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh import plugins
 from agent_bridge.dsh.agent_runtime import dsh_binary_from_command
+
+logger = logging.getLogger(__name__)
 
 TERMINAL_AUTH_ENV = "AGENT_BRIDGE_TERMINAL_AUTH"
 TUI_PLUGIN_LIST = Path(plugins.__file__).with_name("dsh-tui-plugins.txt")
@@ -77,9 +80,43 @@ class DshTerminalAdapter(TerminalAdapter, DshWorkspaceAdapter):
                 os.chown(directory, identity.uid, identity.gid)
         binary = dsh_binary_from_command(str(self._configs.runtime_config_for_runtime().get("web_command") or ""))
         specs = plugins.parse_plugin_list(TUI_PLUGIN_LIST.read_text(encoding="utf-8"))
-        self._install_plugins(runtime_owner, identity=identity, config_dir=config_dir, dsh_binary=binary, specs=specs)
+        failures = self._install_plugins(
+            runtime_owner,
+            identity=identity,
+            config_dir=config_dir,
+            dsh_binary=binary,
+            specs=specs,
+        )
+        profile_dir = plugins.profile_dir_for(config_dir, self.plugin_profile)
         if not set(specs) <= set(plugins.read_installed_specs(config_dir)):
-            raise ValidationError("DSH TUI 插件未安装完成，请检查工作台日志后重试")
+            message = plugins.describe_tui_plugin_failure(
+                profile_dir=profile_dir, specs=specs, failures=failures
+            )
+            logger.warning(
+                "DSH TUI 插件未安装完成 user=%s profile=%s 提示=%s",
+                runtime_owner,
+                profile_dir,
+                message,
+            )
+            raise ValidationError(message)
+        mismatches = plugins.installed_version_mismatches(profile_dir, specs)
+        if mismatches:
+            detail = "；".join(
+                plugins.format_installed_mismatch(package, actual, expected)
+                for package, actual, expected in mismatches
+            )
+            message = (
+                f"DSH TUI 插件版本不匹配：{detail}；"
+                "请清理该用户 profile 的 node_modules、pnpm-lock.yaml 与"
+                " .plugin-manager/run.json 后重新进入终端"
+            )
+            logger.warning(
+                "DSH TUI 插件版本不匹配 user=%s profile=%s mismatches=%s",
+                runtime_owner,
+                profile_dir,
+                detail,
+            )
+            raise ValidationError(message)
         env = self._build_env(identity, config_dir, model_binding, mark="")
         # 社区 TUI 的偏好固定写 HOME/.dsh-tui；独立 HOME 避免同 Linux 用户
         # 下的不同业务用户互相读取历史/偏好，真实 uid 与工作目录仍沿用组映射。

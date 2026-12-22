@@ -22,12 +22,14 @@ marked_pids = _impl.marked_pids
 process_parent_map = _impl.process_parent_map
 process_is_zombie = _impl.process_is_zombie
 discard_own_process = _impl.discard_own_process
+pnpm_processes_for_path = _impl.pnpm_processes_for_path
 
 __all__ = [
     "PI_RUNTIME_MARK_ENV",
     "RUNTIME_MARK_ENV",
     "descendants",
     "discard_own_process",
+    "pnpm_processes_for_path",
     "marked_pids",
     "process_is_zombie",
     "process_parent_map",

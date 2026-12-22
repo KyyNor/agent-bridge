@@ -280,6 +280,23 @@ def test_four_launch_plans_load_official_plugin_before_start(setup, tmp_path, en
             assert selection.capability.token not in str(env)
             if "npm" in Path(command[0]).name:
                 install_pi_fixture(Path(command[command.index("--prefix") + 1]))
+            if len(command) >= 6 and command[1:2] == ["plugin"] and command[4] == "add":
+                spec = command[5]
+                if "@" in spec[1:]:
+                    name, _, version = spec.rpartition("@")
+                else:
+                    name, version = spec, "0.0.0"
+                package_dir = (
+                    Path(env["DSH_HOME"])
+                    / "profiles"
+                    / command[3]
+                    / "node_modules"
+                    / Path(*name.split("/"))
+                )
+                package_dir.mkdir(parents=True, exist_ok=True)
+                (package_dir / "package.json").write_text(
+                    json.dumps({"name": name, "version": version}), encoding="utf-8"
+                )
             return RunCommandResult(returncode=0, stdout="", stderr="")
 
     import shutil
