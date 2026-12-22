@@ -29,7 +29,7 @@ from agent_bridge.knowledge_management.docs_knowledge.sync_policy import (
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_BACKEND_TYPES = {"mock", "ragflow", "weknora", "pageindex"}
+SUPPORTED_BACKEND_TYPES = {"mock", "ragflow", "weknora"}
 
 
 class DocsKnowledgeService:

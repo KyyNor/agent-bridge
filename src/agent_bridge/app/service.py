@@ -40,6 +40,7 @@ from agent_bridge.core.config import (
     AgentRuntimeConfig,
     ensure_directories,
     load_agent_runtime_config,
+    load_server_config,
     migrate_legacy_database_filename,
     migrate_toml_backends_to_db,
     normalize_agent_runtime_config,
@@ -63,6 +64,7 @@ from agent_bridge.knowledge_management.memory.service import MemoryService
 from agent_bridge.core.defaults import DEFAULT_MCP_TIMEOUT_SECONDS
 from agent_bridge.core.editing import attach_edit_token, require_edit_token
 from agent_bridge.storage.sqlite import SQLiteStore
+from agent_bridge.storage.migrations.pageindex import remove_pageindex_data
 from agent_bridge.system_config.scripts.service import ScriptService
 from agent_bridge.system_config.skills.service import SkillService
 from agent_bridge.system_config.plugin_update_scheduler import PluginUpdateScheduler
@@ -542,6 +544,16 @@ class AgentBridgeService:
             )
         migrate_toml_backends_to_db(paths, service.store)
         service.registry = create_registry_from_db(paths, service.store)
+        configured_default_backend = load_server_config(paths).default_backend
+        if (
+            configured_default_backend
+            and configured_default_backend not in service.registry.list_slugs()
+        ):
+            logger.warning(
+                "server.toml 顶层 default_backend 未匹配已配置知识后端，检索时将回落 "
+                "default_backend=%s",
+                configured_default_backend,
+            )
         logger.info(
             "AgentBridgeService 装配完成 子服务=governance/capabilities/agents/codegraph/"
             "memory/retrieval_probe/workflows/skills/scripts/model_evaluations/dsh 后端数=%d",
@@ -558,6 +570,8 @@ class AgentBridgeService:
         # The follow-up migrations use these memberships to backfill historical ownership.
         self.access.bootstrap_admin_memberships()
         self.store.finish_schema_initialization()
+        # PageIndex 后端已移除：在 registry 构建与服务就绪前一次性清理存量数据。
+        remove_pageindex_data(self.paths, self.store)
         self.business_ledgers.init_schema()
 
     def validate_workflow_draft(self, *, actor: str, workflow: dict[str, Any]) -> dict[str, Any]:

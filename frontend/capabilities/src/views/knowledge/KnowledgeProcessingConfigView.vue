@@ -95,14 +95,12 @@ const backendExpectedEditToken = ref<string | null>('')
 const backendTypes = [
   { value: 'ragflow', label: 'RagFlow' },
   { value: 'weknora', label: 'Weknora' },
-  { value: 'pageindex', label: 'PageIndex (内置)' },
   { value: 'mock', label: 'Mock (测试)' },
 ]
 
-const needsBackendConnection = computed(() => ['ragflow', 'weknora', 'pageindex'].includes(backendForm.value.backend_type))
+const needsBackendConnection = computed(() => ['ragflow', 'weknora'].includes(backendForm.value.backend_type))
 const isWeknora = computed(() => backendForm.value.backend_type === 'weknora')
-const isPageIndex = computed(() => backendForm.value.backend_type === 'pageindex')
-const supportsModelConfig = computed(() => isWeknora.value || isPageIndex.value)
+const supportsModelConfig = computed(() => isWeknora.value)
 
 onMounted(async () => {
   await Promise.all([loadAdminAccessStatus(), loadSyncConfig(), loadTopLevelMcpTools(), loadClaudeMemConfig(), loadRetrievalProbeLlmConfig(), loadAgentRuntimeConfig(), loadCategories(), loadSchedulerStatus(), loadBackends()])
@@ -1230,20 +1228,20 @@ async function deleteBackend(slug: string) {
             </select>
           </div>
           <div v-if="needsBackendConnection" class="space-y-2">
-            <label class="text-sm font-medium">{{ isPageIndex ? 'LiteLLM Base URL' : 'Base URL' }} <span class="text-destructive">*</span></label>
-            <Input v-model="backendForm.base_url" :placeholder="isPageIndex ? 'http://litellm.internal:4000/v1' : 'http://localhost:9380'" />
+            <label class="text-sm font-medium">Base URL <span class="text-destructive">*</span></label>
+            <Input v-model="backendForm.base_url" placeholder="http://localhost:9380" />
           </div>
           <div v-if="needsBackendConnection" class="space-y-2">
             <label class="text-sm font-medium">API Key{{ editingBackend ? '（留空保持不变）' : '' }}</label>
-            <Input v-model="backendForm.api_key" type="password" :placeholder="isPageIndex ? 'internal-litellm-key' : 'ragflow-xxxx'" />
+            <Input v-model="backendForm.api_key" type="password" placeholder="ragflow-xxxx" />
           </div>
           <div v-if="supportsModelConfig" class="space-y-2">
-            <label class="text-sm font-medium">{{ isPageIndex ? 'Index Model' : 'Embedding Model ID' }}</label>
-            <Input v-model="backendForm.embedding_model_id" :placeholder="isPageIndex ? 'openai/qwen-long' : 'emb-1'" />
+            <label class="text-sm font-medium">Embedding Model ID</label>
+            <Input v-model="backendForm.embedding_model_id" placeholder="emb-1" />
           </div>
           <div v-if="supportsModelConfig" class="space-y-2">
-            <label class="text-sm font-medium">{{ isPageIndex ? 'Retrieve / Ask Model' : 'Summary Model ID' }}</label>
-            <Input v-model="backendForm.summary_model_id" :placeholder="isPageIndex ? 'openai/qwen-long' : 'chat-1'" />
+            <label class="text-sm font-medium">Summary Model ID</label>
+            <Input v-model="backendForm.summary_model_id" placeholder="chat-1" />
           </div>
           <div v-if="isWeknora" class="space-y-2">
             <label class="text-sm font-medium">Rerank Model ID<span class="text-muted-foreground font-normal">（可选，hybrid 类 agent 需要）</span></label>

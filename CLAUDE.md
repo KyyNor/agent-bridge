@@ -100,7 +100,7 @@ Claude 执行适配和 SDK 已移除；新安装默认 DSH，遗留 Claude 配�
 
 ## 文档知识后端
 
-所有文档知识后端实现 `BackendAdapter`。应用层通过 `DocsKnowledgeService` 与 adapter 交互，不感知 Weknora、RagFlow、PageIndex 等具体类型。
+所有文档知识后端实现 `BackendAdapter`。应用层通过 `DocsKnowledgeService` 与 adapter 交互，不感知 Weknora、RagFlow、Mock 等具体类型。
 
 可选能力使用独立、可运行时检查的 Protocol：
 
@@ -110,6 +110,8 @@ Claude 执行适配和 SDK 已移除；新安装默认 DSH，遗留 Claude 配�
 - 基础 `BackendCapabilities` 只声明能力，不替代 Protocol 的真实实现检查。
 
 后端专属 HTTP、鉴权、错误解释和自愈逻辑放在对应 adapter。未知或缺失 adapter 必须明确报错；Mock 只在显式 `type="mock"` 时使用，不能兜底配置错误。
+
+PageIndex 后端及其 `pageindex` / `markitdown` 依赖已移除，新增/编辑和 `server.toml` 读取均不再接受 `pageindex`（旧配置读取时跳过并记录 warning，顶层 `default_backend` 指向 PageIndex 或未匹配已配置后端时同样告警，不改写用户文件）。升级到新版本后启动装配会在 registry 构建与服务就绪前执行一次性迁移 `remove_pageindex_v1`：删除当前确为 PageIndex 的 `backends`、关联 `backend_targets`/`backend_folder_mappings`/`sync_jobs`/`sync_states`，清空知识库 `default_backend_slug` 与 Profile `profile_resource_rules.retrieval_backend_slug` 对 PageIndex 的引用，并安全删除 `data/backend/pageindex/` 工作区目录（通过目录 fd + `O_NOFOLLOW` 逐级打开、拒绝跟随软链/越界/非普通条目、逐项统计）。对当前已属于非 PageIndex 后端的 slug（类型变更或删除后复用），只修复陈旧的 `pageindex` target 类型，不删除其同步数据或引用；没有 `backends`/`backend_targets` 行可佐证的孤儿引用不猜测清理，由管理员手工修正。迁移以 `data_retention_meta` 中 `remove_pageindex_v1` marker 守卫，重复启动幂等；磁盘清理被拒绝（软链/非普通条目）或出错时不写 marker，下次启动重试。不得删除知识库、文档、原始归档、非 PageIndex 后端或其他未知类型数据。
 
 ## 代码知识与记忆
 
