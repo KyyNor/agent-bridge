@@ -10,6 +10,7 @@ import type { Router } from 'vue-router'
 import type { WorkspaceAgent, WorkspaceScope } from '../api/types'
 import { currentWebWorkspaceUnavailableReason, type WorkspaceMode } from './workspaceBrowser'
 import { hasPreferredSelection, readPreferredSelection } from './dshWorkspacePreference'
+import { workspaceAgentSupportsTerminal } from './workspaceAgents'
 
 export interface WorkspaceEntrySelection {
   agent: WorkspaceAgent
@@ -21,10 +22,20 @@ export interface WorkspaceEntrySelection {
 /** 打开新标签页的注入点；默认使用浏览器 ``window.open``。 */
 export type WorkspaceTabOpener = (url: string, target: string, features: string) => Window | null
 
-/** 默认界面：浏览器不满足 Web 基线时回落到网页终端（与选择页初始值一致）。
+/** 默认界面：Web 不可用时回落到网页终端（与选择页初始值一致）。
  *  ``reason`` 允许调用方复用已计算好的不可用原因，避免重复检测。 */
 export function defaultWorkspaceMode(reason: string | null = currentWebWorkspaceUnavailableReason()): WorkspaceMode {
   return reason ? 'terminal' : 'web'
+}
+
+/** 按 Agent 能力选择默认界面：终端不可用的 Agent（DSH Bots / Orca）改用远程浏览器。 */
+export function defaultWorkspaceModeForAgent(
+  agent: WorkspaceAgent,
+  reason: string | null = currentWebWorkspaceUnavailableReason(),
+): WorkspaceMode {
+  const mode = defaultWorkspaceMode(reason)
+  if (mode === 'terminal' && !workspaceAgentSupportsTerminal(agent)) return 'browser'
+  return mode
 }
 
 /** ``/workspace/live`` 的查询参数；进入页与侧栏快捷入口共用。 */
@@ -67,7 +78,7 @@ export function openLastWorkspace(
   const selection = readPreferredSelection()
   openWorkspaceLive(
     router,
-    { ...selection, mode: options.mode ?? defaultWorkspaceMode() },
+    { ...selection, mode: options.mode ?? defaultWorkspaceModeForAgent(selection.agent) },
     options.open ?? window.open,
   )
   return true

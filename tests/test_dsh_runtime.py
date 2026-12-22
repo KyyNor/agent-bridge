@@ -2382,6 +2382,8 @@ def test_dsh_runtime_api_flow(service, home, passwd_lookup, monkeypatch) -> None
     from fastapi.testclient import TestClient
     from agent_bridge.api.app import create_app
 
+    # 该用例验证 Web 工作台 runtime ensure/stop 的既有 API 路径；当前 Web 入口默认停用。
+    monkeypatch.setattr("agent_bridge.agent_workspace.web_mode.WEB_WORKSPACE_ENABLED", True)
     configure_runtime(service)
     client = TestClient(create_app(service.paths, {"root"}))
     headers_user = {"X-Agent-Bridge-User": "user1"}

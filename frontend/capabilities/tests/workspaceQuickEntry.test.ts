@@ -9,6 +9,7 @@ import {
 } from '../src/lib/dshWorkspacePreference.ts'
 import {
   defaultWorkspaceMode,
+  defaultWorkspaceModeForAgent,
   openLastWorkspace,
   openWorkspaceLive,
   workspaceLiveQuery,
@@ -225,13 +226,23 @@ test('同一标签页写入记忆会通知订阅者，取消订阅后不再通�
 test('默认界面复用同一个映射，调用方可传入已计算的不可用原因', () => {
   assert.equal(defaultWorkspaceMode(null), 'web')
   assert.equal(defaultWorkspaceMode('浏览器内核版本低于 Chrome 111，无法使用 Web 模式。'), 'terminal')
+  // 当前 Web 工作台已临时停用：默认模式回落到网页终端。
+  assert.equal(defaultWorkspaceMode(), 'terminal')
 })
 
-test('浏览器不满足 Web 基线时快捷入口回落到终端', () => {
+test('Web 工作台停用后快捷入口默认网页终端，终端不可用的 Agent 改用远程浏览器', () => {
+  assert.equal(defaultWorkspaceModeForAgent('dsh', null), 'web')
+  assert.equal(defaultWorkspaceModeForAgent('dsh'), 'terminal')
+  assert.equal(defaultWorkspaceModeForAgent('pi'), 'terminal')
+  assert.equal(defaultWorkspaceModeForAgent('dshbot'), 'browser')
+  assert.equal(defaultWorkspaceModeForAgent('orca'), 'browser')
+})
+
+test('浏览器不满足 Web 基线或 Web 被停用时快捷入口回落到终端', () => {
   const stub = installWindowStub()
   const restoreBrowser = installBrowserStub('Chrome/120.0.0.0', true)
   try {
-    assert.equal(defaultWorkspaceMode(), 'web')
+    assert.equal(defaultWorkspaceMode(), 'terminal')
   } finally {
     restoreBrowser()
   }
@@ -240,6 +251,19 @@ test('浏览器不满足 Web 基线时快捷入口回落到终端', () => {
     assert.equal(defaultWorkspaceMode(), 'terminal')
   } finally {
     restoreOld()
+    stub.restore()
+  }
+})
+
+test('快捷入口未显式指定 mode 时按记忆的 Agent 选择可用默认模式', () => {
+  const stub = installWindowStub()
+  try {
+    writePreferredSelection({ agent: 'pi', scope: 'shared', profileKey: '' })
+    const { router, calls } = installRouterStub()
+    const { open } = recordOpener()
+    assert.equal(openLastWorkspace(router, { open }), true)
+    assert.equal(calls[0].query.mode, 'terminal')
+  } finally {
     stub.restore()
   }
 })

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { normalizeWorkspaceMode, webWorkspaceUnavailableReason } from '../src/lib/workspaceBrowser'
+import {
+  WEB_WORKSPACE_DISABLED_REASON,
+  WEB_WORKSPACE_ENABLED,
+  currentWebWorkspaceUnavailableReason,
+  normalizeWorkspaceMode,
+  webWorkspaceUnavailableReason,
+} from '../src/lib/workspaceBrowser'
 const features = { hasOwn: true, clone: true, colorMix: true }
 test('Chrome 90 即使有垫片也不能进入第三方 Web，111 才放行', () => {
   const outdated = '浏览器内核版本低于 Chrome 111，无法使用 Web 模式。'
@@ -9,9 +15,19 @@ test('Chrome 90 即使有垫片也不能进入第三方 Web，111 才放行', ()
   assert.equal(webWorkspaceUnavailableReason('Chrome/111.0.0.0', features), null)
   assert.equal(webWorkspaceUnavailableReason('Chrome/154.0.0.0', { ...features, colorMix: false }), '浏览器缺少所需功能，无法使用 Web 模式。')
 })
-test('未知内核按特性检测；终端模式只接受显式值', () => {
+test('未知内核按特性检测；Web 工作台临时停用时默认改为网页终端', () => {
   assert.equal(webWorkspaceUnavailableReason('Firefox/142', features), null)
   assert.equal(webWorkspaceUnavailableReason('CustomBrowser', { ...features, clone: false }), '浏览器缺少所需功能，无法使用 Web 模式。')
+  assert.equal(WEB_WORKSPACE_ENABLED, false)
+  assert.equal(currentWebWorkspaceUnavailableReason(), WEB_WORKSPACE_DISABLED_REASON)
+  assert.match(WEB_WORKSPACE_DISABLED_REASON, /Web 工作台.*禁用/)
+  assert.match(WEB_WORKSPACE_DISABLED_REASON, /网页终端/)
+  assert.match(WEB_WORKSPACE_DISABLED_REASON, /远程浏览器/)
   assert.equal(normalizeWorkspaceMode('terminal'), 'terminal')
-  assert.equal(normalizeWorkspaceMode('bad'), 'web')
+  assert.equal(normalizeWorkspaceMode('browser'), 'browser')
+  // 显式 mode=web 保留原值，直达页据此展示停用原因。
+  assert.equal(normalizeWorkspaceMode('web'), 'web')
+  // 缺省或未知值不再默认选中 Web。
+  assert.equal(normalizeWorkspaceMode('bad'), 'terminal')
+  assert.equal(normalizeWorkspaceMode(undefined), 'terminal')
 })

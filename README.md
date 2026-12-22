@@ -131,10 +131,16 @@ Orca 个人：/agent-workspace-orca/    Orca 小组：/agent-workspace-orca-shar
 
 
 进入「Agent 工作台」后，先选择 Coding Agent 和界面，再选择工作空间范围与能力平面。
-Web 界面要求 Chrome 111+ 或同等
-浏览器能力。浏览器不满足要求时默认选择网页终端，模式按钮右侧显示原因。
-直接打开 Web 链接也会显示原因并提示使用终端。DSH Bots 与 Orca 仅提供 Web 工作台，
-网页终端按钮禁用并说明原因。终端仅开放
+**Web 工作台当前临时停用**：入口默认选择网页终端，Web 模式按钮禁用并在按钮旁显示
+「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；直接打开 `/workspace/live?mode=web`
+也会在请求授权前明确拒绝。后端公开的 `mode=web` 授权/启动接口（含 `/api/v1/dsh/*` 别名）
+返回校验错误，不启动 Web 工作台进程；状态查询、停止、既有代理与远程浏览器内部使用的
+Web 页面路径保留。前端开关位于 `frontend/capabilities/src/lib/workspaceBrowser.ts` 的
+`WEB_WORKSPACE_ENABLED`，后端开关位于 `agent_bridge/agent_workspace/web_mode.py` 的
+`WEB_WORKSPACE_ENABLED`，恢复时两处同时改为 `true` 即可。Web 界面原有 Chrome 111+ 或同等
+浏览器能力要求仍保留；恢复后浏览器不满足要求时仍默认选择网页终端，模式按钮右侧显示原因。
+DSH Bots 与 Orca 不提供网页终端，默认改用远程浏览器（不可用时按钮禁用并说明原因）。
+终端仅开放
 个人范围，每种 Agent 每人一个会话，同时只允许一个页面连接；关闭或断线后保留
 120 秒，期间刷新可连接原进程并重放最近最多 512 KiB 输出。Agent 退出后终端不会
 自动重连：页面会显示退出码并提示关闭页面（可手动「重新连接」或「重新进入」）。
@@ -148,7 +154,8 @@ Web 界面要求 Chrome 111+ 或同等
 modern 与 legacy 构建都明确面向 Chrome 90（6.x 原始包含旧内核不能解析的语法）。
 终端沿用同一组级 Linux 用户、模型接入与 Profile MCP 权限，Web/终端分别托管，
 不修改上游页面、不提供任意 shell 启动入口。API `/api/v1/agent-workspace/*` 使用
-`mode=web|terminal`（默认 web）；终端 WS 为 `/api/v1/agent-workspace/terminal/{agent}`，
+`mode=web|terminal`；当前 `mode=web` 的授权/启动入口返回校验错误，终端使用
+`mode=terminal`。终端 WS 为 `/api/v1/agent-workspace/terminal/{agent}`，
 校验登录身份与同源 Origin，目标及凭据只从当前用户 runtime 状态取得。
 
 依赖：Python 的 POSIX PTY（无需 node-pty）、Node ≥22.19（DSH 0.2.2 要求
@@ -182,7 +189,8 @@ Agent/范围/能力平面，启动其 LinuxServer Chromium 容器，随后跳转
 `/agent-browser/`（Selkies 流页面）。容器内 Chromium 通过一次性引导票据自动登录
 Agent Bridge 并打开对应工作台页面（DSH 个人/小组、Pi 个人/小组、DSH Bots 个人/小组）。
 Docker daemon、浏览器镜像或该功能开关不可用时，入口按钮禁用并在按钮旁显示原因，
-不影响现有 Web 与网页终端。
+不影响网页终端。Web 工作台临时停用期间，远程浏览器仍通过专属会话路由启动并在
+容器内打开对应工作台页面。
 
 部署前置条件与配置：
 
@@ -413,7 +421,7 @@ Bots 作为 DSH `web` profile 插件安装（依赖 web profile 的 `sessionCont
 （排除 `@vectorize-io/hindsight-coding-agents`）+ `src/agent_bridge/dsh/dshbot-plugins.txt`。
 按 #55 约定，dshbot 暂不安装 Hindsight 原生记忆插件；平台记忆工具仍可经所选
 Profile 的 MCP 能力平面使用。Bots 的团队、会话与看板数据落在其独立 DSH_HOME 下。
-dshbot 仅提供 Web 工作台，不注册网页终端。
+dshbot 仅提供 Web 工作台（当前入口临时停用，经远程浏览器使用），不注册网页终端。
 
 ### Orca
 

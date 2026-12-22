@@ -23,6 +23,7 @@ from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
     read_version_manifest,
 )
+from agent_bridge.agent_workspace.web_mode import require_web_workspace_enabled
 from agent_bridge.api.schemas import (
     DshGroupConfigUpdateRequest,
     DshRuntimeConfigUpdateRequest,
@@ -79,6 +80,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         mode: str = "web",
         current_actor: str = Depends(actor),
     ) -> dict[str, Any]:
+        require_web_workspace_enabled(mode)
         return service.workspace_runtime(agent, mode=mode).authorize_workspace(
             current_actor, profile_key=payload.profile_key, scope=payload.scope
         )
@@ -89,6 +91,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         mode: str = "web",
         current_actor: str = Depends(actor),
     ) -> dict[str, Any]:
+        require_web_workspace_enabled(mode)
         return service.workspace_runtime(agent, mode=mode).ensure_running(current_actor, scope=scope)
 
     def stop_runtime(

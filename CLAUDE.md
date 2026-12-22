@@ -228,6 +228,19 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 「Agent 工作台」托管多个 Coding Agent 的交互式 Web 实例，当前支持
 **DeepSeek Harness（DSH）**、**Pi Agent**、**DSH Bots**（`@kadaliao/dsh-bots`）
 与 **Orca**（桌面 AppImage 的 `serve` / Web 模式）。
+
+**Web 工作台当前临时停用（保留恢复开关）**：前端集中开关
+`lib/workspaceBrowser.ts` 的 `WEB_WORKSPACE_ENABLED=false` 使
+`currentWebWorkspaceUnavailableReason()` 返回
+「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页禁用 Web 按钮并展示
+原因，默认模式回落到网页终端，终端不可用的 Agent（DSH Bots/Orca）回落到远程浏览器；
+`normalizeWorkspaceMode` 对缺省/未知值返回 `terminal`，但显式 `mode=web` 保留原值，
+`WorkspaceLiveView` 在调用授权前拒绝并展示停用原因；快捷入口按记忆的 Agent 选择终端或
+浏览器。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
+在公共路由 `POST /api/v1/agent-workspace/workspace/authorize` 与 `/runtime/ensure`
+（含 `/api/v1/dsh/*` 别名）校验 `mode=web` 并抛出 `ValidationError`，不触碰/启动
+runtime。状态查询、停止、工作台反向代理与远程浏览器会话路由（内部直接调用 runtime
+授权/启动其容器使用的 Web 页面）保持不变；恢复时两处开关同时改为 `true`。
 架构分两层：
 
 - `agent_workspace/` 是**通用 runtime**：进程生命周期、状态文件、端口分配、就绪探测、
@@ -318,7 +331,7 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   在状态缺少配对入口时按启动偏移重扫日志自愈，仍不可得则告警并回落上游页面。
   静态资源 `/assets/**` 与 WebSocket 均经站内代理，浏览器不接触动态端口；所有
   工作台 WebSocket（含前缀路由 `/agent-workspace-orca*/ws`）在入口强制同源 Origin
-  校验（缺失或跨域以 1008 关闭）。Orca 仅提供 Web 工作台，不注册
+  校验（缺失或跨域以 1008 关闭）。Orca 仅提供 Web 工作台（当前直接入口临时停用，经远程浏览器使用），不注册
   `TERMINAL_ADAPTERS`。
 - **能力平面注入**：Orca 与 DSH/Pi 一样选择/切换 Profile 并签发 capability；
   `agent_workspace/orca_injection.py`（编排与状态恢复）、
@@ -488,8 +501,9 @@ Linux 用户 home，必须在文档中如实说明。
 前端在 `WorkspaceView` 增加第三个模式按钮「远程浏览器」（Docker/镜像不可用时禁用并显示
 原因），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
 `startBrowserSession` 后 `location.replace(browser_url)` 进入 `/agent-browser/`；
-`normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求。管理页
-`DshConfigSection` 提供上述远程浏览器配置表单。
+`normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求（Web 入口停用
+不影响该只读状态查询与浏览器会话路由）。管理页 `DshConfigSection` 提供上述远程浏览器
+配置表单。
 
 ### Pi Agent 工作台
 

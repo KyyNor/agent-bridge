@@ -95,7 +95,7 @@ def test_pi_versions_endpoint(client) -> None:
 def test_workspace_authorize_accepts_agent_param(client) -> None:
     """未配置组时返回 4xx 而非 5xx：泛化路由行为与 DSH 一致。"""
     response = client.post(
-        "/api/v1/agent-workspace/workspace/authorize?agent=pi",
+        "/api/v1/agent-workspace/workspace/authorize?agent=pi&mode=terminal",
         headers={"X-Agent-Bridge-User": "user1"},
         json={"profile_key": None, "scope": "personal"},
     )
@@ -330,3 +330,51 @@ def test_model_catalog_rejects_invalid_edits(client, extra, status) -> None:
     response = client.put(path, headers=headers, json={"idle_timeout_minutes": 120, **extra})
     assert response.status_code == status, response.text
     assert client.get(path, headers=headers).json()["model_configs"] == []
+
+
+def test_web_workspace_mode_is_temporarily_disabled(client) -> None:
+    """Web 工作台临时停用：授权/启动入口明确拒绝且不触碰 runtime，终端保持可用。"""
+    service = client.app.state.agent_bridge_service
+    calls: list[tuple] = []
+
+    class FakeRuntime:
+        def authorize_workspace(self, user_id, *, profile_key, scope="personal"):
+            calls.append(("authorize", user_id, profile_key, scope))
+            return {
+                "agent": "dsh",
+                "user_id": user_id,
+                "scope": scope,
+                "status": "running",
+                "profile_key": profile_key,
+                "workspace_url": "/agent-workspace/",
+            }
+
+        def ensure_running(self, user_id, *, scope="personal"):
+            calls.append(("ensure", user_id, scope))
+            return {"agent": "dsh", "user_id": user_id, "scope": scope, "status": "running"}
+
+    service.workspace_runtime = lambda agent, mode="web": FakeRuntime()
+    headers = {"X-Agent-Bridge-User": "user1"}
+
+    for method, path, body in (
+        ("post", "/api/v1/agent-workspace/workspace/authorize?agent=dsh&mode=web", {"profile_key": None}),
+        ("post", "/api/v1/dsh/workspace/authorize?mode=web", {"profile_key": None}),
+        ("post", "/api/v1/agent-workspace/runtime/ensure?agent=dsh&mode=web", None),
+        ("post", "/api/v1/dsh/runtime/ensure?mode=web", None),
+    ):
+        kwargs = {"headers": headers}
+        if body is not None:
+            kwargs["json"] = body
+        response = getattr(client, method)(path, **kwargs)
+        assert response.status_code == 400, response.text
+        assert "Web 工作台已临时禁用" in response.text
+        assert "网页终端" in response.text and "远程浏览器" in response.text
+    assert calls == [], "停用校验必须在查询/启动 runtime 之前结束"
+
+    terminal = client.post(
+        "/api/v1/agent-workspace/workspace/authorize?agent=dsh&mode=terminal",
+        headers=headers,
+        json={"profile_key": None, "scope": "personal"},
+    )
+    assert terminal.status_code == 200, terminal.text
+    assert calls == [("authorize", "user1", None, "personal")]

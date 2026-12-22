@@ -97,10 +97,18 @@ const profileOptions = computed<Option<string>[]>(() => [
   })),
 ])
 
+/** 当前模式不可用时的回落：Web 可用优先 Web，否则终端优先，再退到远程浏览器。 */
+function fallbackWorkspaceMode(): WorkspaceMode {
+  if (!webUnavailableReason) return 'web'
+  if (terminalSupported.value) return 'terminal'
+  if (browserAvailable.value) return 'browser'
+  return 'terminal'
+}
+
 watch(mode, () => {
   if (mode.value === 'terminal') scope.value = 'personal'
   if (mode.value === 'browser' && !browserAvailable.value) {
-    mode.value = webUnavailableReason ? 'terminal' : 'web'
+    mode.value = fallbackWorkspaceMode()
     return
   }
   void loadRuntime()
@@ -111,15 +119,15 @@ watch(scope, () => {
 })
 watch(agent, () => {
   actionError.value = ''
-  // Agent 不支持网页终端时回落到 Web 工作台，避免进入必然失败的组合。
-  if (mode.value === 'terminal' && !terminalSupported.value && !webUnavailableReason) mode.value = 'web'
-  if (mode.value === 'browser' && !browserAvailable.value) mode.value = webUnavailableReason ? 'terminal' : 'web'
+  // 当前模式与 Agent 能力不匹配时回落到可用模式，避免进入必然失败的组合。
+  if (mode.value === 'terminal' && !terminalSupported.value) mode.value = fallbackWorkspaceMode()
+  if (mode.value === 'browser' && !browserAvailable.value) mode.value = fallbackWorkspaceMode()
   // Agent 不支持小组共享时回落到个人范围，避免进入必然失败的组合。
   if (scope.value === 'shared' && !sharedSupported.value) scope.value = 'personal'
   else void loadRuntime()
 })
 watch(terminalSupported, () => {
-  if (mode.value === 'terminal' && !terminalSupported.value && !webUnavailableReason) mode.value = 'web'
+  if (mode.value === 'terminal' && !terminalSupported.value) mode.value = fallbackWorkspaceMode()
 })
 
 onMounted(async () => {
@@ -127,7 +135,7 @@ onMounted(async () => {
   agent.value = preferred.agent
   scope.value = mode.value === 'terminal' ? 'personal' : preferred.scope
   await Promise.all([loadAgents(), loadProfiles(), loadRuntime()])
-  if (mode.value === 'terminal' && !terminalSupported.value && !webUnavailableReason) mode.value = 'web'
+  if (mode.value === 'terminal' && !terminalSupported.value) mode.value = fallbackWorkspaceMode()
   loading.value = false
 })
 

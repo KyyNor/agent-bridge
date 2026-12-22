@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { currentWebWorkspaceUnavailableReason, normalizeWorkspaceMode } from '../../lib/workspaceBrowser'
+import { WEB_WORKSPACE_DISABLED_REASON, WEB_WORKSPACE_ENABLED, currentWebWorkspaceUnavailableReason, normalizeWorkspaceMode } from '../../lib/workspaceBrowser'
 import WorkspaceTerminal from '../../components/dsh/WorkspaceTerminal.vue'
 import TerminalDirectoryPicker from '../../components/dsh/TerminalDirectoryPicker.vue'
 import WorkspaceFiles from '../../components/dsh/WorkspaceFiles.vue'
@@ -69,9 +69,10 @@ async function enterWorkspace(directory?: string) {
       return
     }
     const webUnavailableReason = mode === 'web' ? currentWebWorkspaceUnavailableReason() : null
+    if (mode === 'web' && !WEB_WORKSPACE_ENABLED) throw new Error(WEB_WORKSPACE_DISABLED_REASON)
     if (webUnavailableReason) throw new Error(`${webUnavailableReason}请返回入口选择网页终端。`)
     if (mode === 'terminal' && !workspaceAgentSupportsTerminal(agent.value)) {
-      throw new Error(`${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口选择 Web 工作台。`)
+      throw new Error(`${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口选择远程浏览器或可用的界面。`)
     }
     if (mode === 'terminal' && scope.value !== 'personal') throw new Error('网页终端目前仅支持个人范围。')
     const result = mode === 'terminal'

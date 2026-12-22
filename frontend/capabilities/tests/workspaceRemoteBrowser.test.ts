@@ -16,7 +16,8 @@ test('远程浏览器是独立的工作台界面模式并从路由参数恢复',
   assert.equal(normalizeWorkspaceMode('browser'), 'browser')
   assert.equal(normalizeWorkspaceMode('terminal'), 'terminal')
   assert.equal(normalizeWorkspaceMode('web'), 'web')
-  assert.equal(normalizeWorkspaceMode('unknown'), 'web')
+  // Web 入口停用后未知值默认回落到网页终端。
+  assert.equal(normalizeWorkspaceMode('unknown'), 'terminal')
   assert.deepEqual(workspaceLiveQuery({
     agent: 'dshbot',
     scope: 'shared',

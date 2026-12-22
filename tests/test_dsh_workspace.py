@@ -322,6 +322,8 @@ def test_stop_revokes_workspace_capability(service, home, passwd_lookup, monkeyp
 def test_authorize_api_endpoint_allows_omitting_profile(service, home, passwd_lookup, monkeypatch) -> None:
     from agent_bridge.api.app import create_app
 
+    # 该用例验证 Web 工作台授权接口的既有代码路径；当前 Web 入口默认停用。
+    monkeypatch.setattr("agent_bridge.agent_workspace.web_mode.WEB_WORKSPACE_ENABLED", True)
     configure_group(service)
     client = TestClient(create_app(service.paths, {"root"}))
     app_service = client.app.state.agent_bridge_service

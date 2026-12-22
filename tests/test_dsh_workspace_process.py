@@ -41,6 +41,8 @@ def client(wm_paths, tmp_path, monkeypatch):
         48400 + worker_index * 50,
     )
 
+    # 该 smoke 测试验证 Web 工作台完整链路；当前 Web 入口默认停用。
+    monkeypatch.setattr("agent_bridge.agent_workspace.web_mode.WEB_WORKSPACE_ENABLED", True)
     service = AgentBridgeService.create(wm_paths, {"root"})
     service.access.upsert_group(actor="root", group_key="groupa", name="A 组")
     service.access.create_user(actor="root", user_id="user1")
