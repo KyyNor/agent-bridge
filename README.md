@@ -102,9 +102,9 @@ ssl_keyfile = "/root/agent-bridge/config/tls/privkey.pem"         # https 模式
 
 - **http 模式**（默认）：纯 HTTP，保持既有行为，也适用于放在 HTTPS 反向代理之后的部署。
 - **https 模式**：同一个端口直接由 uvicorn 以 TLS 提供 HTTPS（`--ssl-certfile` / `--ssl-keyfile`）。两种模式互斥，不做 HTTP + HTTPS 双端口，也不做自动跳转。`ssl_certfile` / `ssl_keyfile` 的相对路径按 `server.toml` 所在目录解析。
-- **证书要求**：PEM 格式证书（可含中间证书链）与 PEM 私钥；私钥建议仅服务账号可读（`chmod 600`）。用户浏览器必须信任该证书：内部 CA 需装入用户系统信任库；自签证书不被信任时 Selkies WebSocket、剪贴板与远程浏览器等功能仍会失败。HTTPS 部署（直连或反代）建议同时设置 `[identity] cookie_secure = true`。
+- **证书要求**：PEM 格式证书（可含中间证书链）与 PEM 私钥；私钥建议仅服务账号可读（`chmod 600`）。用户本机浏览器必须信任该证书：内部 CA 需装入用户系统信任库；自签证书不被信任时 Selkies WebSocket、剪贴板等功能仍会失败。远程浏览器容器内的 Chromium 在 https 模式下会自动按 `ssl_certfile` 叶子证书公钥的 SPKI SHA-256 指纹放行本服务器证书（仅此一张证书，不安装 CA），见下方「远程浏览器」。HTTPS 部署（直连或反代）建议同时设置 `[identity] cookie_secure = true`。
 - **启动前校验**：https 模式缺少 `ssl_certfile` / `ssl_keyfile`、文件不存在或不可读、PEM 格式非法或证书与私钥不匹配、`mode` 取值非法时，`server start` 会在拉起子进程前明确报错，不会静默回退到 http；http 模式不要求证书字段。
-- **内置自访问**：`server start` / `server status` 的健康探测、CLI（`server init`、Hook）、脚本运行环境 `AGENT_BRIDGE_API_BASE`、Agent 运行 `.mcp.json` 与工作台能力平面注入都会按当前模式生成 `https://` 地址。健康探测仅对本机 `/health` 自检跳过证书校验；CLI/Hook 的本机自访问信任 `server.toml` 配置的证书，不放开外部请求的 TLS 校验。脚本、Coding Agent 与远程浏览器容器等独立进程仍需信任该证书（例如安装内部 CA，或设置 `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` 等运行时信任配置）。
+- **内置自访问**：`server start` / `server status` 的健康探测、CLI（`server init`、Hook）、脚本运行环境 `AGENT_BRIDGE_API_BASE`、Agent 运行 `.mcp.json` 与工作台能力平面注入都会按当前模式生成 `https://` 地址。健康探测仅对本机 `/health` 自检跳过证书校验；CLI/Hook 的本机自访问信任 `server.toml` 配置的证书，不放开外部请求的 TLS 校验。脚本、Coding Agent 等独立进程仍需信任该证书（例如安装内部 CA，或设置 `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` 等运行时信任配置）；远程浏览器容器内的 Chromium 自动放行本服务器证书。
 
 ## Agent 工作台（Workspace Runtime）
 
@@ -259,15 +259,27 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `run/browser-runtimes/<safe-user-key>.json`。
   注意：容器内页面因此可以读写该 Linux 用户 home（按需求设计），且容器本身不是强
   隔离边界；宿主 root / Docker 或 Podman 管理员仍可读取容器与密钥。
-- 容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问地址、所属小组映射的
-  Linux 用户或工作台目标变化时会先回收旧容器再重建；仅空闲阈值变化不会重建。关闭
-  远程浏览器开关后，已有容器会在下次代理访问或空闲回收扫描时被停止，新会话启动被拒绝。
+- 容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问地址、小组映射的
+  Linux 用户或工作台目标变化时会先回收旧容器再重建（https 模式下 `ssl_certfile` 叶子证书
+  SPKI 指纹变化同样重建）；仅空闲阈值变化不会重建。关闭远程浏览器开关后，已有容器会在
+  下次代理访问或空闲回收扫描时被停止，新会话启动被拒绝。
 - 容器内 Chromium 访问 Agent Bridge 的地址由 `browser_internal_base_url` 配置，留空
   时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<port>`（http 模式
   `http`，https 模式 `https`；回环/通配监听自动替换主机名）。Linux 宿主机需让服务监听
   可被容器访问的地址（例如 `server.toml` 的 `host = "0.0.0.0"` 或用内部反向代理/网桥
-  地址）并用防火墙仅允许容器网段访问该端口；如内部走 HTTPS（包括 `mode = "https"`），
-  需把内部 CA 或证书装入容器信任库并配置对应的 `browser_internal_base_url`。远程浏览器要求
+  地址）并用防火墙仅允许容器网段访问该端口。
+  **https 模式自动放行服务器证书**：启动远程浏览器容器时，服务读取 `server.toml` 的
+  `ssl_certfile`（链式证书取第一张叶子/服务器证书），计算公钥 SPKI 的 SHA-256 指纹
+  （Base64，RFC 7469），把 `--ignore-certificate-errors-spki-list=<指纹>` 与引导 URL
+  一起经 `CHROME_CLI` 传入容器内 Chromium；镜像的 LinuxServer 入口以未加引号的
+  `${CHROME_CLI}` 展开为多个参数，且其 wrapper 已带 `--user-data-dir`，因此 flag 生效。
+  该参数只放行这一张服务器证书，**不安装 CA，也不使用全局 `--ignore-certificate-errors`**；
+  本机用户浏览器对自签证书仍可能需要手动确认（除非已信任该 CA/证书）。http 模式不追加
+  该参数。指纹按证书路径与 mtime/size 缓存，`ssl_certfile` 内容变化后重新计算并因容器
+  复用指纹变化触发重建。证书公钥指纹解析失败时记录 warning 并保持原行为（不追加参数），
+  不阻断容器启动。若显式配置的 `browser_internal_base_url` 指向外部 HTTPS 反向代理且证书
+  与 `ssl_certfile` 不同，仍需在容器内安装该反代的内部 CA 或改用 `mode = "https"` 直连。
+  远程浏览器要求
   `[identity] sso_secret` 已配置：引导端点用它签发 12 小时 HttpOnly SSO Cookie（容器内
   地址为 HTTPS 时带 `Secure`），浏览器本地访问生产环境仍需 HTTPS 以满足 Selkies 的
   secure context 要求。

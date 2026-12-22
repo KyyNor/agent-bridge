@@ -87,6 +87,55 @@ ALLOWED_NEXT_PREFIXES = (
 
 _USER_ID_PATTERN = re.compile(r"^[^/\\\s]+$")
 _TICKET_QUERY_PATTERN = re.compile(r"(ticket=)[^&\s'\"]+", re.IGNORECASE)
+# Chromium 仅放行指定公钥指纹（SPKI SHA-256 Base64）对应的证书；禁止全局忽略证书错误。
+CHROME_SPKI_FLAG = "--ignore-certificate-errors-spki-list"
+_SPKI_CACHE_LOCK = threading.Lock()
+_SPKI_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _leaf_certificate_spki_sha256_base64(pem_data: bytes) -> str:
+    """从 PEM 证书链取第一张（叶子/服务器）证书并返回公钥 SPKI SHA-256 Base64。"""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    certificates = x509.load_pem_x509_certificates(pem_data)
+    if not certificates:
+        raise ValueError("PEM 中未找到证书")
+    spki_der = certificates[0].public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return base64.b64encode(hashlib.sha256(spki_der).digest()).decode("ascii")
+
+
+def certificate_spki_sha256_base64(cert_path: str | Path) -> str | None:
+    """读取 TLS 证书文件（可含链）并计算叶子证书 SPKI SHA-256 指纹（Base64）。
+
+    结果按解析路径与 mtime/size 缓存，证书文件替换后重新计算；读取或解析失败
+    记录 warning 并返回 ``None``，由调用方保持不追加 Chromium 参数的原有行为。
+    """
+    path = Path(cert_path)
+    try:
+        resolved = path.resolve(strict=False)
+        info = resolved.stat()
+    except OSError as exc:
+        logger.warning("读取 TLS 证书以计算 SPKI 指纹失败 path=%s 原因=%s", path, exc)
+        return None
+    cache_key = (str(resolved), info.st_mtime_ns, info.st_size)
+    with _SPKI_CACHE_LOCK:
+        cached = _SPKI_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        fingerprint = _leaf_certificate_spki_sha256_base64(resolved.read_bytes())
+    except Exception as exc:
+        logger.warning("解析 TLS 证书公钥 SPKI 指纹失败 path=%s 原因=%s", resolved, exc)
+        return None
+    with _SPKI_CACHE_LOCK:
+        if len(_SPKI_CACHE) >= 32:
+            _SPKI_CACHE.clear()
+        _SPKI_CACHE[cache_key] = fingerprint
+    return fingerprint
 
 
 def _safe_key(value: str) -> str:
@@ -678,7 +727,8 @@ class BrowserContainerService:
             raise ValidationError(f"Linux 用户 {linux_user} 的 home 目录不存在：{home}")
         target_key = f"{agent}:{scope}:{profile_key or ''}:{runtime_started_at or ''}"
         internal_base = self._internal_base_url(config)
-        config_digest = self._config_digest(config, internal_base)
+        chrome_spki = self._chrome_cert_spki(internal_base)
+        config_digest = self._config_digest(config, internal_base, chrome_spki)
 
         user_lock = self._user_lock(normalized_user)
         with user_lock:
@@ -717,6 +767,7 @@ class BrowserContainerService:
                 config=config,
                 internal_base=internal_base,
                 config_digest=config_digest,
+                chrome_spki=chrome_spki,
             )
         return self._session_payload(state)
 
@@ -890,13 +941,41 @@ class BrowserContainerService:
 
     # -- 容器启动与停止 --
 
-    def _config_digest(self, config: dict[str, Any], internal_base: str) -> str:
+    def _chrome_cert_spki(self, internal_base: str) -> str | None:
+        """https 内部地址下取 ``server.toml`` 配置证书的 SPKI 指纹；http 返回 ``None``。"""
+        if not internal_base.lower().startswith("https://"):
+            return None
+        if not self.paths.server_config_path.exists():
+            return None
+        try:
+            server = load_server_config(self.paths)
+        except Exception as exc:
+            logger.warning(
+                "读取 server.toml 失败，远程浏览器不追加证书 SPKI 放行参数：%s", exc
+            )
+            return None
+        if not server.is_https or not server.ssl_certfile:
+            return None
+        try:
+            return certificate_spki_sha256_base64(server.ssl_certfile)
+        except Exception as exc:
+            logger.warning(
+                "计算 TLS 证书 SPKI 指纹失败，远程浏览器不追加放行参数 path=%s 原因=%s",
+                server.ssl_certfile,
+                exc,
+            )
+            return None
+
+    def _config_digest(
+        self, config: dict[str, Any], internal_base: str, chrome_spki: str | None = None
+    ) -> str:
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
         payload = {
             "image": image,
             "memory_mb": int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB),
             "cpus": float(config.get("cpus") or DEFAULT_BROWSER_CPUS),
             "internal_base_url": internal_base,
+            "cert_spki_sha256": chrome_spki,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -938,6 +1017,7 @@ class BrowserContainerService:
         config: dict[str, Any],
         internal_base: str,
         config_digest: str,
+        chrome_spki: str | None = None,
     ) -> dict[str, Any]:
         total_started = time.monotonic()
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
@@ -1020,6 +1100,7 @@ class BrowserContainerService:
                 bootstrap_url=bootstrap_url,
                 user_id=user_id,
                 config=config,
+                chrome_spki=chrome_spki,
             )
             logger.info(
                 "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s",
@@ -1097,10 +1178,16 @@ class BrowserContainerService:
         bootstrap_url: str,
         user_id: str,
         config: dict[str, Any],
+        chrome_spki: str | None = None,
     ) -> list[str]:
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
         cpus = float(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         root_label = self._root_label()
+        # LinuxServer Chromium 的 autostart 以未加引号的 ``wrapped-chromium ${CHROME_CLI}``
+        # 展开多个参数，且 wrapper 自带 ``--user-data-dir``，因此可同时传入 flag 与 URL。
+        chrome_cli = bootstrap_url
+        if chrome_spki:
+            chrome_cli = f"{CHROME_SPKI_FLAG}={chrome_spki} {bootstrap_url}"
         return [
             "--name", container_name,
             "--label", "com.agent-bridge.managed=true",
@@ -1134,7 +1221,7 @@ class BrowserContainerService:
             "--env", "SELKIES_FILE_TRANSFERS=upload,download",
             "--env", "SELKIES_UI_SIDEBAR_SHOW_FILES=true",
             "--env", f"SUBFOLDER={BROWSER_PROXY_PREFIX}",
-            "--env", f"CHROME_CLI={bootstrap_url}",
+            "--env", f"CHROME_CLI={chrome_cli}",
             image,
         ]
 

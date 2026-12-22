@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -25,11 +26,13 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_BOOTSTRAP_PATH,
     BROWSER_BOOTSTRAP_TTL_SECONDS,
     BROWSER_PROXY_PREFIX,
+    CHROME_SPKI_FLAG,
     BrowserBootstrapTicketRegistry,
     BrowserContainerError,
     DockerCliBrowserRuntime,
     _basic_auth_header,
     _user_path_key,
+    certificate_spki_sha256_base64,
     sanitize_browser_text,
 )
 from agent_bridge.core.logging import redact_ticket_query
@@ -295,6 +298,8 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert state["image"] == "lscr.io/linuxserver/chromium:version-4e17f678"
     assert state["memory_mb"] == 2048 and state["cpus"] == 2.0
     bootstrap_url = env["CHROME_CLI"]
+    # http 模式不追加证书公钥指纹放行参数。
+    assert CHROME_SPKI_FLAG not in bootstrap_url
     assert bootstrap_url.startswith("http://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH)
     ticket = parse_qs(urlsplit(bootstrap_url).query)["ticket"][0]
     consumed = service.browser.consume_bootstrap_ticket(ticket)
@@ -1442,3 +1447,171 @@ def test_browser_internal_base_url_follows_https_server_mode(
         service.browser._internal_base_url({"internal_base_url": "http://bridge.internal:9000/"})
         == "http://bridge.internal:9000"
     )
+
+
+def _write_https_server_config(paths, cert: Path, key: Path) -> None:
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.server_config_path.write_text(
+        'host = "0.0.0.0"\nport = 8765\nadmins = ["root"]\n'
+        'mode = "https"\n'
+        f'ssl_certfile = "{cert}"\nssl_keyfile = "{key}"\n',
+        encoding="utf-8",
+    )
+
+
+def _clear_explicit_browser_internal_base(service) -> None:
+    service.dsh_configs.save_runtime_config(
+        "root",
+        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+        idle_timeout_minutes=120,
+        base_url="http://model.internal/v1",
+        available_models=["gpt-x"],
+        browser_internal_base_url="",
+    )
+
+
+def _generate_ec_cert_pair(cert_path: Path, key_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "rotated.localhost")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    key_path.chmod(0o600)
+
+
+def _expected_spki_fingerprint(cert_path: Path) -> str:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    spki_der = cert.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return base64.b64encode(hashlib.sha256(spki_der).digest()).decode("ascii")
+
+
+def test_certificate_spki_sha256_base64_uses_leaf_and_handles_failures(
+    tmp_path: Path, self_signed_cert, caplog
+) -> None:
+    cert, _key = self_signed_cert
+    expected = _expected_spki_fingerprint(cert)
+    assert certificate_spki_sha256_base64(cert) == expected
+    assert len(base64.b64decode(expected)) == 32
+
+    # 链式证书取第一张叶子证书；吊牌顺序变化会影响结果，证明非取末尾。
+    second_cert = tmp_path / "second.pem"
+    second_key = tmp_path / "second.key"
+    _generate_ec_cert_pair(second_cert, second_key)
+    second_expected = _expected_spki_fingerprint(second_cert)
+    assert second_expected != expected
+    chained = tmp_path / "chain.pem"
+    chained.write_bytes(cert.read_bytes() + b"\n" + second_cert.read_bytes())
+    assert certificate_spki_sha256_base64(chained) == expected
+
+    # 同一路径证书文件变化后重新计算，不复用旧缓存。
+    rotate = tmp_path / "rotate.pem"
+    rotate.write_bytes(cert.read_bytes())
+    assert certificate_spki_sha256_base64(rotate) == expected
+    rotate.write_bytes(second_cert.read_bytes())
+    assert certificate_spki_sha256_base64(rotate) == second_expected
+
+    with caplog.at_level(logging.WARNING, logger="agent_bridge.agent_workspace.browser_service"):
+        broken = tmp_path / "broken.pem"
+        broken.write_text("not a certificate", encoding="utf-8")
+        assert certificate_spki_sha256_base64(broken) is None
+        assert certificate_spki_sha256_base64(tmp_path / "missing.pem") is None
+    assert any("SPKI" in record.getMessage() for record in caplog.records)
+
+
+def test_https_mode_chrome_cli_scopes_spki_and_rebuilds_on_cert_rotation(
+    service, linux_home, wm_paths, self_signed_cert
+) -> None:
+    _configure(service, home=linux_home)
+    cert, key = self_signed_cert
+    _write_https_server_config(wm_paths, cert, key)
+    _clear_explicit_browser_internal_base(service)
+    docker = _install_fakes(service, home=linux_home)
+
+    first = service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert first["status"] == "running"
+    assert len(docker.runs) == 1
+    args = docker.runs[0]["args"]
+    expected = _expected_spki_fingerprint(cert)
+    chrome_cli = _env_value(args, "CHROME_CLI")
+    parts = chrome_cli.split(" ")
+    assert len(parts) == 2
+    assert parts[0] == f"{CHROME_SPKI_FLAG}={expected}"
+    assert parts[1].startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
+    # 只放行该证书公钥指纹，不使用全局忽略证书错误的参数。
+    assert all("--ignore-certificate-errors" != token for token in args)
+    assert all(not token.startswith("--ignore-certificate-errors=") for token in args)
+    ticket = parse_qs(urlsplit(parts[1]).query)["ticket"][0]
+    assert service.browser.consume_bootstrap_ticket(ticket)["user_id"] == "user1"
+
+    # 证书轮换后（SPKI 变化）下次进入必须重建容器并换用新指纹。
+    _generate_ec_cert_pair(cert, key)
+    rotated = service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert rotated["status"] == "running"
+    assert len(docker.runs) == 2
+    rotated_expected = _expected_spki_fingerprint(cert)
+    assert rotated_expected != expected
+    rotated_cli = _env_value(docker.runs[1]["args"], "CHROME_CLI")
+    assert rotated_cli.split(" ")[0] == f"{CHROME_SPKI_FLAG}={rotated_expected}"
+    assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
+
+
+def test_https_mode_spki_failure_keeps_plain_bootstrap_url(
+    service, linux_home, wm_paths, self_signed_cert, monkeypatch, caplog
+) -> None:
+    _configure(service, home=linux_home)
+    cert, key = self_signed_cert
+    _write_https_server_config(wm_paths, cert, key)
+    _clear_explicit_browser_internal_base(service)
+    docker = _install_fakes(service, home=linux_home)
+
+    import agent_bridge.agent_workspace.browser_service as browser_service_module
+
+    def fail_spki(_path):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(browser_service_module, "certificate_spki_sha256_base64", fail_spki)
+    with caplog.at_level(logging.WARNING, logger="agent_bridge.agent_workspace.browser_service"):
+        session = service.browser.ensure_session(
+            "user1", user_name="用户一", agent="dsh", scope="personal",
+            profile_key=None, target_path="/agent-workspace/",
+        )
+    assert session["status"] == "running"
+    chrome_cli = _env_value(docker.runs[0]["args"], "CHROME_CLI")
+    assert CHROME_SPKI_FLAG not in chrome_cli
+    assert chrome_cli.startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
+    assert any("SPKI" in record.getMessage() for record in caplog.records)
