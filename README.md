@@ -206,7 +206,8 @@ dsh --profile tui
 进入时在**新标签页**打开 `/workspace/live?mode=browser`，后端为当前业务用户授权所选
 Agent/范围/能力平面，启动其 LinuxServer Chromium 容器，随后跳转到
 `/agent-browser/`（Selkies 流页面）。容器内 Chromium 通过一次性引导票据自动登录
-Agent Bridge 并打开对应工作台页面（DSH 个人/小组、Pi 个人/小组、DSH Bots 个人/小组）。
+Agent Bridge 并打开对应工作台页面（DSH 个人/小组、Pi 个人/小组、DSH Bots 个人/小组、
+Orca 个人/小组）。
 容器运行时、浏览器镜像或该功能开关不可用时，入口按钮禁用并在按钮旁显示原因，
 不影响网页终端。Web 工作台临时停用期间，远程浏览器仍通过专属会话路由启动并在
 容器内打开对应工作台页面。
@@ -237,6 +238,10 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   文件侧栏与上传/下载；不开启应用侧栏、终端或 sudo，其他 HARDEN 限制保持不变。上传文件
   默认落地容器内 `~/Desktop`（位于持久 `/config` 下）；本地浏览器与容器之间因此多了一条
   文件传输通道，访问仍需通过平台登录与每容器随机 Selkies Basic Auth，容器端口不直接暴露。
+  Podman 4.9 下对 Chromium/Selkies 直接 `rm -f` 的优雅停止可能超过 10 秒并让容器停在
+  `Stopping`：停止路径先执行 `podman stop -t 2 <ref>`（超时自动 SIGKILL）再
+  `podman rm -f <ref>`，Docker 保持 `rm -f` 原行为；停止浏览器会话期间工作台代理会跳过
+  按需启动，避免残留容器继续请求页面把刚停止的 runtime 重新拉起。
   每次启动生成
   随机 Selkies Basic Auth 密钥（仅在当前启动期间保存于 0600 状态文件、0600 密钥文件与内存中），启用 `SELKIES_ENABLE_BASIC_AUTH=true` 且只允许目标回环 origin；平台代理在 HTTP
   与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。
@@ -281,8 +286,14 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   与 `ssl_certfile` 不同，仍需在容器内安装该反代的内部 CA 或改用 `mode = "https"` 直连。
   远程浏览器要求
   `[identity] sso_secret` 已配置：引导端点用它签发 12 小时 HttpOnly SSO Cookie（容器内
-  地址为 HTTPS 时带 `Secure`），浏览器本地访问生产环境仍需 HTTPS 以满足 Selkies 的
-  secure context 要求。
+  地址为 HTTPS 时带 `Secure`）。
+  **访问协议前提（必须）**：当前镜像的 Selkies 2.3.1 客户端要求浏览器处于安全上下文，
+  视频流只能通过 **HTTPS** 或本机 `localhost` / `127.0.0.1` / `::1` 使用。通过非本机
+  HTTP 地址（例如 `http://10.0.0.222:18080/`）访问时，`/workspace` 会禁用远程浏览器按钮并
+  显示中文原因，`POST /api/v1/agent-workspace/browser/session` 返回明确 400 提示；HTTPS
+  反向代理（浏览器看到 HTTPS）不受影响，需按上文保留 `Host` 与 `X-Forwarded-Proto: https`
+  并让 uvicorn 信任代理来源。HTTP 下 Selkies 侧栏文件上传/下载仍可工作，但同样建议使用
+  HTTPS。
 - 生产环境通过 HTTPS 反向代理暴露 Agent Bridge 时使用默认 http 监听模式，代理必须保留原始 `Host` 并传递
   `X-Forwarded-Proto: https`，且 uvicorn 必须信任该代理来源（`server start` 启动的
   uvicorn 默认开启 `--proxy-headers`，默认仅信任本机回环代理；反向代理在其他地址时
@@ -535,7 +546,14 @@ dshbot 仅提供 Web 工作台（当前入口临时停用，经远程浏览器�
   用户，绝不对用户源目录执行 root chmod/chown；SQLite 主库与 `-wal`/`-shm`/
   `-journal` 均拒绝软链并以 `O_NOFOLLOW` 文件描述符收紧权限。模型接入仍沿用
   Orca 自身配置。
-- **仅 Web**：Orca 不注册 `TERMINAL_ADAPTERS`，终端模式请求返回明确校验错误。
+- **仅 Web**：Orca 不注册 `TERMINAL_ADAPTERS`，终端模式请求返回明确校验错误；当前直接
+  Web 入口临时停用，可从「Agent 工作台」选择 Orca +「远程浏览器」（个人/小组）进入：
+  服务端按所选 Profile/范围启动或复用 Orca runtime（应用能力平面注入），容器内 Chromium
+  经一次性引导票据登录并打开 `/agent-workspace-orca/` 或 `/agent-workspace-orca-shared/`。
+- **引导页字段说明**：Orca 根引导页为了让已登录浏览器改写配对入口并完成 WebSocket E2EE
+  握手，会在登录 Cookie 鉴权后的 HTML 中下发配对 offer 的 `deviceToken`/`publicKeyB64`
+  等字段（剥离内部回环 `endpoint` 与裸 `orca://pair?code=` 地址）；状态文件仍为 0600，
+  这些字段只面向已登录用户，不应被视为完全不进入浏览器响应。
 - **配对链接复用边界**：Orca 每次启动打印的配对链接在 runtime 存活期间可重复用于
   多个浏览器（`orca pair --rotate` 才替换未使用 offer，已配对客户端保持访问），
   共享工作台成员复用同一静态链接；多浏览器同时真实 E2EE 配对未端到端验证，如遇

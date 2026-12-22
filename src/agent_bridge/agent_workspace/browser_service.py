@@ -64,6 +64,15 @@ BROWSER_PORT_POOL_SIZE = 50
 MAX_BROWSER_CONTAINERS = BROWSER_PORT_POOL_SIZE
 BROWSER_STARTUP_TIMEOUT_SECONDS = 120.0
 BROWSER_REAP_INTERVAL_SECONDS = 60.0
+# 容器内 Chromium 启动参数：避免 `/config` 持久化后上次未优雅退出弹出 crash restore
+# 气泡挡住工作台页面。
+BROWSER_CHROMIUM_STARTUP_FLAGS = "--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run"
+# 停止清理失败后的按需启动抑制窗口，避免残留容器继续请求工作台时拉起 runtime。
+BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS = 30.0
+# Podman 4.9 下对 LinuxServer Chromium 直接 `rm -f` 的优雅停止可能超过 10 秒并停留在
+# Stopping；先 `stop -t 2`（SIGTERM→SIGKILL）再 `rm -f`。
+PODMAN_STOP_GRACE_SECONDS = 2
+PODMAN_STOP_TIMEOUT_SECONDS = 15.0
 # 一次性引导票据与容器内 SSO Cookie 的有效期。
 BROWSER_BOOTSTRAP_TTL_SECONDS = 300.0
 BROWSER_SESSION_TTL_MINUTES = 720
@@ -83,6 +92,8 @@ ALLOWED_NEXT_PREFIXES = (
     "/agent-workspace-pi-shared/",
     "/agent-workspace-dshbot/",
     "/agent-workspace-dshbot-shared/",
+    "/agent-workspace-orca/",
+    "/agent-workspace-orca-shared/",
 )
 
 _USER_ID_PATTERN = re.compile(r"^[^/\\\s]+$")
@@ -518,24 +529,77 @@ class DockerCliBrowserRuntime:
             return False
         return result.returncode == 0 and result.stdout.strip().lower() == "true"
 
+    @staticmethod
+    def _container_missing(message: str) -> bool:
+        lowered = (message or "").lower()
+        return any(
+            marker in lowered
+            for marker in (
+                "no such container",
+                "no such object",
+                "no container with name or id",
+                "no container with id or name",
+                "container not found",
+            )
+        )
+
     def remove(self, ref: str) -> bool:
+        if self.runtime_kind() == "podman":
+            return self._remove_podman(ref)
         try:
             result = self._run(["rm", "-f", ref], timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             return False
         if result.returncode == 0:
             return True
-        message = (result.stderr or result.stdout).lower()
         # 容器已经不存在视为清理成功，避免遗留状态文件。
-        return any(
-            marker in message
-            for marker in (
-                "no such container",
-                "no such object",
-                "no container with name or id",
-                "container not found",
+        return self._container_missing((result.stderr or "") + "\n" + (result.stdout or ""))
+
+    def _remove_podman(self, ref: str) -> bool:
+        """Podman 下先短时优雅停止（超时自动 SIGKILL）再强制删除容器。"""
+        try:
+            stopped = self._run(
+                ["stop", "-t", str(PODMAN_STOP_GRACE_SECONDS), ref],
+                timeout=PODMAN_STOP_TIMEOUT_SECONDS,
             )
+            if stopped.returncode != 0 and not self._container_missing(
+                (stopped.stderr or "") + "\n" + (stopped.stdout or "")
+            ):
+                logger.warning(
+                    "podman stop 返回非零，继续尝试 rm -f ref=%s 输出=%s",
+                    ref,
+                    sanitize_browser_text(
+                        (stopped.stderr or stopped.stdout or "").strip(), max_chars=300
+                    ),
+                )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # 停止命令异常/超时仍尝试强制删除；rm -f 失败时返回 False 由调用方记录。
+            logger.warning(
+                "podman stop 失败，继续尝试 rm -f ref=%s 原因=%s",
+                ref,
+                sanitize_browser_text(str(exc), max_chars=300),
+            )
+        try:
+            result = self._run(["rm", "-f", ref], timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning(
+                "podman rm -f 失败 ref=%s 原因=%s",
+                ref,
+                sanitize_browser_text(str(exc), max_chars=300),
+            )
+            return False
+        if result.returncode == 0:
+            return True
+        if self._container_missing((result.stderr or "") + "\n" + (result.stdout or "")):
+            return True
+        logger.warning(
+            "podman rm -f 返回非零 ref=%s 输出=%s",
+            ref,
+            sanitize_browser_text(
+                (result.stderr or result.stdout or "").strip(), max_chars=300
+            ),
         )
+        return False
 
     def list_ids(self, labels: dict[str, str]) -> list[str]:
         args = ["ps", "-aq"]
@@ -584,6 +648,10 @@ class BrowserContainerService:
         self._user_locks: dict[str, threading.RLock] = {}
         self._user_locks_guard = threading.Lock()
         self._starting: set[str] = set()
+        # 正在停止远程浏览器的用户：工作台代理在此时跳过按需启动，避免容器内
+        # Chromium 在容器停止窗口内把刚停止的 runtime 重新拉起。
+        self._stopping: set[str] = set()
+        self._autostart_suppressed_until: dict[str, float] = {}
         self._target_cache: dict[str, dict[str, Any]] = {}
         self._status_cache: tuple[float, dict[str, Any]] | None = None
         self._image_cache: dict[str, tuple[float, bool]] = {}
@@ -880,11 +948,42 @@ class BrowserContainerService:
             return None
         return {"target": target, "authorization": str(cached.get("authorization") or "")}
 
+    def is_stopping(self, user_id: str) -> bool:
+        """当前用户是否正在停止远程浏览器（或清理失败后的短时冷却窗口）。"""
+        normalized = str(user_id or "")
+        now = time.monotonic()
+        with self._lock:
+            if normalized in self._stopping:
+                return True
+            deadline = self._autostart_suppressed_until.get(normalized)
+            if deadline is None:
+                return False
+            if deadline <= now:
+                self._autostart_suppressed_until.pop(normalized, None)
+                return False
+            return True
+
     def stop_user_session(self, user_id: str) -> dict[str, Any]:
         normalized_user = self._require_user_id(user_id)
-        with self._user_lock(normalized_user):
-            stopped = self._stop_user_container(normalized_user, strict=False)
-            self._tickets.revoke_for_user(normalized_user)
+        with self._lock:
+            had_state = self._read_state(normalized_user) is not None
+            self._stopping.add(normalized_user)
+        stopped = False
+        try:
+            with self._user_lock(normalized_user):
+                stopped = self._stop_user_container(normalized_user, strict=False)
+                self._tickets.revoke_for_user(normalized_user)
+        finally:
+            with self._lock:
+                self._stopping.discard(normalized_user)
+                if had_state and not stopped:
+                    # 容器未能确认删除时保留短时防护，防止残留容器继续请求工作台
+                    # 触发 runtime 自动重启。
+                    self._autostart_suppressed_until[normalized_user] = (
+                        time.monotonic() + BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS
+                    )
+                elif stopped:
+                    self._autostart_suppressed_until.pop(normalized_user, None)
         return {"user_id": normalized_user, "stopped": bool(stopped)}
 
     def status(self, user_id: str) -> dict[str, Any]:
@@ -1024,6 +1123,8 @@ class BrowserContainerService:
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
         cpus = float(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         config_dir = self._profile_dir(user_id)
+        with self._lock:
+            self._autostart_suppressed_until.pop(user_id, None)
         container_name = self._container_name(user_id)
         network_name = self._network_name()
         runtime_kind = self._runtime_kind()
@@ -1185,9 +1286,9 @@ class BrowserContainerService:
         root_label = self._root_label()
         # LinuxServer Chromium 的 autostart 以未加引号的 ``wrapped-chromium ${CHROME_CLI}``
         # 展开多个参数，且 wrapper 自带 ``--user-data-dir``，因此可同时传入 flag 与 URL。
-        chrome_cli = bootstrap_url
+        chrome_cli = f"{BROWSER_CHROMIUM_STARTUP_FLAGS} {bootstrap_url}"
         if chrome_spki:
-            chrome_cli = f"{CHROME_SPKI_FLAG}={chrome_spki} {bootstrap_url}"
+            chrome_cli = f"{BROWSER_CHROMIUM_STARTUP_FLAGS} {CHROME_SPKI_FLAG}={chrome_spki} {bootstrap_url}"
         return [
             "--name", container_name,
             "--label", "com.agent-bridge.managed=true",

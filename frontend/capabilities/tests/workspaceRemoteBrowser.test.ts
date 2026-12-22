@@ -69,3 +69,21 @@ test('系统管理页提供远程浏览器容器配置项', () => {
     assert.match(config, pattern)
   }
 })
+
+test('非安全上下文下 /workspace 禁用远程浏览器模式，直达页在启动前拒绝', () => {
+  const view = readSrc('src/views/workspace/WorkspaceView.vue')
+  const live = readSrc('src/views/workspace/WorkspaceLiveView.vue')
+  const browser = readSrc('src/lib/workspaceBrowser.ts')
+  assert.match(browser, /currentRemoteBrowserUnavailableReason/)
+  assert.match(browser, /isSecureContext/)
+  assert.match(view, /currentRemoteBrowserUnavailableReason/)
+  assert.match(view, /browserSecurityReason\.value/)
+  assert.match(view, /:disabled="!browserAvailable"/)
+  assert.match(view, /workspace-browser-unavailable/)
+  assert.match(live, /mode === 'browser'[\s\S]*?currentRemoteBrowserUnavailableReason\(\)/)
+  const securityCheck = live.indexOf('currentRemoteBrowserUnavailableReason()', live.indexOf("mode === 'browser'"))
+  const startCall = live.indexOf('startBrowserSession(')
+  assert.ok(securityCheck >= 0 && startCall > securityCheck)
+  // Orca 远程浏览器入口与代理前缀
+  assert.match(readSrc('src/lib/workspaceAgents.ts'), /orca: \{ personal: '\/agent-workspace-orca\/', shared: '\/agent-workspace-orca-shared\/'/)
+})

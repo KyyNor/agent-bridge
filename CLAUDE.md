@@ -308,7 +308,11 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   Web 客户端（如仅 server 的 tarball）时启动明确失败并回收进程。部署机需预装含静态
   Web 客户端的 Orca 桌面发行包（AppImage/.deb/.rpm）；Linux AppImage 需 FUSE
   （`/dev/fuse` + `libfuse2`）或 `--appimage-extract` / `APPIMAGE_EXTRACT_AND_RUN=1`
-  解包，文件对组映射 Linux 用户可执行；`ORCA_USER_DATA_PATH` 需本地盘（不支持
+  解包，并需 GTK/Electron 运行库（Ubuntu/Debian：`libgtk-3-0 libatk1.0-0
+  libatk-bridge2.0-0 libatspi2.0-0 libgbm1 libasound2 libcups2 libxcomposite1
+  libxdamage1 libxfixes3 libxrandr2 libcairo2 libpango-1.0-0 libnss3 libxkbcommon0
+  libxshmfence1 libxss1 libxtst6 libsecret-1-0`；24.04 部分包名带 `t64` 后缀，可用
+  `ldd` 检查缺失库），文件对组映射 Linux 用户可执行；`ORCA_USER_DATA_PATH` 需本地盘（不支持
   Unix socket / SQLite 共享内存的 NFS 会启动失败）。未安装 Orca 时入口仍显示，点击
   会明确报错而非阻塞服务启动。
 - **隔离**：`ORCA_USER_DATA_PATH` 与 `ORCA_USER_DATA` 指向
@@ -334,8 +338,12 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   在状态缺少配对入口时按启动偏移重扫日志自愈，仍不可得则告警并回落上游页面。
   静态资源 `/assets/**` 与 WebSocket 均经站内代理，浏览器不接触动态端口；所有
   工作台 WebSocket（含前缀路由 `/agent-workspace-orca*/ws`）在入口强制同源 Origin
-  校验（缺失或跨域以 1008 关闭）。Orca 仅提供 Web 工作台（当前直接入口临时停用，经远程浏览器使用），不注册
-  `TERMINAL_ADAPTERS`。
+  校验（缺失或跨域以 1008 关闭）。引导页会在登录态 HTML 中下发配对 offer 的
+  `deviceToken`/`publicKeyB64` 字段（剥离回环 endpoint 与裸配对 URL），文档不得声称
+  这些字段不进入浏览器响应。Orca 仅提供 Web 工作台（当前直接入口临时停用，经远程浏览器
+  使用），不注册 `TERMINAL_ADAPTERS`；远程浏览器会话 schema 与 `ALLOWED_NEXT_PREFIXES`
+  必须覆盖 `orca` 与 `/agent-workspace-orca/`、`/agent-workspace-orca-shared/`，进入时先按
+  所选 Profile/范围授权并启动/复用 Orca runtime。
 - **能力平面注入**：Orca 与 DSH/Pi 一样选择/切换 Profile 并签发 capability；
   `agent_workspace/orca_injection.py`（编排与状态恢复）、
   `agent_workspace/orca_profile_store.py`（Orca Profile 存储安全读写）与
@@ -470,12 +478,15 @@ bridge 网络，不等价于 ICC=false，且旧版本不支持，不传该参数
 字段返回 `runtime` 与 `network_isolation`（`icc_disabled`/`basic_auth_only`），实例状态
 记录 `container_runtime`。Podman 版本探测依次尝试 `version --format
 '{{.Client.Version}}'`、`.Server.Version` 与 `--version`（本地 Podman 可能没有 Server
-段）；`rm -f` 把 Podman 的 `no such container`/`no container with name or ID` 视为
-已清理。环境另固定 `PUID`/`PGID`（组
+段）；停止容器时 Podman 先 `stop -t 2` 再 `rm -f`（避免 4.9.3 下 `rm -f` 停止
+Chromium 超过 10 秒停留在 Stopping），Docker 保持 `rm -f` 原行为，已不存在容器
+（`no such container`/`no container with name or ID` 等）视为已清理；`stop_user_session`
+在执行期间标记用户为 stopping 且清理失败时保留短时冷却，工作台代理 `_resolve_target`
+在目标未运行时检测该标记并跳过按需启动，避免残留容器把刚停止的 runtime 拉起。环境另固定 `PUID`/`PGID`（组
 映射 Linux 用户）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
-`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<引导 URL>`（https
-模式下为 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64> <引导
-URL>`：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
+`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<启动参数> <引导 URL>`
+（固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run`，https
+模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
 `--user-data-dir`；仅放行 `server.toml` 的 `ssl_certfile` 这一张服务器证书，禁止使用全局
 `--ignore-certificate-errors`，http 模式不追加）；并显式设置
 `SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 覆盖
@@ -497,8 +508,11 @@ URL>`：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数
 预留（端口选择、并发槽位、状态预写），Docker/HTTP 探测与删除在锁外执行；`stop_all`/
 `recover` 并行回收。PR/README 必须保留部署前提：Linux 宿主需让容器可达服务端口、防火墙
 限制来源、https 模式直连时容器内 Chromium 自动按 SPKI 放行服务器证书（不装 CA），但显式
-`browser_internal_base_url` 指向其他 HTTPS 反代时仍需在容器内信任该反代 CA；生产用户
-浏览器需 HTTPS、HTTPS 反向代理部署继续使用默认 http 监听模式并需保留
+`browser_internal_base_url` 指向其他 HTTPS 反代时仍需在容器内信任该反代 CA；**远程浏览器（Selkies 视频流）必须通过 HTTPS 或 localhost/127.0.0.1/::1 访问**：
+非安全上下文（非本机 HTTP）下前端在 `/workspace` 禁用远程浏览器按钮并展示中文原因，
+`WorkspaceLiveView` 在调用会话接口前拒绝，后端 `POST /api/v1/agent-workspace/browser/session`
+对非 HTTPS 且 Host 非回环、且无可信 `X-Forwarded-Proto: https` 的请求返回 400 明确提示；
+HTTPS 反向代理（浏览器看到 HTTPS）不受影响，继续使用默认 http 监听模式并需保留
 `Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn 信任该代理来源（默认仅信任回环；其他
 代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止不可信客户端直达服务端口），否则明文
 Origin 校验会误拒 HTTPS 页面/WS。
@@ -525,8 +539,8 @@ Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 必须加入 `RESERV
 出口），不是强信任边界；宿主 root/Docker 管理员仍可读取密钥，容器内页面可访问挂载的
 Linux 用户 home，必须在文档中如实说明。
 
-前端在 `WorkspaceView` 增加第三个模式按钮「远程浏览器」（容器运行时/镜像不可用时禁用并显示
-原因），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
+前端在 `WorkspaceView` 增加第三个模式按钮「远程浏览器」（容器运行时/镜像/安全上下文不可用时
+禁用并显示原因），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
 `startBrowserSession` 后 `location.replace(browser_url)` 进入 `/agent-browser/`；
 `normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求（Web 入口停用
 不影响该只读状态查询与浏览器会话路由）。管理页 `DshConfigSection` 提供上述远程浏览器

@@ -28,11 +28,45 @@ from agent_bridge.api.routes.workspace_terminal import (
     upstream_close_code,
 )
 from agent_bridge.api.schemas import WorkspaceBrowserSessionRequest
-from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable
+from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable, ValidationError
 from agent_bridge.core.timeutil import utc_now
 from agent_bridge.server_runtime.server_process import WS_MAX_MESSAGE_BYTES
 
 logger = logging.getLogger(__name__)
+
+
+_LOCAL_SECURE_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def browser_request_secure_context_ok(
+    scheme: str, host: str | None, forwarded_proto: str | None = None
+) -> bool:
+    """远程浏览器（Selkies 视频流）要求浏览器处于安全上下文。
+
+    HTTPS / localhost / 回环地址视为安全；反向代理终止 TLS 时由 uvicorn 代理头或
+    ``X-Forwarded-Proto: https`` 表达（兼容代理头配置差异，避免误伤合法反代）。
+    """
+    normalized_scheme = str(scheme or "").strip().lower()
+    if normalized_scheme in {"https", "wss"}:
+        return True
+    forwarded = str(forwarded_proto or "").split(",")[0].strip().lower()
+    if forwarded == "https":
+        return True
+    if not host:
+        return False
+    try:
+        hostname = (urlsplit(f"//{str(host).strip()}").hostname or "").lower()
+    except ValueError:
+        return False
+    return hostname in _LOCAL_SECURE_HOSTS
+
+
+def request_allows_remote_browser(request: Request) -> bool:
+    return browser_request_secure_context_ok(
+        request.url.scheme,
+        request.headers.get("host"),
+        request.headers.get("x-forwarded-proto"),
+    )
 
 
 def browser_ws_origin_allowed(scope_scheme: str, origin_header: str, host: str | None) -> bool:
@@ -172,6 +206,11 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
         browser = service.browser
         if not identity_resolver.config.sso_secret:
             raise BackendUnavailable("Agent Bridge 未配置 SSO 密钥，无法为远程浏览器签发登录态")
+        if not request_allows_remote_browser(request):
+            raise ValidationError(
+                "远程浏览器需要 HTTPS 或 localhost 访问：当前为未加密的 HTTP 连接，"
+                "Selkies 视频流无法工作。请改用 HTTPS 地址（或本机 localhost）打开 Agent Bridge。"
+            )
         browser.require_available()
         agent = normalize_workspace_agent(payload.agent)
         scope = normalize_workspace_scope(payload.scope)

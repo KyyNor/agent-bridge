@@ -8,6 +8,34 @@ export const WEB_WORKSPACE_ENABLED = false
 export const WEB_WORKSPACE_DISABLED_REASON = 'Web 工作台已临时禁用，请使用网页终端或远程浏览器。'
 
 export type WorkspaceMode = 'web' | 'terminal' | 'browser'
+
+/** 远程浏览器依赖 Selkies 视频流，要求浏览器处于安全上下文（HTTPS 或 localhost）。 */
+export const REMOTE_BROWSER_INSECURE_CONTEXT_REASON =
+  '远程浏览器通过 Selkies 视频流传输，需要 HTTPS 或 localhost 访问 Agent Bridge；当前为普通 HTTP 地址，请改用 HTTPS 地址打开。'
+const LOCAL_SECURE_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+export interface RemoteBrowserContext {
+  isSecureContext: boolean
+  protocol: string
+  hostname: string
+}
+export function remoteBrowserSecurityReason(context: RemoteBrowserContext): string | null {
+  if (context.isSecureContext) return null
+  if (context.protocol === 'https:') return null
+  if (LOCAL_SECURE_HOSTNAMES.has(context.hostname.toLowerCase())) return null
+  return REMOTE_BROWSER_INSECURE_CONTEXT_REASON
+}
+export function currentRemoteBrowserUnavailableReason(): string | null {
+  if (typeof window === 'undefined') return null
+  const location = window.location
+  const secure = typeof window.isSecureContext === 'boolean'
+    ? window.isSecureContext
+    : location?.protocol === 'https:'
+  return remoteBrowserSecurityReason({
+    isSecureContext: secure,
+    protocol: location?.protocol || '',
+    hostname: location?.hostname || '',
+  })
+}
 export function normalizeWorkspaceMode(value: unknown): WorkspaceMode {
   if (value === 'terminal') return 'terminal'
   if (value === 'browser') return 'browser'

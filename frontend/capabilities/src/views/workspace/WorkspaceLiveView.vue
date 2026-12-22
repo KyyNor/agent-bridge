@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { WEB_WORKSPACE_DISABLED_REASON, WEB_WORKSPACE_ENABLED, currentWebWorkspaceUnavailableReason, normalizeWorkspaceMode } from '../../lib/workspaceBrowser'
+import { WEB_WORKSPACE_DISABLED_REASON, WEB_WORKSPACE_ENABLED, currentRemoteBrowserUnavailableReason, currentWebWorkspaceUnavailableReason, normalizeWorkspaceMode } from '../../lib/workspaceBrowser'
 import WorkspaceTerminal from '../../components/dsh/WorkspaceTerminal.vue'
 import TerminalDirectoryPicker from '../../components/dsh/TerminalDirectoryPicker.vue'
 import WorkspaceFiles from '../../components/dsh/WorkspaceFiles.vue'
@@ -64,6 +64,8 @@ async function enterWorkspace(directory?: string) {
   stopKeepAlive()
   try {
     if (mode === 'browser') {
+      const browserReason = currentRemoteBrowserUnavailableReason()
+      if (browserReason) throw new Error(browserReason)
       const session = await api.startBrowserSession(agent.value, scope.value, requestedProfile || null)
       window.location.replace(session.browser_url || '/agent-browser/')
       return

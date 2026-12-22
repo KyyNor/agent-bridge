@@ -1710,11 +1710,25 @@ class AgentBridgeService:
         )
         cleaned_url = base_url.strip().rstrip("/")
         cleaned_model = model.strip()
+        if not cleaned_url and not cleaned_model:
+            if api_key and api_key.strip():
+                raise ValidationError("清空公共模型连接时不能同时设置 API Key")
+            cleared = self.store.save_retrieval_probe_llm_config(
+                base_url="",
+                model="",
+                api_key=None,
+                clear_api_key=True,
+            )
+            logger.info("全量检索探测模型配置已清空 actor=%s", actor)
+            return attach_edit_token(
+                self._public_retrieval_probe_llm_config(cleared),
+                self._retrieval_probe_llm_edit_snapshot(cleared),
+            )
+        if not cleaned_url or not cleaned_model:
+            raise ValidationError("base_url 与 model 需要同时填写，或同时留空以清空配置")
         parsed = urlparse(cleaned_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValidationError("base_url 必须是 http 或 https 的完整地址")
-        if not cleaned_model:
-            raise ValidationError("model 不能为空")
         if clear_api_key and api_key and api_key.strip():
             raise ValidationError("不能同时设置和清除 API Key")
         saved = self.store.save_retrieval_probe_llm_config(
