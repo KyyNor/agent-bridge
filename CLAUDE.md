@@ -443,7 +443,7 @@ Agent 工作台选择页在 Web / 网页终端之外提供「远程浏览器」�
 功能的部署与单元测试启动期不执行 Docker 命令，`recover()` 仅在存在遗留状态或
 `run/browser-runtimes/.managed` 标记时访问 Docker。受管容器固定标签
 `com.agent-bridge.managed=true` / `com.agent-bridge.browser=true` /
-`com.agent-bridge.browser.root=<root hash>`；Docker 不可用、镜像缺失或功能关闭时
+`com.agent-bridge.browser.root=<root hash>`；容器运行时不可用、镜像缺失或功能关闭时
 `availability()` 返回明确原因，`/agents` 暴露 `supports_browser` / `browser_available` /
 `browser_unavailable_reason`，会话启动返回明确领域错误，不影响 Web 与终端工作台。
 
@@ -456,8 +456,19 @@ docker.sock；Selkies 端口只发布到 `127.0.0.1:48900-48949` 动态端口。
 `SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/agent-bridge-selkies-password`（密钥文件只读挂载）
 与 `SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:<port>`；代理 HTTP 转发和 WebSocket 握手
 必须注入该 Basic Auth（与平台身份/Cookie 隔离，禁止透传平台 Cookie 或身份头）。容器
-必须加入按数据根隔离的独立 bridge 网络并设置 `com.docker.network.bridge.enable_icc=false`，
-禁止容器间通信；已存在同名网络但未关闭 ICC 时明确失败。环境另固定 `PUID`/`PGID`（组
+必须加入按数据根隔离的独立 bridge 网络：Docker 路径强制
+`com.docker.network.bridge.enable_icc=false` 禁止容器间通信，已存在同名网络但未关闭
+ICC 时明确失败；Podman 路径（`AGENT_BRIDGE_DOCKER_BIN=podman` 或 podman-docker 的
+`docker` 兼容命令，按可执行文件名/软链/版本输出检测并缓存）不支持 `enable_icc`，
+改为 `network create --driver bridge` 加 `network inspect` 存在性检查（不传
+`enable_icc`，并发复查语义与 Docker 一致），明确降级为不在网络层阻断同网络容器互访，
+仍以每容器随机 Selkies Basic Auth 为主要认证边界（Podman `--opt isolate` 只隔离不同
+bridge 网络，不等价于 ICC=false，且旧版本不支持，不传该参数）；首次记录降级告警，可用性 `docker`
+字段返回 `runtime` 与 `network_isolation`（`icc_disabled`/`basic_auth_only`），实例状态
+记录 `container_runtime`。Podman 版本探测依次尝试 `version --format
+'{{.Client.Version}}'`、`.Server.Version` 与 `--version`（本地 Podman 可能没有 Server
+段）；`rm -f` 把 Podman 的 `no such container`/`no container with name or ID` 视为
+已清理。环境另固定 `PUID`/`PGID`（组
 映射 Linux 用户）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
 `SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<引导 URL>`。
 挂载 `<linux home>` 同路径读写（按 Owner 需求）和
@@ -498,7 +509,7 @@ Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 必须加入 `RESERV
 出口），不是强信任边界；宿主 root/Docker 管理员仍可读取密钥，容器内页面可访问挂载的
 Linux 用户 home，必须在文档中如实说明。
 
-前端在 `WorkspaceView` 增加第三个模式按钮「远程浏览器」（Docker/镜像不可用时禁用并显示
+前端在 `WorkspaceView` 增加第三个模式按钮「远程浏览器」（容器运行时/镜像不可用时禁用并显示
 原因），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
 `startBrowserSession` 后 `location.replace(browser_url)` 进入 `/agent-browser/`；
 `normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求（Web 入口停用

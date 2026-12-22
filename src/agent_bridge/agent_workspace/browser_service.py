@@ -7,11 +7,14 @@ WebSocket 暴露在 ``127.0.0.1`` 动态端口上，用户浏览器经 ``/agent-
 反向代理访问，鉴权与同源校验在平台层完成。
 
 容器 Selkies 每次启动启用随机 Basic Auth 密钥（写入 0600 状态与被挂载的 0600
-密钥文件，代理在 HTTP 与 WS 握手注入 Authorization），并使用关闭 ICC 的独立
-Docker bridge 网络，避免宿主其他容器或本地进程无认证直连。容器生命周期完全由
+密钥文件，代理在 HTTP 与 WS 握手注入 Authorization），并使用按数据根隔离的独立
+bridge 网络，避免宿主其他容器或本地进程无认证直连。容器 CLI 默认为 Docker，也可
+通过 ``AGENT_BRIDGE_DOCKER_BIN=podman``（或 podman-docker 的 ``docker`` 兼容命令）
+使用 Podman：Docker 下网络关闭 ICC（``enable_icc=false``）；Podman 不支持该选项，
+网络层不阻止同网络容器互访，降级依赖 Selkies 随机 Basic Auth 保护。容器生命周期完全由
 本服务托管：状态落盘（``run/browser-runtimes``）、每用户锁防并发重复创建、空闲
 守护线程回收、服务启动 ``recover()`` 清理遗留容器、退出 ``stop_all()`` 接入
-ShutdownStep。Docker 不可用或镜像未预拉取时明确降级，不影响现有 Web 与终端工作台。
+ShutdownStep。容器运行时不可用或镜像未预拉取时明确降级，不影响现有 Web 与终端工作台。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -120,13 +124,24 @@ def _validate_next_path(value: str) -> str:
 
 
 def sanitize_browser_text(value: str, *, max_chars: int = 1200) -> str:
-    """清理会进入日志或错误信息的容器/Docker 文本：隐藏引导票据并截断。"""
+    """清理会进入日志或错误信息的容器运行时文本：隐藏引导票据并截断。"""
     cleaned = _TICKET_QUERY_PATTERN.sub(r"\1***", str(value or ""))
     return cleaned[-max_chars:]
 
 
+def _runtime_label(kind: str) -> str:
+    return "Podman" if kind == "podman" else "Docker"
+
+
+def _normalize_podman_version(text: str) -> str:
+    prefix = "podman version"
+    if text.lower().startswith(prefix):
+        return text[len(prefix):].strip() or text
+    return text
+
+
 class BrowserContainerError(RuntimeError):
-    """Docker CLI 操作失败（消息已清理，不含票据或密钥）。"""
+    """容器 CLI 操作失败（消息已清理，不含票据或密钥）。"""
 
 
 class BrowserBootstrapTicketRegistry:
@@ -193,11 +208,14 @@ class BrowserBootstrapTicketRegistry:
 
 
 class DockerCliBrowserRuntime:
-    """Docker CLI 适配器：不引入 Docker SDK，便于测试注入替身。"""
+    """Docker / Podman CLI 适配器：不引入容器 SDK，便于测试注入替身。"""
 
     def __init__(self, docker_bin: str | None = None, *, timeout: float = 60.0) -> None:
         self._docker_bin = docker_bin or os.environ.get("AGENT_BRIDGE_DOCKER_BIN", "docker")
         self._timeout = timeout
+        self._runtime_kind: str | None = None
+        self._runtime_kind_lock = threading.Lock()
+        self._podman_isolation_warned = False
 
     def _run(
         self,
@@ -213,15 +231,112 @@ class DockerCliBrowserRuntime:
             check=False,
         )
 
+    def runtime_kind(self) -> str:
+        """检测并缓存当前 CLI 实际是 Docker 还是 Podman。"""
+        with self._runtime_kind_lock:
+            if self._runtime_kind is None:
+                self._runtime_kind = self._detect_runtime_kind()
+            return self._runtime_kind
+
+    def _detect_runtime_kind(self) -> str:
+        # 可执行文件名或软链目标名含 podman 时无需额外子进程。
+        names = [Path(self._docker_bin).name]
+        located = (
+            self._docker_bin
+            if os.sep in self._docker_bin
+            else shutil.which(self._docker_bin)
+        )
+        if located:
+            try:
+                names.append(Path(os.path.realpath(located)).name)
+            except OSError:
+                pass
+        if any("podman" in name.lower() for name in names):
+            return "podman"
+        # podman-docker 提供的 docker 兼容命令需要看版本输出区分。
+        for args in (["version"], ["--version"]):
+            try:
+                result = self._run(args, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            output = f"{result.stdout}\n{result.stderr}".lower()
+            if "podman" in output:
+                return "podman"
+            if "docker" in output:
+                return "docker"
+        return "docker"
+
+    def _cli_name(self) -> str:
+        return "podman" if self.runtime_kind() == "podman" else "docker"
+
+    def _podman_version(self) -> tuple[str | None, str]:
+        """Podman 本地可能没有 Server 版本段，依次尝试 Client、Server 与 --version。"""
+        errors: list[str] = []
+        for args in (
+            ["version", "--format", "{{.Client.Version}}"],
+            ["version", "--format", "{{.Server.Version}}"],
+            ["--version"],
+        ):
+            try:
+                result = self._run(args, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, str(exc)
+            stdout = result.stdout.strip()
+            if result.returncode == 0:
+                if stdout and "<no value>" not in stdout:
+                    return _normalize_podman_version(stdout), ""
+                raw = (result.stderr or result.stdout).strip()
+                if raw and "<no value>" not in raw:
+                    errors.append(raw)
+            else:
+                raw = (result.stderr or result.stdout).strip()
+                if raw:
+                    errors.append(raw)
+        return None, errors[-1] if errors else "无法获取 Podman 版本"
+
     def status(self) -> dict[str, object]:
+        kind = self.runtime_kind()
+        if kind == "podman":
+            version, error = self._podman_version()
+            if version is None:
+                message = sanitize_browser_text(error or "无法获取 Podman 版本", max_chars=300)
+                return {
+                    "available": False,
+                    "runtime": kind,
+                    "network_isolation": "basic_auth_only",
+                    "message": f"Podman 不可用：{message}",
+                }
+            return {
+                "available": True,
+                "runtime": kind,
+                "network_isolation": "basic_auth_only",
+                "version": version,
+                "message": "本地 Podman 运行时已就绪",
+            }
         try:
             result = self._run(["version", "--format", "{{.Server.Version}}"], timeout=5)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return {"available": False, "message": f"Docker 不可用：{exc}"}
+            return {
+                "available": False,
+                "runtime": kind,
+                "network_isolation": "icc_disabled",
+                "message": f"Docker 不可用：{exc}",
+            }
         if result.returncode:
             message = (result.stderr or result.stdout).strip() or "无法连接 Docker daemon"
-            return {"available": False, "message": f"Docker 不可用：{sanitize_browser_text(message, max_chars=300)}"}
-        return {"available": True, "version": result.stdout.strip(), "message": "本地 Docker 运行时已就绪"}
+            return {
+                "available": False,
+                "runtime": kind,
+                "network_isolation": "icc_disabled",
+                "message": f"Docker 不可用：{sanitize_browser_text(message, max_chars=300)}",
+            }
+        return {
+            "available": True,
+            "runtime": kind,
+            "network_isolation": "icc_disabled",
+            "version": result.stdout.strip(),
+            "message": "本地 Docker 运行时已就绪",
+        }
 
     def image_exists(self, image: str) -> bool:
         try:
@@ -231,7 +346,14 @@ class DockerCliBrowserRuntime:
         return result.returncode == 0
 
     def ensure_network(self, name: str, *, labels: dict[str, str] | None = None) -> None:
-        """创建/校验关闭容器间通信（ICC=false）的独立 bridge 网络。"""
+        """创建/校验远程浏览器独立 bridge 网络。
+
+        Docker 要求关闭容器间通信（ICC=false）；Podman 不支持该 bridge 选项，
+        降级为普通 bridge 网络并依赖 Selkies 随机 Basic Auth 保护。
+        """
+        if self.runtime_kind() == "podman":
+            self._ensure_podman_network(name, labels=labels)
+            return
         inspect_args = [
             "network",
             "inspect",
@@ -280,17 +402,64 @@ class DockerCliBrowserRuntime:
             f"创建远程浏览器隔离网络失败：{sanitize_browser_text(message, max_chars=400)}"
         )
 
+    def _warn_podman_network_isolation_once(self, name: str) -> None:
+        with self._runtime_kind_lock:
+            if self._podman_isolation_warned:
+                return
+            self._podman_isolation_warned = True
+        logger.warning(
+            "当前容器运行时为 Podman，不支持 com.docker.network.bridge.enable_icc："
+            "网络 %s 未在网络层关闭容器间通信，远程浏览器隔离降级为 Selkies 随机 Basic Auth 保护",
+            name,
+        )
+
+    def _ensure_podman_network(self, name: str, *, labels: dict[str, str] | None = None) -> None:
+        self._warn_podman_network_isolation_once(name)
+        exists_args = ["network", "inspect", name]
+        try:
+            inspected = self._run(exists_args, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BrowserContainerError(
+                f"检查远程浏览器隔离网络失败：{sanitize_browser_text(str(exc), max_chars=300)}"
+            ) from exc
+        if inspected.returncode == 0:
+            return
+        command = ["network", "create", "--driver", "bridge"]
+        for key, value in (labels or {}).items():
+            command.extend(["--label", f"{key}={value}"])
+        command.append(name)
+        try:
+            created = self._run(command, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BrowserContainerError(
+                f"创建远程浏览器隔离网络失败：{sanitize_browser_text(str(exc), max_chars=300)}"
+            ) from exc
+        if created.returncode == 0:
+            return
+        # 并发启动时另一个进程可能刚创建完同一网络，复查一次。
+        try:
+            again = self._run(exists_args, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            again = None
+        if again is not None and again.returncode == 0:
+            return
+        message = (created.stderr or created.stdout).strip()
+        raise BrowserContainerError(
+            f"创建远程浏览器隔离网络失败：{sanitize_browser_text(message, max_chars=400)}"
+        )
+
     def run_detached(self, args: list[str], *, timeout: float = 60.0) -> str:
+        cli = self._cli_name()
         try:
             result = self._run(["run", "-d", *args], timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise BrowserContainerError(f"启动远程浏览器容器失败：{sanitize_browser_text(str(exc), max_chars=300)}") from exc
         if result.returncode:
-            message = (result.stderr or result.stdout).strip() or "docker run 失败"
+            message = (result.stderr or result.stdout).strip() or f"{cli} run 失败"
             raise BrowserContainerError(f"启动远程浏览器容器失败：{sanitize_browser_text(message, max_chars=600)}")
         container_id = result.stdout.strip().splitlines()[0].strip() if result.stdout.strip() else ""
         if not container_id:
-            raise BrowserContainerError("启动远程浏览器容器失败：docker run 未返回容器 ID")
+            raise BrowserContainerError(f"启动远程浏览器容器失败：{cli} run 未返回容器 ID")
         return container_id
 
     def inspect_running(self, ref: str) -> bool:
@@ -309,7 +478,15 @@ class DockerCliBrowserRuntime:
             return True
         message = (result.stderr or result.stdout).lower()
         # 容器已经不存在视为清理成功，避免遗留状态文件。
-        return "no such container" in message or "no such object" in message
+        return any(
+            marker in message
+            for marker in (
+                "no such container",
+                "no such object",
+                "no container with name or id",
+                "container not found",
+            )
+        )
 
     def list_ids(self, labels: dict[str, str]) -> list[str]:
         args = ["ps", "-aq"]
@@ -370,6 +547,15 @@ class BrowserContainerService:
     def _config(self) -> dict[str, Any]:
         return self._configs.browser_config_for_runtime()
 
+    def _runtime_kind(self) -> str:
+        getter = getattr(self._docker, "runtime_kind", None)
+        if callable(getter):
+            try:
+                return "podman" if str(getter() or "docker") == "podman" else "docker"
+            except Exception:
+                return "docker"
+        return "docker"
+
     def docker_status(self, *, refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         with self._status_cache_lock:
@@ -380,7 +566,13 @@ class BrowserContainerService:
         try:
             status = dict(self._docker.status())
         except Exception as exc:  # 防御自定义 docker 客户端抛错
-            status = {"available": False, "message": f"Docker 不可用：{sanitize_browser_text(str(exc), max_chars=300)}"}
+            kind = self._runtime_kind()
+            label = _runtime_label(kind)
+            status = {
+                "available": False,
+                "runtime": kind,
+                "message": f"{label} 不可用：{sanitize_browser_text(str(exc), max_chars=300)}",
+            }
         with self._status_cache_lock:
             self._status_cache = (now, dict(status))
         return status
@@ -405,7 +597,7 @@ class BrowserContainerService:
             self._image_cache.clear()
 
     def availability(self) -> dict[str, Any]:
-        """入口降级判断：配置开关、Docker daemon 与镜像是否就绪。"""
+        """入口降级判断：配置开关、容器运行时与镜像是否就绪。"""
         config = self._config()
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
         if not config.get("enabled", True):
@@ -417,19 +609,22 @@ class BrowserContainerService:
                 "docker": self.docker_status(),
             }
         docker = self.docker_status()
+        kind = "podman" if str(docker.get("runtime") or "docker") == "podman" else "docker"
+        label = _runtime_label(kind)
         if not docker.get("available"):
             return {
                 "available": False,
                 "enabled": True,
-                "reason": str(docker.get("message") or "Docker 不可用"),
+                "reason": str(docker.get("message") or f"{label} 不可用"),
                 "image": image,
                 "docker": docker,
             }
         if not self._cached_image_present(image):
+            pull_cli = "podman" if kind == "podman" else "docker"
             return {
                 "available": False,
                 "enabled": True,
-                "reason": f"远程浏览器镜像未就绪，请在部署机执行 docker pull {image}",
+                "reason": f"远程浏览器镜像未就绪，请在部署机执行 {pull_cli} pull {image}",
                 "image": image,
                 "image_present": False,
                 "docker": docker,
@@ -751,6 +946,7 @@ class BrowserContainerService:
         config_dir = self._profile_dir(user_id)
         container_name = self._container_name(user_id)
         network_name = self._network_name()
+        runtime_kind = self._runtime_kind()
         password = secrets.token_urlsafe(32)
         secret_path = self._secret_path(user_id)
         now = time.time()
@@ -764,6 +960,7 @@ class BrowserContainerService:
             "target_path": target_path,
             "target_key": target_key,
             "image": image,
+            "container_runtime": runtime_kind,
             "memory_mb": memory_mb,
             "cpus": cpus,
             "internal_base_url": internal_base,
@@ -825,8 +1022,9 @@ class BrowserContainerService:
                 config=config,
             )
             logger.info(
-                "远程浏览器容器开始启动 user=%s image=%s port=%s config_dir=%s linux_user=%s network=%s",
+                "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s",
                 user_id,
+                runtime_kind,
                 image,
                 port,
                 config_dir,
@@ -991,7 +1189,7 @@ class BrowserContainerService:
     def _stop_user_container(
         self, user_id: str, *, strict: bool
     ) -> bool:
-        """移除状态后用 Docker 停删容器；Docker I/O 在全局锁外执行。"""
+        """移除状态后用容器 CLI 停删容器；容器 CLI I/O 在全局锁外执行。"""
         with self._user_lock(user_id):
             with self._lock:
                 state = self._read_state(user_id)
@@ -1342,7 +1540,7 @@ class BrowserContainerService:
         """服务启动期清理上一进程遗留的受管浏览器容器与状态。
 
         只有该数据根目录曾经启动过远程浏览器（存在状态文件或托管标记）时才访问
-        Docker，避免未使用该功能的部署和单元测试启动期反复调用 Docker CLI。
+        容器 CLI，避免未使用该功能的部署和单元测试启动期反复调用容器 CLI。
         """
         state_dir = self._state_dir()
         marker = state_dir / ".managed"

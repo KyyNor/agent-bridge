@@ -498,7 +498,7 @@ async function saveGroupConfig() {
               <div class="text-sm">容器镜像</div>
               <div class="space-y-1">
                 <Input v-model="runtimeForm.browser_image" placeholder="lscr.io/linuxserver/chromium:version-4e17f678" class="font-mono text-xs" />
-                <div class="text-xs text-muted-foreground">固定 tag 或 digest；修改后需在部署机 <code class="font-mono">docker pull</code> 对应镜像。</div>
+                <div class="text-xs text-muted-foreground">固定 tag 或 digest；修改后需在部署机 <code class="font-mono">docker pull</code> 或 <code class="font-mono">podman pull</code> 对应镜像。</div>
               </div>
             </div>
             <div class="grid grid-cols-[12rem_1fr] items-center gap-4">

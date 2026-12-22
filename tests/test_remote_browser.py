@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import subprocess
 import threading
 import time
 import types
@@ -24,6 +26,8 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_BOOTSTRAP_TTL_SECONDS,
     BROWSER_PROXY_PREFIX,
     BrowserBootstrapTicketRegistry,
+    BrowserContainerError,
+    DockerCliBrowserRuntime,
     _basic_auth_header,
     _user_path_key,
     sanitize_browser_text,
@@ -35,9 +39,16 @@ from agent_bridge.core.domain import BackendUnavailable, ValidationError
 class FakeDocker:
     """内存 Docker CLI 替身：记录 run 参数并按容器 ID/名称模拟 inspect/remove。"""
 
-    def __init__(self, *, available: bool = True, image_present: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        available: bool = True,
+        image_present: bool = True,
+        runtime: str | None = None,
+    ) -> None:
         self.available = available
         self.image_present = image_present
+        self.runtime = runtime
         self.runs: list[dict] = []
         self.removed: list[str] = []
         self.containers: dict[str, dict] = {}
@@ -54,8 +65,15 @@ class FakeDocker:
 
     def status(self) -> dict[str, object]:
         if not self.available:
-            return {"available": False, "message": "Docker 不可用：daemon 未启动"}
-        return {"available": True, "version": "29.8.2", "message": "本地 Docker 运行时已就绪"}
+            payload: dict[str, object] = {"available": False, "message": "Docker 不可用：daemon 未启动"}
+            if self.runtime:
+                payload["runtime"] = self.runtime
+            return payload
+        payload = {"available": True, "version": "29.8.2", "message": "本地 Docker 运行时已就绪"}
+        if self.runtime:
+            label = "Podman" if self.runtime == "podman" else "Docker"
+            payload.update({"runtime": self.runtime, "message": f"本地 {label} 运行时已就绪"})
+        return payload
 
     def image_exists(self, image: str) -> bool:
         return self.image_present
@@ -1007,3 +1025,395 @@ def test_sanitize_browser_text_hides_ticket() -> None:
     cleaned = sanitize_browser_text(raw)
     assert "secret-token" not in cleaned
     assert "ticket=***" in cleaned
+
+
+def _completed(args, *, rc: int = 0, stdout: str = "", stderr: str = ""):
+    return subprocess.CompletedProcess(args, rc, stdout, stderr)
+
+
+def test_cli_runtime_detects_runtime_kind_and_caches() -> None:
+    calls: list[list[str]] = []
+
+    def podman_docker_handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args == ["version"]:
+            return _completed(args, stdout="Client: Podman Engine\nVersion: 5.2.0\n")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="docker")
+    runtime._run = podman_docker_handler
+    # podman-docker 提供的 docker 兼容命令：通过版本输出识别为 Podman 并缓存
+    assert runtime.runtime_kind() == "podman"
+    assert runtime.runtime_kind() == "podman"
+    assert calls == [["version"]]
+
+    # bin 名称直接含 podman 时无需子进程检测
+    named = DockerCliBrowserRuntime(docker_bin="/usr/bin/podman")
+    named._run = lambda args, *, timeout=None: pytest.fail("不应执行子进程检测")
+    assert named.runtime_kind() == "podman"
+
+    docker_calls: list[list[str]] = []
+
+    def docker_handler(args, *, timeout=None):
+        docker_calls.append(list(args))
+        if args == ["version"]:
+            return _completed(args, stdout="Client: Docker Engine\nVersion: 29.8.2\n")
+        if args == ["version", "--format", "{{.Server.Version}}"]:
+            return _completed(args, stdout="29.8.2\n")
+        raise AssertionError(args)
+
+    docker = DockerCliBrowserRuntime(docker_bin="docker")
+    docker._run = docker_handler
+    kind = docker.runtime_kind()
+    status = docker.status()
+    assert kind == "docker"
+    assert docker_calls.count(["version"]) == 1
+    assert status["available"] is True
+    assert status["runtime"] == "docker"
+    assert status["network_isolation"] == "icc_disabled"
+    assert status["version"] == "29.8.2"
+
+
+def test_podman_status_version_fallbacks_and_unavailable() -> None:
+    calls: list[list[str]] = []
+
+    def server_missing_handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args == ["version", "--format", "{{.Client.Version}}"]:
+            return _completed(args, rc=125, stderr="template: client unavailable")
+        if args == ["version", "--format", "{{.Server.Version}}"]:
+            return _completed(args, stdout="<no value>\n")
+        if args == ["--version"]:
+            return _completed(args, stdout="podman version 5.2.0\n")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = server_missing_handler
+    status = runtime.status()
+    assert status == {
+        "available": True,
+        "runtime": "podman",
+        "network_isolation": "basic_auth_only",
+        "version": "5.2.0",
+        "message": "本地 Podman 运行时已就绪",
+    }
+    assert calls == [
+        ["version", "--format", "{{.Client.Version}}"],
+        ["version", "--format", "{{.Server.Version}}"],
+        ["--version"],
+    ]
+
+    client_calls: list[list[str]] = []
+
+    def client_handler(args, *, timeout=None):
+        client_calls.append(list(args))
+        if args == ["version", "--format", "{{.Client.Version}}"]:
+            return _completed(args, stdout="4.9.3\n")
+        raise AssertionError(args)
+
+    client_runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    client_runtime._run = client_handler
+    status = client_runtime.status()
+    assert status["available"] is True
+    assert status["version"] == "4.9.3"
+    assert client_calls == [["version", "--format", "{{.Client.Version}}"]]
+
+    missing = DockerCliBrowserRuntime(docker_bin="podman")
+    missing._run = lambda args, *, timeout=None: (_ for _ in ()).throw(FileNotFoundError("podman"))
+    unavailable = missing.status()
+    assert unavailable["available"] is False
+    assert unavailable["runtime"] == "podman"
+    assert unavailable["network_isolation"] == "basic_auth_only"
+    assert "Podman 不可用" in unavailable["message"]
+
+    def failing_handler(args, *, timeout=None):
+        return _completed(args, rc=125, stderr="Error: cannot connect to runtime\n")
+
+    failing = DockerCliBrowserRuntime(docker_bin="podman")
+    failing._run = failing_handler
+    failed = failing.status()
+    assert failed["available"] is False
+    assert "cannot connect to runtime" in failed["message"]
+
+
+def test_podman_ensure_network_skips_enable_icc_and_reuses(caplog) -> None:
+    calls: list[list[str]] = []
+    exists = {"value": False}
+
+    def handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args[:2] == ["network", "inspect"]:
+            if exists["value"]:
+                return _completed(args, stdout='[{"name":"net1"}]\n')
+            return _completed(args, rc=125, stderr="Error: network net1 not found\n")
+        if args[:2] == ["network", "create"]:
+            exists["value"] = True
+            return _completed(args, stdout="net1\n")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = handler
+    with caplog.at_level(logging.WARNING, logger="agent_bridge.agent_workspace.browser_service"):
+        runtime.ensure_network("net1", labels={"com.agent-bridge.managed": "true"})
+        runtime.ensure_network("net1", labels={"com.agent-bridge.managed": "true"})
+    create_calls = [call for call in calls if call[:2] == ["network", "create"]]
+    assert create_calls == [[
+        "network",
+        "create",
+        "--driver",
+        "bridge",
+        "--label",
+        "com.agent-bridge.managed=true",
+        "net1",
+    ]]
+    assert all("enable_icc" not in " ".join(call) for call in calls)
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "Podman" in warnings[0] and "enable_icc" in warnings[0] and "Basic Auth" in warnings[0]
+
+
+def test_podman_ensure_network_rechecks_concurrent_create_and_errors() -> None:
+    inspect_count = {"value": 0}
+
+    def concurrent_handler(args, *, timeout=None):
+        if args[:2] == ["network", "inspect"]:
+            inspect_count["value"] += 1
+            if inspect_count["value"] >= 2:
+                return _completed(args, stdout="[]\n")
+            return _completed(args, rc=125, stderr="network not found")
+        if args[:2] == ["network", "create"]:
+            return _completed(args, rc=125, stderr="Error: network with name net1 already exists\n")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = concurrent_handler
+    runtime.ensure_network("net1")
+    assert inspect_count["value"] == 2
+
+    def failed_create_handler(args, *, timeout=None):
+        if args[:2] == ["network", "inspect"]:
+            return _completed(args, rc=125, stderr="network not found")
+        if args[:2] == ["network", "create"]:
+            return _completed(args, rc=125, stderr="Error: permission denied\n")
+        raise AssertionError(args)
+
+    failing = DockerCliBrowserRuntime(docker_bin="podman")
+    failing._run = failed_create_handler
+    with pytest.raises(BrowserContainerError, match="创建远程浏览器隔离网络失败：Error: permission denied"):
+        failing.ensure_network("net1")
+
+    def inspect_error_handler(args, *, timeout=None):
+        raise FileNotFoundError("podman missing")
+
+    broken = DockerCliBrowserRuntime(docker_bin="podman")
+    broken._run = inspect_error_handler
+    with pytest.raises(BrowserContainerError, match="检查远程浏览器隔离网络失败"):
+        broken.ensure_network("net1")
+
+
+def test_docker_ensure_network_keeps_enable_icc_contract() -> None:
+    calls: list[list[str]] = []
+    mode = {"state": "false", "concurrent_inspects": 0}
+    expected_inspect = [
+        "network",
+        "inspect",
+        "-f",
+        '{{index .Options "com.docker.network.bridge.enable_icc"}}',
+        "netd",
+    ]
+
+    def handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args == ["version"]:
+            return _completed(args, stdout="Docker version 29.8.2, build abc\n")
+        if args[:2] == ["network", "inspect"]:
+            assert args == expected_inspect
+            if mode["state"] == "true":
+                return _completed(args, stdout="true\n")
+            if mode["state"] == "missing":
+                return _completed(args, rc=1, stderr="Error: No such network: netd\n")
+            if mode["state"] == "concurrent":
+                mode["concurrent_inspects"] += 1
+                if mode["concurrent_inspects"] == 1:
+                    return _completed(args, rc=1, stderr="Error: No such network: netd\n")
+            return _completed(args, stdout="false\n")
+        if args[:2] == ["network", "create"]:
+            if mode["state"] == "concurrent":
+                return _completed(args, rc=1, stderr="Error: network with name netd already exists\n")
+            return _completed(args, stdout="id\n")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="docker")
+    runtime._run = handler
+    runtime.ensure_network("netd")
+    assert all(call[:2] != ["network", "create"] for call in calls)
+
+    mode["state"] = "true"
+    with pytest.raises(BrowserContainerError, match="未关闭容器间通信"):
+        runtime.ensure_network("netd")
+
+    calls.clear()
+    mode["state"] = "missing"
+    runtime.ensure_network("netd", labels={"k": "v"})
+    assert [call for call in calls if call[:2] == ["network", "create"]] == [[
+        "network",
+        "create",
+        "--driver",
+        "bridge",
+        "--opt",
+        "com.docker.network.bridge.enable_icc=false",
+        "--label",
+        "k=v",
+        "netd",
+    ]]
+
+    calls.clear()
+    mode["state"] = "concurrent"
+    runtime.ensure_network("netd")
+    assert len([call for call in calls if call[:2] == ["network", "create"]]) == 1
+
+
+def test_cli_runtime_podman_lifecycle_commands() -> None:
+    calls: list[list[str]] = []
+
+    def handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args[:2] == ["rm", "-f"]:
+            if args[2] == "gone":
+                return _completed(
+                    args,
+                    rc=125,
+                    stderr='Error: no container with name or ID "gone" found: no such container\n',
+                )
+            if args[2] == "obj":
+                return _completed(args, rc=125, stderr="Error: no such object: obj\n")
+            if args[2] == "denied":
+                return _completed(args, rc=125, stderr="Error: permission denied\n")
+            return _completed(args, stdout="ok\n")
+        if args[:3] == ["inspect", "-f", "{{.State.Running}}"]:
+            return _completed(args, stdout="true\n")
+        if args[:2] == ["ps", "-aq"]:
+            return _completed(args, stdout="cid-a\ncid-b\n")
+        if args[:2] == ["logs", "--tail"]:
+            return _completed(args, stdout="ready ticket=secret&x=1\n", stderr="warn\n")
+        if args[:2] == ["run", "-d"]:
+            if args[-1] == "fail-image":
+                return _completed(args, rc=125, stderr="Error: image not found\n")
+            return _completed(args, stdout="podcid123\n", stderr="WARN[0000] test\n")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = handler
+    assert runtime.remove("gone") is True
+    assert runtime.remove("obj") is True
+    assert runtime.remove("denied") is False
+    assert runtime.remove("cid-live") is True
+    assert runtime.inspect_running("cid-live") is True
+    assert runtime.list_ids({"com.agent-bridge.browser.root": "x"}) == ["cid-a", "cid-b"]
+    ps_call = next(call for call in calls if call[:2] == ["ps", "-aq"])
+    assert ps_call == ["ps", "-aq", "--filter", "label=com.agent-bridge.browser.root=x"]
+    logs = runtime.logs("cid-live", lines=10)
+    assert "ticket=***" in logs and "secret" not in logs
+    assert runtime.run_detached(["--name", "c", "img"]) == "podcid123"
+    with pytest.raises(BrowserContainerError, match="image not found"):
+        runtime.run_detached(["--name", "c", "fail-image"])
+
+    def empty_id_handler(args, *, timeout=None):
+        if args[:2] == ["run", "-d"]:
+            return _completed(args, stdout="")
+        raise AssertionError(args)
+
+    empty = DockerCliBrowserRuntime(docker_bin="podman")
+    empty._run = empty_id_handler
+    with pytest.raises(BrowserContainerError, match="podman run 未返回容器 ID"):
+        empty.run_detached(["--name", "c", "img"])
+
+
+def test_service_starts_and_stops_podman_container_via_cli(service, linux_home, caplog) -> None:
+    _configure(service, home=linux_home)
+    calls: list[list[str]] = []
+    networks: set[str] = set()
+    containers: dict[str, dict] = {}
+    next_id = {"value": 0}
+
+    def handler(args, *, timeout=None):
+        calls.append(list(args))
+        if args == ["version"]:
+            return _completed(args, stdout="Client: Podman Engine\n")
+        if args[:2] == ["version", "--format"]:
+            return _completed(args, stdout="5.2.0\n")
+        if args[:2] == ["image", "inspect"]:
+            return _completed(args, stdout="[]\n")
+        if args[:2] == ["network", "inspect"]:
+            name = args[2]
+            return _completed(args, rc=0 if name in networks else 125, stderr="" if name in networks else "not found")
+        if args[:2] == ["network", "create"]:
+            networks.add(args[-1])
+            return _completed(args, stdout=args[-1] + "\n")
+        if args[:2] == ["run", "-d"]:
+            next_id["value"] += 1
+            cid = f"podcid-{next_id['value']}"
+            containers[cid] = {"name": _arg_after(args[2:], "--name"), "running": True}
+            return _completed(args, stdout=cid + "\n")
+        if args[:3] == ["inspect", "-f", "{{.State.Running}}"]:
+            ref = args[3]
+            for cid, info in containers.items():
+                if ref in {cid, info["name"]}:
+                    return _completed(args, stdout="true\n" if info["running"] else "false\n")
+            return _completed(args, rc=1, stderr="no such container")
+        if args[:2] == ["rm", "-f"]:
+            ref = args[2]
+            for cid, info in containers.items():
+                if ref in {cid, info["name"]}:
+                    info["running"] = False
+            return _completed(args)
+        if args[:3] == ["logs", "--tail", "30"]:
+            return _completed(args, stdout="ready\n")
+        if args[:2] == ["ps", "-aq"]:
+            return _completed(args, stdout="")
+        raise AssertionError(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = handler
+    service.browser._docker = runtime
+    service.browser._passwd_lookup = _make_passwd_lookup(linux_home)
+    service.browser._probe_http = lambda port, state=None: True
+    service.browser._clear_availability_cache()
+    with caplog.at_level(logging.WARNING, logger="agent_bridge.agent_workspace.browser_service"):
+        availability = service.browser.availability()
+        assert availability["available"] is True
+        assert availability["docker"]["runtime"] == "podman"
+        assert availability["docker"]["network_isolation"] == "basic_auth_only"
+        session = service.browser.ensure_session(
+            "user1",
+            user_name="用户一",
+            agent="dsh",
+            scope="personal",
+            profile_key=None,
+            target_path="/agent-workspace/",
+        )
+    assert session["status"] == "running"
+    create_calls = [call for call in calls if call[:2] == ["network", "create"]]
+    assert len(create_calls) == 1
+    assert "--driver" in create_calls[0] and "bridge" in create_calls[0]
+    assert "enable_icc" not in " ".join(create_calls[0])
+    run_call = next(call for call in calls if call[:2] == ["run", "-d"])
+    assert "--shm-size" in run_call and "--pids-limit" in run_call
+    assert "--network" in run_call and "-p" in run_call
+    assert "--privileged" not in run_call
+    state = service.browser._read_state("user1")
+    assert state["container_runtime"] == "podman"
+    assert service.browser.stop_user_session("user1")["stopped"] is True
+    assert any(call[:2] == ["rm", "-f"] for call in calls)
+    assert any(
+        record.levelno == logging.WARNING and "Podman" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_availability_podman_pull_hint(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    _install_fakes(service, home=linux_home, docker=FakeDocker(image_present=False, runtime="podman"))
+    availability = service.browser.availability()
+    assert availability["available"] is False
+    assert "podman pull" in availability["reason"]

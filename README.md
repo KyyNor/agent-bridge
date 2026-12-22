@@ -181,42 +181,59 @@ dsh --profile tui
 业务用户互相读取偏好与历史；操作系统 uid 与初始工作目录仍来自组级 Linux 用户。
 密钥只经环境变量传递，Pi 的配置文件仍通过公共安全文件 helper 写入。
 
-### 远程浏览器（Docker）
+### 远程浏览器（Docker / Podman）
 
 「Agent 工作台」选择页在 Web 工作台与网页终端之外提供第三个界面模式「远程浏览器」：
 进入时在**新标签页**打开 `/workspace/live?mode=browser`，后端为当前业务用户授权所选
 Agent/范围/能力平面，启动其 LinuxServer Chromium 容器，随后跳转到
 `/agent-browser/`（Selkies 流页面）。容器内 Chromium 通过一次性引导票据自动登录
 Agent Bridge 并打开对应工作台页面（DSH 个人/小组、Pi 个人/小组、DSH Bots 个人/小组）。
-Docker daemon、浏览器镜像或该功能开关不可用时，入口按钮禁用并在按钮旁显示原因，
+容器运行时、浏览器镜像或该功能开关不可用时，入口按钮禁用并在按钮旁显示原因，
 不影响网页终端。Web 工作台临时停用期间，远程浏览器仍通过专属会话路由启动并在
 容器内打开对应工作台页面。
 
 部署前置条件与配置：
 
 ```bash
+# Docker：
 docker pull lscr.io/linuxserver/chromium:version-4e17f678
+# Podman：
+podman pull lscr.io/linuxserver/chromium:version-4e17f678
 ```
+
+容器 CLI 默认为 `docker`，可通过环境变量 `AGENT_BRIDGE_DOCKER_BIN` 指定（例如
+`AGENT_BRIDGE_DOCKER_BIN=podman`）。使用 podman-docker 提供的 `docker` 兼容命令时，
+服务会按可执行文件名/软链与实际版本输出自动识别为 Podman 并缓存检测结果。
 
 - 每个业务用户至多一个容器，按需启动、空闲回收（默认 30 分钟）、服务启动清理遗留
   受管容器、退出时回收；镜像、空闲时长、最大并发容器数（1–50，与本地端口池一致）、
   内存/CPU 上限、开关与容器内访问地址都在「系统管理 → Agent 工作台 Runtime → 远程
   浏览器」配置。
-- 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker socket，发布
+- 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带
   `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签。每次启动生成
   随机 Selkies Basic Auth 密钥（仅在当前启动期间保存于 0600 状态文件、0600 密钥文件与内存中），启用 `SELKIES_ENABLE_BASIC_AUTH=true` 且只允许目标回环 origin；平台代理在 HTTP
-  与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。容器加入按
-  `$AGENT_BRIDGE_ROOT` 隔离的独立 bridge 网络（`com.docker.network.bridge.enable_icc=false`），
-  禁止容器间直接通信。
+  与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。
+- 容器加入按 `$AGENT_BRIDGE_ROOT` 隔离的独立 bridge 网络。Docker 下创建网络时强制
+  `com.docker.network.bridge.enable_icc=false`，已存在同名网络但未关闭 ICC 时明确失败，
+  禁止容器间直接通信。Podman 不支持该 bridge 选项，因此只在需要时执行
+  `network create --driver bridge`（不传 `enable_icc`），并用 `network inspect` 检查
+  网络是否存在；**网络层不阻止同一网络内容器互访**，这是明确的隔离降级——容器间流量
+  与直连端口仍受每个容器独立随机 Selkies Basic Auth 保护（随机 Basic Auth 始终是主要
+  认证边界）。Podman 的 `--opt isolate` 语义是隔离不同 bridge 网络（默认 `strict`），
+  并不等价于关闭同一网络内的 ICC，且旧版本不支持该选项，因此不传入该参数。首次处理
+  该网络时会记录一条 Podman 降级告警；可用性状态中的 `docker`
+  对象返回 `runtime`（`docker`/`podman`）与 `network_isolation`（Docker 为
+  `icc_disabled`，Podman 为 `basic_auth_only`），管理端实例状态记录
+  `container_runtime`。
 - 容器以所属小组映射 Linux 用户的 `PUID`/`PGID` 运行，挂载该用户的 home 目录（同路径、
   读写）与按业务用户隔离的 `/config` 持久目录
   `$AGENT_BRIDGE_ROOT/data/browser-profiles/<safe-user-key>/`（安全前缀 + 哈希，防止
   不同用户 ID 撞目录）；停止容器保留 `/config`。状态文件位于
   `run/browser-runtimes/<safe-user-key>.json`。
   注意：容器内页面因此可以读写该 Linux 用户 home（按需求设计），且容器本身不是强
-  隔离边界；宿主 root / Docker 管理员仍可读取容器与密钥。
+  隔离边界；宿主 root / Docker 或 Podman 管理员仍可读取容器与密钥。
 - 容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问地址、所属小组映射的
   Linux 用户或工作台目标变化时会先回收旧容器再重建；仅空闲阈值变化不会重建。关闭
   远程浏览器开关后，已有容器会在下次代理访问或空闲回收扫描时被停止，新会话启动被拒绝。
