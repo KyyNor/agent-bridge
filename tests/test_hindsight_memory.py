@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from agent_bridge.api.app import create_app
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
-from agent_bridge.agent_workspace.launcher import LinuxIdentity
+from agent_bridge.agent_workspace.launcher import LinuxIdentity, RunCommandResult
 from agent_bridge.core.domain import AccessDenied, ConflictError, ValidationError
 from agent_bridge.knowledge_management.memory.native import (
     CONFIG_NAME, PACKAGE_NAME, PACKAGE_SPEC, PACKAGE_VERSION, allowed_gateway_path,
@@ -280,7 +280,7 @@ def test_four_launch_plans_load_official_plugin_before_start(setup, tmp_path, en
             assert selection.capability.token not in str(env)
             if "npm" in Path(command[0]).name:
                 install_pi_fixture(Path(command[command.index("--prefix") + 1]))
-            return 0, ""
+            return RunCommandResult(returncode=0, stdout="", stderr="")
 
     import shutil
     real_which = shutil.which

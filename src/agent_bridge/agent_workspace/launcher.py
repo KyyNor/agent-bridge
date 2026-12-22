@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -21,6 +22,27 @@ from typing import Protocol, runtime_checkable
 from agent_bridge.core.domain import AccessDenied, ValidationError
 
 logger = logging.getLogger(__name__)
+
+# 一次性命令单路输出（stdout / stderr 各自）读取上限：完整 stdout 足以支撑
+# aiv space list 等结构化命令，同时避免异常子进程把整段输出读入内存。
+MAX_RUN_ONCE_OUTPUT_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class RunCommandResult:
+    """一次性命令的完整结果；输出超过上限时显式标记截断，不静默切尾。"""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+
+    @property
+    def combined_output(self) -> str:
+        """stdout 与 stderr 拼接，仅供日志/展示；结构化解析只消费 stdout。"""
+        parts = [part for part in (self.stdout, self.stderr) if part]
+        return "\n".join(parts)
 
 
 @dataclass(frozen=True)
@@ -144,7 +166,7 @@ class DshCommandRunner(Protocol):
         identity: LinuxIdentity,
         timeout_seconds: float,
         stdin_text: str | None = None,
-    ) -> tuple[int, str]: ...
+    ) -> RunCommandResult: ...
 
 
 class PopenDshLauncher:
@@ -193,44 +215,126 @@ class PopenDshLauncher:
         identity: LinuxIdentity,
         timeout_seconds: float,
         stdin_text: str | None = None,
-    ) -> tuple[int, str]:
-        """同步执行一次性命令并等待结束，返回 ``(退出码, 输出尾部)``。
+    ) -> RunCommandResult:
+        """同步执行一次性命令并等待结束，返回完整 stdout/stderr 与退出码。
 
-        超时按退出码 124 返回（与 ``timeout(1)`` 约定一致）；输出只保留
-        最近 4000 字符，供结构化日志定位失败原因。``stdin_text`` 非空时经
-        stdin 传入（例如 ``aiv auth login --password-stdin``），不经命令行参数
-        或环境变量，避免密码出现在进程列表或日志中。
+        超时按退出码 124 返回（与 ``timeout(1)`` 约定一致），并保留已读到的
+        部分输出。stdout 与 stderr 分开返回，结构化解析只消费 stdout；每路
+        输出独立限制为 :data:`MAX_RUN_ONCE_OUTPUT_BYTES`，超限时显式标记
+        ``*_truncated`` 并继续排空管道，绝不再静默截掉表头后当作完整数据。
+        ``stdin_text`` 非空时经 stdin 传入（例如 ``aiv auth login --password-stdin``），
+        不经命令行参数或环境变量，避免密码出现在进程列表或日志中。
         """
         demotion = self._demotion_kwargs(identity)
-
-        def _text(value: object) -> str:
-            if isinstance(value, bytes):
-                return value.decode("utf-8", errors="replace")
-            return str(value or "")
-
-        stdin_kwargs: dict[str, object] = (
-            {"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}
+        stdin_target = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
+        process = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            env=env,
+            stdin=stdin_target,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **demotion,
         )
+        stdout_box: list[tuple[bytes, bool]] = []
+        stderr_box: list[tuple[bytes, bool]] = []
+        stdout_thread = threading.Thread(
+            target=lambda: stdout_box.append(
+                _read_bounded(process.stdout, MAX_RUN_ONCE_OUTPUT_BYTES)
+            ),
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=lambda: stderr_box.append(
+                _read_bounded(process.stderr, MAX_RUN_ONCE_OUTPUT_BYTES)
+            ),
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
         try:
-            result = subprocess.run(
-                command,
-                cwd=str(cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=timeout_seconds,
-                **stdin_kwargs,
-                **demotion,
+            if stdin_text is not None and process.stdin is not None:
+                try:
+                    process.stdin.write(stdin_text.encode("utf-8", errors="replace"))
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
+            try:
+                returncode = int(process.wait(timeout=timeout_seconds))
+            except subprocess.TimeoutExpired:
+                returncode = 124
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                process.wait()
+        finally:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                process.wait()
+        stdout_thread.join()
+        stderr_thread.join()
+        stdout_bytes, stdout_truncated = stdout_box[0] if stdout_box else (b"", False)
+        stderr_bytes, stderr_truncated = stderr_box[0] if stderr_box else (b"", False)
+        if stdout_truncated or stderr_truncated:
+            logger.warning(
+                "一次性命令输出超过上限 limit=%d stdout_truncated=%s stderr_truncated=%s",
+                MAX_RUN_ONCE_OUTPUT_BYTES,
+                stdout_truncated,
+                stderr_truncated,
             )
-        except subprocess.TimeoutExpired as exc:
-            return 124, (_text(exc.stdout) + _text(exc.stderr))[-4000:]
-        output = ((result.stdout or "") + (result.stderr or ""))[-4000:]
-        return int(result.returncode), output
+        return RunCommandResult(
+            returncode=returncode,
+            stdout=stdout_bytes.decode("utf-8", errors="replace"),
+            stderr=stderr_bytes.decode("utf-8", errors="replace"),
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
+        )
 
     @staticmethod
     def _demotion_kwargs(identity: LinuxIdentity) -> dict[str, object]:
         return demotion_kwargs(identity)
+
+
+def _read_bounded(stream, limit_bytes: int) -> tuple[bytes, bool]:
+    """逐块读取子进程管道，最多保留 ``limit_bytes`` 字节并标记是否截断。
+
+    超限后继续排空管道但不累积内容，避免子进程因管道写满而阻塞到超时。
+    """
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            remaining = limit_bytes - total
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                    total += remaining
+                truncated = True
+                while stream.read(65536):
+                    pass
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return b"".join(chunks), truncated
 
 
 def run_identity_command(*, command: list[str], identity: LinuxIdentity, data: bytes = b'') -> subprocess.CompletedProcess:

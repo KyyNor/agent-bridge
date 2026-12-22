@@ -18,6 +18,7 @@ from agent_bridge.agent_workspace.adapters.dshbot import (
     DSHBOT_SHARED_PROXY_PREFIX,
     DshBotWorkspaceAdapter,
 )
+from agent_bridge.agent_workspace.launcher import RunCommandResult
 from agent_bridge.agent_workspace.process_tree import DSHBOT_RUNTIME_MARK_ENV
 from agent_bridge.api.workspace_proxy import (
     AgentWorkspaceProxyMiddleware,
@@ -70,7 +71,7 @@ class FakeLauncher:
     def run_once(self, *, command, env, cwd, identity, timeout_seconds):
         self.once_calls.append(list(command))
         self.order.append(("install", command[-1]))
-        return 0, "installed"
+        return RunCommandResult(returncode=0, stdout="installed", stderr="")
 
 
 @pytest.fixture

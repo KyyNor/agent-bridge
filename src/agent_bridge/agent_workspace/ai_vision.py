@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent_bridge.agent_workspace import safe_files
-from agent_bridge.agent_workspace.launcher import LinuxIdentity
+from agent_bridge.agent_workspace.launcher import LinuxIdentity, RunCommandResult
 from agent_bridge.core.timeutil import utc_iso
 
 logger = logging.getLogger(__name__)
@@ -258,12 +258,12 @@ def _run(
     identity: LinuxIdentity,
     timeout_seconds: float,
     stdin_text: str | None = None,
-) -> tuple[int, str, float]:
+) -> tuple[RunCommandResult, float]:
     started = time.monotonic()
     if stdin_text is not None:
         if not _runner_supports_stdin(runner):
             raise RuntimeError("当前 launcher 不支持通过 stdin 传递秘密")
-        code, output = runner(
+        result = runner(
             command=command,
             env=env,
             cwd=cwd,
@@ -272,14 +272,14 @@ def _run(
             stdin_text=stdin_text,
         )
     else:
-        code, output = runner(
+        result = runner(
             command=command,
             env=env,
             cwd=cwd,
             identity=identity,
             timeout_seconds=timeout_seconds,
         )
-    return int(code), str(output or ""), time.monotonic() - started
+    return result, time.monotonic() - started
 
 
 def _pi_package_path(package: Any, config_dir: Path) -> Path | None:
@@ -489,7 +489,7 @@ class AiVisionConnector:
                 )
                 return False
             cwd = identity.home if identity.home.is_dir() else config_dir
-            code, output, elapsed = _run(
+            version_result, elapsed = _run(
                 runner,
                 command=[aiv_bin, "--version"],
                 env=env,
@@ -497,17 +497,21 @@ class AiVisionConnector:
                 identity=identity,
                 timeout_seconds=VERSION_TIMEOUT_SECONDS,
             )
-            if code != 0:
+            if version_result.returncode != 0 or version_result.stdout_truncated:
                 logger.warning(
-                    "aiv CLI 版本检查失败 agent=%s user=%s exit=%s 耗时=%.1fs 输出=%s",
+                    "aiv CLI 版本检查失败 agent=%s user=%s exit=%s truncated=%s 耗时=%.1fs 输出=%s",
                     agent,
                     label or identity.user,
-                    code,
+                    version_result.returncode,
+                    version_result.stdout_truncated,
                     elapsed,
-                    _safe_tail(output),
+                    _safe_tail(version_result.combined_output),
                 )
                 return False
-            version = next((line.strip() for line in output.splitlines() if line.strip()), "")
+            version = next(
+                (line.strip() for line in version_result.stdout.splitlines() if line.strip()),
+                "",
+            )
             owner = label or identity.user
             space_mode = "explicit" if settings.space_id else "auto"
             if space_mode == "auto" and str(marker.get("space_mode") or "") == "auto":
@@ -551,7 +555,7 @@ class AiVisionConnector:
             # aiv 的 selected space 是账号 profile 级共享状态，登录→选空间→connect
             # 必须串行，避免同一 Linux 用户下不同工作台/用户相互串空间。
             with _account_lock(identity.home, ACCOUNT_PROFILE):
-                login_code, login_output, login_elapsed = _run(
+                login_result, login_elapsed = _run(
                     runner,
                     command=[
                         aiv_bin,
@@ -571,15 +575,15 @@ class AiVisionConnector:
                     timeout_seconds=AUTH_TIMEOUT_SECONDS,
                     stdin_text=settings.password + "\n",
                 )
-                if login_code != 0:
+                if login_result.returncode != 0:
                     logger.warning(
                         "AI Vision 登录失败 agent=%s user=%s endpoint=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
                         agent,
                         owner,
                         settings.url,
-                        login_code,
+                        login_result.returncode,
                         login_elapsed,
-                        _safe_tail(login_output),
+                        _safe_tail(login_result.combined_output),
                     )
                     return False
                 if space_mode == "explicit":
@@ -606,7 +610,7 @@ class AiVisionConnector:
                     if not resolved:
                         return False
                     space_id = resolved
-                space_code, space_output, space_elapsed = _run(
+                space_result, space_elapsed = _run(
                     runner,
                     command=[
                         aiv_bin,
@@ -621,15 +625,15 @@ class AiVisionConnector:
                     identity=identity,
                     timeout_seconds=AUTH_TIMEOUT_SECONDS,
                 )
-                if space_code != 0:
+                if space_result.returncode != 0:
                     logger.warning(
                         "AI Vision 选择空间失败 agent=%s user=%s space=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
                         agent,
                         owner,
                         space_id,
-                        space_code,
+                        space_result.returncode,
                         space_elapsed,
-                        _safe_tail(space_output),
+                        _safe_tail(space_result.combined_output),
                     )
                     return False
                 connect_command = [
@@ -645,7 +649,7 @@ class AiVisionConnector:
                 ]
                 if agent == "dsh":
                     connect_command.extend(["--profiles", ",".join(profiles or ("web",))])
-                connect_code, connect_output, connect_elapsed = _run(
+                connect_result, connect_elapsed = _run(
                     runner,
                     command=connect_command,
                     env=env,
@@ -653,15 +657,15 @@ class AiVisionConnector:
                     identity=identity,
                     timeout_seconds=CONNECT_TIMEOUT_SECONDS,
                 )
-                if connect_code != 0:
+                if connect_result.returncode != 0:
                     logger.warning(
                         "AI Vision 接入命令失败 agent=%s user=%s config_dir=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
                         agent,
                         owner,
                         config_dir,
-                        connect_code,
+                        connect_result.returncode,
                         connect_elapsed,
-                        _safe_tail(connect_output),
+                        _safe_tail(connect_result.combined_output),
                     )
                     return False
             if not _installation_present(agent, config_dir, profiles):
@@ -747,7 +751,7 @@ class AiVisionConnector:
         owner: str,
     ) -> list[dict[str, Any]] | None:
         """执行 ``aiv space list``；失败或输出无法解析时记录告警并返回 None。"""
-        code, output, elapsed = _run(
+        result, elapsed = _run(
             runner,
             command=[aiv_bin, "space", "list", "--profile", ACCOUNT_PROFILE],
             env=env,
@@ -755,15 +759,21 @@ class AiVisionConnector:
             identity=identity,
             timeout_seconds=AUTH_TIMEOUT_SECONDS,
         )
-        spaces = parse_space_list(output) if code == 0 else None
+        # 结构化解析只消费完整 stdout；截断输出按失败处理，不能把残缺表当作全量空间列表。
+        spaces = (
+            parse_space_list(result.stdout)
+            if result.returncode == 0 and not result.stdout_truncated
+            else None
+        )
         if spaces is None:
             logger.warning(
-                "AI Vision 空间列表读取或解析失败 agent=%s user=%s exit=%s 耗时=%.1fs 输出=%s（下次启动重试）",
+                "AI Vision 空间列表读取或解析失败 agent=%s user=%s exit=%s truncated=%s 耗时=%.1fs 输出=%s（下次启动重试）",
                 agent,
                 owner,
-                code,
+                result.returncode,
+                result.stdout_truncated,
                 elapsed,
-                _safe_tail(output),
+                _safe_tail(result.combined_output),
             )
         return spaces
 
@@ -798,7 +808,7 @@ class AiVisionConnector:
             )
             return str(existing["id"])
         description = auto_space_description(owner)
-        create_code, create_output, create_elapsed = _run(
+        create_result, create_elapsed = _run(
             runner,
             command=[
                 aiv_bin,
@@ -816,8 +826,8 @@ class AiVisionConnector:
             identity=identity,
             timeout_seconds=AUTH_TIMEOUT_SECONDS,
         )
-        if create_code == 0:
-            matched = _SPACE_CREATED_RE.search(create_output)
+        if create_result.returncode == 0 and not create_result.stdout_truncated:
+            matched = _SPACE_CREATED_RE.search(create_result.stdout)
             if matched:
                 created_id = matched.group(1)
                 logger.info(
@@ -834,17 +844,18 @@ class AiVisionConnector:
                 agent,
                 label,
                 name,
-                _safe_tail(create_output),
+                _safe_tail(create_result.combined_output),
             )
         else:
             logger.warning(
-                "AI Vision 自动新建空间失败，重新查询是否已存在 agent=%s user=%s space_name=%s exit=%s 耗时=%.1fs 输出=%s",
+                "AI Vision 自动新建空间失败，重新查询是否已存在 agent=%s user=%s space_name=%s exit=%s truncated=%s 耗时=%.1fs 输出=%s",
                 agent,
                 label,
                 name,
-                create_code,
+                create_result.returncode,
+                create_result.stdout_truncated,
                 create_elapsed,
-                _safe_tail(create_output),
+                _safe_tail(create_result.combined_output),
             )
         spaces = self._list_spaces(
             runner, aiv_bin=aiv_bin, env=env, cwd=cwd, identity=identity, agent=agent, owner=label
@@ -967,7 +978,7 @@ class AiVisionConnector:
             if runner is None or not dsh_bin:
                 continue
             try:
-                code, output, elapsed = _run(
+                cleanup_result, elapsed = _run(
                     runner,
                     command=[dsh_bin, "plugin", "--profile", profile, "remove", "observ-dsh"],
                     env=env,
@@ -975,14 +986,14 @@ class AiVisionConnector:
                     identity=identity,
                     timeout_seconds=CLEANUP_TIMEOUT_SECONDS,
                 )
-                if code != 0:
+                if cleanup_result.returncode != 0:
                     logger.warning(
                         "AI Vision 移除 DSH profile 插件失败（托管块已清理）user=%s profile=%s exit=%s 耗时=%.1fs 输出=%s",
                         label or identity.user,
                         profile,
-                        code,
+                        cleanup_result.returncode,
                         elapsed,
-                        _safe_tail(output),
+                        _safe_tail(cleanup_result.combined_output),
                     )
             except Exception:
                 logger.warning(

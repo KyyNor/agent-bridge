@@ -8,6 +8,7 @@ from __future__ import annotations
 from agent_bridge.agent_workspace.launcher import (  # noqa: F401
     LinuxIdentity,
     PopenDshLauncher,
+    RunCommandResult,
     demotion_kwargs,
     ensure_user_config_dir,
     resolve_linux_identity,
@@ -16,6 +17,7 @@ from agent_bridge.agent_workspace.launcher import (  # noqa: F401
 __all__ = [
     "LinuxIdentity",
     "PopenDshLauncher",
+    "RunCommandResult",
     "demotion_kwargs",
     "ensure_user_config_dir",
     "resolve_linux_identity",
