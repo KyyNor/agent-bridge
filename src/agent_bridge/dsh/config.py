@@ -18,6 +18,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 from agent_bridge.agent_workspace.models import WorkspaceModel, workspace_model
+from agent_bridge.agent_workspace.browser_service import (
+    DEFAULT_BROWSER_CPUS,
+    DEFAULT_BROWSER_IMAGE,
+    DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES,
+    DEFAULT_BROWSER_MAX_CONTAINERS,
+    DEFAULT_BROWSER_MEMORY_MB,
+    MAX_BROWSER_CONTAINERS,
+)
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
     normalize_pi_web_command,
@@ -146,6 +154,75 @@ def normalize_ai_vision_collection_mode(value: Any) -> str:
     if mode not in {"full", "privacy"}:
         raise ValidationError("AI Vision 采集模式必须是 full 或 privacy")
     return mode
+
+
+def normalize_browser_image(value: Any) -> str:
+    image = str(value or "").strip() or DEFAULT_BROWSER_IMAGE
+    if (
+        len(image) > 256
+        or image.startswith("-")
+        or any(ord(ch) < 32 or ch.isspace() for ch in image)
+    ):
+        raise ValidationError("远程浏览器镜像名称不合法")
+    return image
+
+
+def normalize_browser_idle_timeout_minutes(value: Any) -> int:
+    try:
+        timeout = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("远程浏览器空闲回收时长必须是整数分钟") from exc
+    if isinstance(value, bool) or not 1 <= timeout <= 24 * 60:
+        raise ValidationError("远程浏览器空闲回收时长必须在 1-1440 分钟之间")
+    return timeout
+
+
+def normalize_browser_max_containers(value: Any) -> int:
+    try:
+        limit = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("远程浏览器最大容器数必须是整数") from exc
+    if isinstance(value, bool) or not 1 <= limit <= MAX_BROWSER_CONTAINERS:
+        raise ValidationError(
+            f"远程浏览器最大容器数必须在 1-{MAX_BROWSER_CONTAINERS} 之间（与本地端口池一致）"
+        )
+    return limit
+
+
+def normalize_browser_memory_mb(value: Any) -> int:
+    try:
+        memory = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("远程浏览器内存上限必须是整数 MB") from exc
+    if isinstance(value, bool) or not 256 <= memory <= 65536:
+        raise ValidationError("远程浏览器内存上限必须在 256-65536 MB 之间")
+    return memory
+
+
+def normalize_browser_cpus(value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValidationError("远程浏览器 CPU 上限必须是数字")
+    try:
+        cpus = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("远程浏览器 CPU 上限必须是数字") from exc
+    if cpus != cpus or cpus < 0.1 or cpus > 64:
+        raise ValidationError("远程浏览器 CPU 上限必须在 0.1-64 之间")
+    return cpus
+
+
+def normalize_browser_internal_base_url(value: Any) -> str:
+    cleaned = str(value or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValidationError("远程浏览器内部访问地址必须是 http 或 https 的完整地址")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValidationError("远程浏览器内部访问地址不能包含用户名或密码")
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValidationError("远程浏览器内部访问地址不能包含查询参数或片段")
+    return cleaned
 
 
 def normalize_token_limit(value: int | None, *, label: str) -> int:
@@ -409,6 +486,13 @@ class DshConfigService:
         clear_ai_vision_password: bool = False,
         ai_vision_space_id: str | None = None,
         ai_vision_collection_mode: str | None = None,
+        browser_enabled: bool | None = None,
+        browser_image: str | None = None,
+        browser_idle_timeout_minutes: int | None = None,
+        browser_max_containers: int | None = None,
+        browser_memory_mb: int | None = None,
+        browser_cpus: float | None = None,
+        browser_internal_base_url: str | None = None,
         expected_edit_token: str | None = None,
     ) -> dict[str, Any]:
         require_admin_user(actor, self.admins)
@@ -482,6 +566,31 @@ class DshConfigService:
                 resolved_ai_password = normalize_ai_vision_password(ai_vision_password)
             if resolved_ai_enabled and not (resolved_ai_url and resolved_ai_email and resolved_ai_password):
                 raise ValidationError("启用 AI Vision 接入前必须填写 URL、登录邮箱和登录密码")
+            resolved_browser_enabled = (
+                bool(current["browser_enabled"]) if browser_enabled is None else bool(browser_enabled)
+            )
+            resolved_browser_image = normalize_browser_image(
+                current["browser_image"] if browser_image is None else browser_image
+            )
+            resolved_browser_idle = normalize_browser_idle_timeout_minutes(
+                current["browser_idle_timeout_minutes"]
+                if browser_idle_timeout_minutes is None else browser_idle_timeout_minutes
+            )
+            resolved_browser_max = normalize_browser_max_containers(
+                current["browser_max_containers"]
+                if browser_max_containers is None else browser_max_containers
+            )
+            resolved_browser_memory = normalize_browser_memory_mb(
+                current["browser_memory_mb"]
+                if browser_memory_mb is None else browser_memory_mb
+            )
+            resolved_browser_cpus = normalize_browser_cpus(
+                current["browser_cpus"] if browser_cpus is None else browser_cpus
+            )
+            resolved_browser_internal_url = normalize_browser_internal_base_url(
+                current["browser_internal_base_url"]
+                if browser_internal_base_url is None else browser_internal_base_url
+            )
             saved = self._repo.save_runtime_config(
                 web_command=cleaned_command,
                 pi_web_command=cleaned_pi_command,
@@ -499,6 +608,13 @@ class DshConfigService:
                 ai_vision_password=resolved_ai_password,
                 ai_vision_space_id=resolved_ai_space,
                 ai_vision_collection_mode=resolved_ai_mode,
+                browser_enabled=resolved_browser_enabled,
+                browser_image=resolved_browser_image,
+                browser_idle_timeout_minutes=resolved_browser_idle,
+                browser_max_containers=resolved_browser_max,
+                browser_memory_mb=resolved_browser_memory,
+                browser_cpus=resolved_browser_cpus,
+                browser_internal_base_url=resolved_browser_internal_url,
             )
         resolved = self._resolve_runtime_config_from(saved)
         logger.info(
@@ -582,6 +698,32 @@ class DshConfigService:
                 else "full"
             ),
         }
+        browser_enabled = raw.get("browser_enabled")
+        browser_image = str(raw.get("browser_image") or "").strip() or DEFAULT_BROWSER_IMAGE
+        try:
+            browser_idle = int(raw.get("browser_idle_timeout_minutes") or 0)
+        except (TypeError, ValueError):
+            browser_idle = 0
+        if browser_idle <= 0:
+            browser_idle = DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES
+        try:
+            browser_max = int(raw.get("browser_max_containers") or 0)
+        except (TypeError, ValueError):
+            browser_max = 0
+        if browser_max <= 0:
+            browser_max = DEFAULT_BROWSER_MAX_CONTAINERS
+        try:
+            browser_memory = int(raw.get("browser_memory_mb") or 0)
+        except (TypeError, ValueError):
+            browser_memory = 0
+        if browser_memory <= 0:
+            browser_memory = DEFAULT_BROWSER_MEMORY_MB
+        try:
+            browser_cpus_value = float(raw.get("browser_cpus") or 0)
+        except (TypeError, ValueError):
+            browser_cpus_value = 0.0
+        if browser_cpus_value <= 0:
+            browser_cpus_value = DEFAULT_BROWSER_CPUS
         return {
             "web_command": command,
             "pi_web_command": pi_command,
@@ -596,12 +738,32 @@ class DshConfigService:
             "model_configs": models,
             "default_model": str(raw.get("default_model") or ""),
             "ai_vision": ai_vision,
+            "browser_enabled": True if browser_enabled is None else bool(browser_enabled),
+            "browser_image": browser_image,
+            "browser_idle_timeout_minutes": browser_idle,
+            "browser_max_containers": browser_max,
+            "browser_memory_mb": browser_memory,
+            "browser_cpus": browser_cpus_value,
+            "browser_internal_base_url": str(raw.get("browser_internal_base_url") or "").strip().rstrip("/"),
             "updated_at": raw.get("updated_at"),
         }
 
     def ai_vision_config_for_runtime(self) -> dict[str, Any]:
         """runtime 启动准备入口：返回含密码原值的 AI Vision 配置（不进入公开响应）。"""
         return dict(self._resolve_runtime_config()["ai_vision"])
+
+    def browser_config_for_runtime(self) -> dict[str, Any]:
+        """远程浏览器容器启动入口：返回已校验的容器配置。"""
+        config = self._resolve_runtime_config()
+        return {
+            "enabled": bool(config["browser_enabled"]),
+            "image": str(config["browser_image"]),
+            "idle_timeout_minutes": int(config["browser_idle_timeout_minutes"]),
+            "max_containers": int(config["browser_max_containers"]),
+            "memory_mb": int(config["browser_memory_mb"]),
+            "cpus": float(config["browser_cpus"]),
+            "internal_base_url": str(config["browser_internal_base_url"]),
+        }
 
     @staticmethod
     def _public_runtime_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -624,6 +786,13 @@ class DshConfigService:
             "ai_vision_password_set": bool(config["ai_vision"]["password"]),
             "ai_vision_space_id": str(config["ai_vision"]["space_id"]),
             "ai_vision_collection_mode": str(config["ai_vision"]["collection_mode"]),
+            "browser_enabled": bool(config.get("browser_enabled", True)),
+            "browser_image": str(config.get("browser_image") or ""),
+            "browser_idle_timeout_minutes": int(config.get("browser_idle_timeout_minutes") or 0),
+            "browser_max_containers": int(config.get("browser_max_containers") or 0),
+            "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
+            "browser_cpus": float(config.get("browser_cpus") or 0),
+            "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
             "updated_at": config.get("updated_at"),
         }
 
@@ -648,6 +817,13 @@ class DshConfigService:
             "ai_vision_password": str(config["ai_vision"]["password"]),
             "ai_vision_space_id": str(config["ai_vision"]["space_id"]),
             "ai_vision_collection_mode": str(config["ai_vision"]["collection_mode"]),
+            "browser_enabled": bool(config.get("browser_enabled", True)),
+            "browser_image": str(config.get("browser_image") or ""),
+            "browser_idle_timeout_minutes": int(config.get("browser_idle_timeout_minutes") or 0),
+            "browser_max_containers": int(config.get("browser_max_containers") or 0),
+            "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
+            "browser_cpus": float(config.get("browser_cpus") or 0),
+            "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
         }
 
     @classmethod

@@ -39,6 +39,7 @@ const mode = normalizeWorkspaceMode(route.query.mode)
 const scope = computed(() => normalizeWorkspaceScope(route.query.scope))
 const agentLabel = computed(() => workspaceAgentLabel(agent.value))
 const title = computed(() => workspaceTitle(agent.value, scope.value))
+const displayTitle = computed(() => mode === 'browser' ? `远程浏览器 · ${title.value}` : title.value)
 // scope 与 agent 决定 iframe 指向的代理前缀：个人与共享是两个独立的工作台入口；
 // 授权成功后改用后端返回的 workspace_url（权威值）。
 const iframeSrc = ref(workspaceEntryUrl(agent.value, scope.value))
@@ -62,6 +63,11 @@ async function enterWorkspace(directory?: string) {
   errorMessage.value = ''
   stopKeepAlive()
   try {
+    if (mode === 'browser') {
+      const session = await api.startBrowserSession(agent.value, scope.value, requestedProfile || null)
+      window.location.replace(session.browser_url || '/agent-browser/')
+      return
+    }
     const webUnavailableReason = mode === 'web' ? currentWebWorkspaceUnavailableReason() : null
     if (webUnavailableReason) throw new Error(`${webUnavailableReason}请返回入口选择网页终端。`)
     if (mode === 'terminal' && !workspaceAgentSupportsTerminal(agent.value)) {
@@ -122,7 +128,7 @@ function stopKeepAlive() {
   <div class="fixed inset-0 z-[60] flex flex-col bg-background">
     <div class="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-4">
       <div class="flex items-center gap-3">
-        <span class="text-sm font-medium">{{ title }}</span>
+        <span class="text-sm font-medium">{{ displayTitle }}</span>
         <span v-if="activeProfile" class="rounded-full bg-primary/10 px-2 py-px text-xs text-primary">
           能力平面：{{ activeProfile }}
         </span>
@@ -146,7 +152,7 @@ function stopKeepAlive() {
     <TerminalDirectoryPicker v-if="phase === 'choosing'" :agent="agent" :initial-directory="workingDirectory || undefined" @start="enterWorkspace" @cancel="enterWorkspace()" />
 
     <div v-else-if="phase === 'starting'" class="flex flex-1 flex-col items-center justify-center gap-3">
-      <LoadingState :label="`正在启动 ${title}，首次启动可能需要约一分钟...`" />
+      <LoadingState :label="mode === 'browser' ? '正在启动远程浏览器容器，首次启动可能需要约一分钟...' : `正在启动 ${title}，首次启动可能需要约一分钟...`" />
     </div>
 
     <div v-else-if="phase === 'active' && mode === 'terminal'" :key="iframeKey" class="flex min-h-0 flex-1 overflow-hidden">

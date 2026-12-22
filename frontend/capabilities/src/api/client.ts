@@ -137,6 +137,7 @@ import type {
   WorkspaceAgent,
   WorkspaceAgentDescriptor,
   WorkspaceRuntimeStopResult,
+  WorkspaceBrowserSession,
 } from './types'
 import { reportAuthenticationRequired } from '../lib/accessFeedback'
 import { scriptResetPath } from '../lib/scriptManagement.ts'
@@ -559,6 +560,16 @@ export const api = {
     post<DshWorkspaceAuthorization>(`/agent-workspace/workspace/authorize?agent=${agent}&mode=${mode}`, {
       profile_key: profileKey || null,
       scope,
+    }),
+  startBrowserSession: (
+    agent: WorkspaceAgent,
+    scope: DshWorkspaceScope = 'personal',
+    profileKey: string | null = null,
+  ) =>
+    post<WorkspaceBrowserSession>('/agent-workspace/browser/session', {
+      agent,
+      scope,
+      profile_key: profileKey || null,
     }),
   browseTerminalDirectories: (agent: WorkspaceAgent, path?: string) =>
     get<TerminalDirectoryListing>(`/agent-workspace/terminal/${agent}/directories${path ? `?path=${encodeURIComponent(path)}` : ''}`),

@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import test from 'node:test'
+
+import { normalizeWorkspaceMode } from '../src/lib/workspaceBrowser.ts'
+import { workspaceLiveQuery } from '../src/lib/workspaceQuickEntry.ts'
+
+const root = resolve(import.meta.dirname, '..')
+
+function readSrc(rel: string): string {
+  return readFileSync(resolve(root, rel), 'utf-8')
+}
+
+test('远程浏览器是独立的工作台界面模式并从路由参数恢复', () => {
+  assert.equal(normalizeWorkspaceMode('browser'), 'browser')
+  assert.equal(normalizeWorkspaceMode('terminal'), 'terminal')
+  assert.equal(normalizeWorkspaceMode('web'), 'web')
+  assert.equal(normalizeWorkspaceMode('unknown'), 'web')
+  assert.deepEqual(workspaceLiveQuery({
+    agent: 'dshbot',
+    scope: 'shared',
+    profileKey: 'safe',
+    mode: 'browser',
+  }), {
+    agent: 'dshbot',
+    mode: 'browser',
+    scope: 'shared',
+    profile: 'safe',
+  })
+})
+
+test('进入页提供远程浏览器按钮并在不可用时禁用说明', () => {
+  const view = readSrc('src/views/workspace/WorkspaceView.vue')
+  assert.match(view, /远程浏览器/)
+  assert.match(view, /browser_available/)
+  assert.match(view, /browserUnavailableReason/)
+  assert.match(view, /supports_browser/)
+  assert.match(view, /mode\.value !== 'terminal'/)
+  // 浏览器模式请求 Web 工作台运行状态，而不是把 browser 传给运行接口
+  assert.match(view, /requestedMode === 'browser' \? 'web' : requestedMode/)
+})
+
+test('直达页在浏览器模式启动会话后跳转 Selkies 页面', () => {
+  const live = readSrc('src/views/workspace/WorkspaceLiveView.vue')
+  const client = readSrc('src/api/client.ts')
+  const types = readSrc('src/api/types.ts')
+  assert.match(live, /startBrowserSession\(/)
+  assert.match(live, /location\.replace\(/)
+  assert.match(client, /startBrowserSession:[\s\S]*?\/agent-workspace\/browser\/session/)
+  assert.match(types, /supports_browser\?: boolean/)
+  assert.match(types, /browser_unavailable_reason\?: string/)
+  assert.match(types, /interface WorkspaceBrowserSession/)
+})
+
+test('系统管理页提供远程浏览器容器配置项', () => {
+  const config = readSrc('src/components/dsh/DshConfigSection.vue')
+  for (const pattern of [
+    /browser_enabled/,
+    /browser_image/,
+    /browser_idle_timeout_minutes/,
+    /browser_max_containers/,
+    /browser_memory_mb/,
+    /browser_cpus/,
+    /browser_internal_base_url/,
+    /远程浏览器/,
+  ]) {
+    assert.match(config, pattern)
+  }
+})

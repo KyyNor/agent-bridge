@@ -30,6 +30,13 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
     ai_vision_email: config?.ai_vision_email ?? '',
     ai_vision_space_id: config?.ai_vision_space_id ?? '',
     ai_vision_collection_mode: config?.ai_vision_collection_mode ?? 'full',
+    browser_enabled: config?.browser_enabled ?? true,
+    browser_image: config?.browser_image ?? '',
+    browser_idle_timeout_minutes: config?.browser_idle_timeout_minutes ?? 30,
+    browser_max_containers: config?.browser_max_containers ?? 10,
+    browser_memory_mb: config?.browser_memory_mb ?? 2048,
+    browser_cpus: config?.browser_cpus ?? 2,
+    browser_internal_base_url: config?.browser_internal_base_url ?? '',
     models,
   }
 }

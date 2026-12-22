@@ -326,6 +326,79 @@ DSH TUI 插件锁 `dsh/dsh-tui-plugins.txt` 与 Web 锁分开，profile=tui；�
 TUI 插件版本同样钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5` 的
 `@deepseek-harness-tui/dsh-tui@0.21.3`，Hindsight 条目保持 0.8.7 不变。
 
+### 远程浏览器
+
+Agent 工作台选择页在 Web / 网页终端之外提供「远程浏览器」模式，在新标签页打开
+`/workspace/live?mode=browser` 后启动当前业务用户的 LinuxServer Chromium 容器并跳转
+`/agent-browser/`（Selkies WebSocket 流）。容器生命周期集中在
+`agent_workspace/browser_service.py` 的 `BrowserContainerService`：每业务用户至多一个
+容器、按需启动、每用户加锁防并发重复创建、状态写入 `run/browser-runtimes/<user-key>.json`
+（0600，路径键为安全前缀 + 哈希，启动前预写以便崩溃恢复）、空闲回收守护线程（默认 30 分钟，配置驱动）、启动
+`recover()` 清理受管容器与状态、退出 `stop_all()` 作为 `ShutdownStep`。为让未使用该
+功能的部署与单元测试启动期不执行 Docker 命令，`recover()` 仅在存在遗留状态或
+`run/browser-runtimes/.managed` 标记时访问 Docker。受管容器固定标签
+`com.agent-bridge.managed=true` / `com.agent-bridge.browser=true` /
+`com.agent-bridge.browser.root=<root hash>`；Docker 不可用、镜像缺失或功能关闭时
+`availability()` 返回明确原因，`/agents` 暴露 `supports_browser` / `browser_available` /
+`browser_unavailable_reason`，会话启动返回明确领域错误，不影响 Web 与终端工作台。
+
+容器固定使用 `lscr.io/linuxserver/chromium:version-4e17f678`（默认镜像，升级时同步
+更新常量并真实运行验证），参数必须包含 `--shm-size=1gb`、内存/CPU/pids 上限与
+`--security-opt no-new-privileges`，**禁止** `--privileged`、`--network host` 或挂载
+docker.sock；Selkies 端口只发布到 `127.0.0.1:48900-48949` 动态端口。每次启动生成
+随机 Selkies Basic Auth 密钥（只存 0600 状态文件、0600 临时密钥文件与内存，列表接口
+不得返回密钥），环境固定 `CUSTOM_USER=agent-bridge`、`SELKIES_ENABLE_BASIC_AUTH=true`、
+`SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/agent-bridge-selkies-password`（密钥文件只读挂载）
+与 `SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:<port>`；代理 HTTP 转发和 WebSocket 握手
+必须注入该 Basic Auth（与平台身份/Cookie 隔离，禁止透传平台 Cookie 或身份头）。容器
+必须加入按数据根隔离的独立 bridge 网络并设置 `com.docker.network.bridge.enable_icc=false`，
+禁止容器间通信；已存在同名网络但未关闭 ICC 时明确失败。环境另固定 `PUID`/`PGID`（组
+映射 Linux 用户）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
+`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<引导 URL>`。
+挂载 `<linux home>` 同路径读写（按 Owner 需求）和
+`$AGENT_BRIDGE_ROOT/data/browser-profiles/<user-key>/` 到 `/config`；root 运行时创建
+目录后 chown 到目标 Linux uid/gid。容器配置项（开关、镜像、空闲阈值、最大容器数 1–50
+（与端口池一致）、内存、CPU、`browser_internal_base_url`）持久化在
+`dsh_runtime_config` 并与现有运行配置共用 edit_token 快照；`browser_internal_base_url`
+留空时按服务监听地址推导为 `http://host.docker.internal:<svc port>`（回环/通配监听替换
+主机名）。容器复用必须同时匹配 target/group_key/linux_user 和镜像/内存/CPU/内部地址
+指纹；这些配置或组映射/组归属变化时下次进入先回收重建，仅空闲阈值变化不重建；关闭
+开关后已有容器由代理访问或回收扫描停止、新会话明确拒绝。全局服务锁只做短暂内存/状态
+预留（端口选择、并发槽位、状态预写），Docker/HTTP 探测与删除在锁外执行；`stop_all`/
+`recover` 并行回收。PR/README 必须保留部署前提：Linux 宿主需让容器可达服务端口、防火墙
+限制来源、HTTPS 内部入口需 CA 信任、生产用户浏览器需 HTTPS、HTTPS 反向代理需保留
+`Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn 信任该代理来源（默认仅信任回环；其他
+代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止不可信客户端直达服务端口），否则明文
+Origin 校验会误拒 HTTPS 页面/WS。
+
+容器内自动登录使用进程内 `BrowserBootstrapTicketRegistry` 签发的一次性引导票据（5 分钟
+TTL、绑定业务用户与允许的工作台前缀，禁止开放重定向）；`GET /agent-browser/bootstrap`
+必须先校验 `identity.sso_secret` 存在再消费票据（缺失返回 503 且不消耗票据），随后签发
+12 小时 HttpOnly SSO Cookie（Secure 取决于 `browser_internal_base_url` scheme）并 303
+跳转目标工作台。票据注册表不写入 Agent Bridge 持久文件、只存在于当前单 uvicorn worker
+进程内存，但票据会出现在容器 `CHROME_CLI` 命令行参数与 Chromium 持久 History/会话恢复
+数据中，文档必须如实描述为“一次性 5 分钟短时票据”，不得声称完全不落盘；引导端点与
+错误页返回 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`，日志拦截器将
+`ticket=` 查询值脱敏为 `ticket=***`。代理实现：`api/workspace_browser_proxy.py`
+处理 `/agent-browser/**` HTTP（复用 `dashboard_proxy._proxy_stream_response`，保持前缀
+转发给 Selkies `SUBFOLDER`，剥离平台 Cookie、注入该容器随机 Basic Auth、改写
+Origin/Referer、重写 Location）；`api/routes/workspace_browser.py` 提供会话/状态/停止/
+管理接口、bootstrap 与 WebSocket 代理（严格同源 Origin + 登录校验、注入 Basic Auth、
+二进制/大帧 64 MiB、长连接期间每 30 秒刷新活跃时间并复核归属，None/失效以 4001 收尾；
+HTTPS 反代下 WS 同源校验接受 uvicorn 代理头给出的 wss scheme）。代理目标只能来自当前
+用户已登记的容器状态，不接受客户端端口；`require_proxy_target`（兼容入口
+`require_target`）会复核当前小组映射并在归属或开关变化时回收容器，缓存 5 秒且慢
+Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 必须加入 `RESERVED_PATH_PREFIXES`，
+避免被工作台逃逸路由认领。容器只作浏览器隔离（不挂宿主敏感目录之外的内容、不隔离
+出口），不是强信任边界；宿主 root/Docker 管理员仍可读取密钥，容器内页面可访问挂载的
+Linux 用户 home，必须在文档中如实说明。
+
+前端在 `WorkspaceView` 增加第三个模式按钮「远程浏览器」（Docker/镜像不可用时禁用并显示
+原因），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
+`startBrowserSession` 后 `location.replace(browser_url)` 进入 `/agent-browser/`；
+`normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求。管理页
+`DshConfigSection` 提供上述远程浏览器配置表单。
+
 ### Pi Agent 工作台
 
 Pi 官方没有 Web 服务模式，界面由社区实现 `@agegr/pi-web` 提供，只依赖其公开启动

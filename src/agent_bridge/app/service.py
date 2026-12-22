@@ -438,6 +438,15 @@ class AgentBridgeService:
             **self.workspace_agents,
             **{f"{slug}-terminal": runtime for slug, runtime in self.workspace_terminals.items()},
         }
+        from agent_bridge.agent_workspace.browser_service import BrowserContainerService
+
+        # 每业务用户一个远程浏览器容器（独立于工作台进程生命周期）。
+        self.browser = BrowserContainerService(
+            paths=paths,
+            configs=self.dsh_configs,
+            access=self.access,
+            admins=admins,
+        )
         self._register_workspace_agents()
         self.plugin_update_scheduler = PluginUpdateScheduler(service=self, store=store, admins=admins)
         self.data_retention = DataRetentionService(
@@ -515,6 +524,13 @@ class AgentBridgeService:
                     recovered_runtime["cleaned"],
                     recovered_runtime["stopped_shared"],
                 )
+        browser_recovered = service.browser.recover()
+        if browser_recovered["stopped"] or browser_recovered["cleaned"]:
+            logger.info(
+                "远程浏览器遗留容器清理完成 stopped=%d cleaned=%d",
+                browser_recovered["stopped"],
+                browser_recovered["cleaned"],
+            )
         migrate_toml_backends_to_db(paths, service.store)
         service.registry = create_registry_from_db(paths, service.store)
         logger.info(

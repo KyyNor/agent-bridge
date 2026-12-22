@@ -1470,6 +1470,14 @@ export interface DshRuntimeConfig {
   ai_vision_password_set: boolean
   ai_vision_space_id: string
   ai_vision_collection_mode: 'full' | 'privacy'
+  /** 远程浏览器容器配置（每业务用户一个 LinuxServer Chromium 容器）。 */
+  browser_enabled: boolean
+  browser_image: string
+  browser_idle_timeout_minutes: number
+  browser_max_containers: number
+  browser_memory_mb: number
+  browser_cpus: number
+  browser_internal_base_url: string
   updated_at: string | null
   edit_token: string
 }
@@ -1489,6 +1497,13 @@ export interface DshRuntimeConfigUpdate {
   clear_ai_vision_password?: boolean
   ai_vision_space_id?: string
   ai_vision_collection_mode?: 'full' | 'privacy'
+  browser_enabled?: boolean
+  browser_image?: string
+  browser_idle_timeout_minutes?: number
+  browser_max_containers?: number
+  browser_memory_mb?: number
+  browser_cpus?: number
+  browser_internal_base_url?: string
   expected_edit_token?: string | null
 }
 
@@ -1535,6 +1550,10 @@ export interface WorkspaceAgentDescriptor {
   supports_shared: boolean
   /** 是否提供网页终端（dshbot 仅提供 Web 工作台）。 */
   supports_terminal?: boolean
+  /** 是否提供远程浏览器入口（依赖部署机 Docker 与浏览器镜像）。 */
+  supports_browser?: boolean
+  browser_available?: boolean
+  browser_unavailable_reason?: string
 }
 
 /** 托管的 Pi 依赖版本清单（钉死精确版本，随 Agent Bridge 发布）。 */
@@ -1580,6 +1599,20 @@ export interface DshWorkspaceAuthorization {
   last_access_at: string | null
   idle_minutes: number | null
   workspace_url: string
+}
+
+export interface WorkspaceBrowserSession {
+  agent: WorkspaceAgent
+  scope: WorkspaceScope
+  profile_key: string | null
+  linux_user: string
+  browser_url: string
+  target_path: string
+  workspace_url: string
+  status: WorkspaceRuntimeStatusKind | 'running'
+  started_at: string | null
+  last_access_at: string | null
+  idle_minutes: number | null
 }
 
 export interface WorkspaceRuntimeStopResult {

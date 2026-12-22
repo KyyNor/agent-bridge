@@ -43,6 +43,14 @@ _LOG_FORMAT = (
 )
 
 
+_TICKET_QUERY_RE = re.compile(r"(ticket=)[^&\s'\"<>]+", re.IGNORECASE)
+
+
+def redact_ticket_query(message: str) -> str:
+    """隐藏远程浏览器引导票据查询串，避免进入访问/错误日志。"""
+    return _TICKET_QUERY_RE.sub(r"\1***", str(message or ""))
+
+
 class InterceptHandler(logging.Handler):
     """把 stdlib ``logging`` 记录转发到 loguru。
 
@@ -69,7 +77,9 @@ class InterceptHandler(logging.Handler):
             frame = frame.f_back
             depth += 1
 
-        logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
+        logger.opt(depth=depth, exception=record.exc_info).log(
+            level, redact_ticket_query(record.getMessage())
+        )
 
 
 class _AccessLogNonSuccessFilter(logging.Filter):
