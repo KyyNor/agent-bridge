@@ -8,7 +8,7 @@
   大字段、保留轻量元数据（状态、耗时、错误、摘要等）；
 - 超过历史窗口的记录删除，关联数据（工作流节点/运行产物关联、评测执行）
   随外键级联，FTS 由触发器同步；
-- Agent 运行目录与模型评测 work_dir 按详情/历史窗口清理磁盘文件；
+- Agent 运行目录、脚本运行目录与模型评测 work_dir 按详情/历史窗口清理磁盘文件；
 - 日常任务只做分批 DELETE + ``wal_checkpoint``，不 VACUUM（写入直接复用
   freelist）；首次升级到本版本时按 ``2026_09_data_retention_v1`` migration
   marker 执行一次历史清理 + VACUUM，分库记录阶段 marker，中断后幂等恢复。
@@ -21,6 +21,7 @@ Profile、Script/Skill/Workflow 定义与 revision、``is_current = 1`` 的当�
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -515,6 +516,7 @@ class DataRetentionService:
             "agent_run_dirs": 0,
             "workflow_run_dirs": 0,
             "model_evaluation_dirs": 0,
+            "script_run_dirs": 0,
         }
         summary["agent_run_dirs"] = self._cleanup_agent_run_dirs(detail_days)
         # workflow/evaluation 目录随对应 DB 行删除（_cleanup_main_db 已处理），
@@ -528,6 +530,9 @@ class DataRetentionService:
             eval_root,
             self._existing_model_evaluation_dirs(),
         )
+        # 脚本运行目录可能积压数十万项，放在磁盘清理最后执行，确保前面的
+        # DB/目录清理步骤不被长时间扫描阻塞；扫描流式进行，不一次性建列表。
+        summary["script_run_dirs"] = self._cleanup_script_run_dirs(detail_days)
         return summary
 
     def _cleanup_agent_run_dirs(self, detail_days: int) -> int:
@@ -565,6 +570,80 @@ class DataRetentionService:
                     continue
             removed += 1
             logger.info("Agent 运行目录已清理 path=%s", child)
+        return removed
+
+    def _cleanup_script_run_dirs(self, detail_days: int) -> int:
+        """按详情窗口与目录 mtime 回收 ``run/scripts/script_run_*`` 目录。
+
+        ``script_runs`` 行在脚本结束后才写入，不存在 ``status='running'`` 行；
+        脚本单次执行有超时上限（约 600 秒），远小于详情窗口（至少 1 天），
+        因此运行中的目录 mtime 始终在窗口内，按 mtime 判断即可保护。只处理
+        ``run/scripts`` 下名称匹配 ``script_run_`` 前缀的真实目录，拒绝软链与
+        越界路径；日志只输出聚合计数与少量抽样。
+        """
+        base = self._paths.run_dir / "scripts"
+        try:
+            if base.is_symlink() or not base.is_dir():
+                return 0
+            base_real = base.resolve(strict=True)
+            run_root_real = self._paths.run_dir.resolve()
+        except OSError:
+            return 0
+        if base_real.name != "scripts" or base_real.parent != run_root_real:
+            logger.warning(
+                "脚本运行目录路径越界，跳过清理 base=%s real=%s", base, base_real
+            )
+            return 0
+        cutoff_epoch = (utc_now() - timedelta(days=detail_days)).timestamp()
+        removed = 0
+        skipped_links = 0
+        failed = 0
+        samples: list[str] = []
+        try:
+            entries = os.scandir(base_real)
+        except OSError:
+            return 0
+        with entries:
+            for entry in entries:
+                if not entry.name.startswith("script_run_"):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        skipped_links += 1
+                        continue
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                if mtime >= cutoff_epoch:
+                    continue
+                child = Path(entry.path)
+                try:
+                    # 检查后可能被替换成软链：解析确认仍位于 scripts 根内再删除。
+                    resolved = child.resolve(strict=True)
+                except OSError:
+                    continue
+                if resolved.parent != base_real:
+                    skipped_links += 1
+                    continue
+                try:
+                    shutil.rmtree(child)
+                except OSError:
+                    failed += 1
+                    continue
+                removed += 1
+                if len(samples) < 3:
+                    samples.append(entry.name)
+        if removed or skipped_links or failed:
+            logger.info(
+                "脚本运行目录已清理 count=%d skipped=%d failed=%d root=%s sample=%s",
+                removed,
+                skipped_links,
+                failed,
+                base_real,
+                ",".join(samples) or "-",
+            )
         return removed
 
     def _workflow_run_root(self) -> Path:

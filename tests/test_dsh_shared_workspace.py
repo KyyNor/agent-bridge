@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agent_bridge.agent_workspace.launcher import RunCommandResult
+
 
 class FakeProcess:
     def __init__(self, pid: int) -> None:
@@ -44,7 +46,7 @@ class FakeLauncher:
 
     def run_once(self, *, command, env, cwd, identity, timeout_seconds):
         self.once_calls.append(list(command))
-        return 0, "installed"
+        return RunCommandResult(returncode=0, stdout="installed", stderr="")
 
 
 @pytest.fixture

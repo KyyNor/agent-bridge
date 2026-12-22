@@ -171,11 +171,12 @@ class NativeMemoryIntegration:
         # 安装不携带 capability 与模型密钥，也不执行依赖生命周期脚本。
         install_env = {key: value for key, value in isolated_environment(env).items()
                        if not any(secret in key.upper() for secret in ("KEY", "TOKEN", "SECRET", "PASSWORD", "CAPABILITY"))}
-        code, _ = (launcher or PopenDshLauncher()).run_once(
+        result = (launcher or PopenDshLauncher()).run_once(
             command=[npm, "install", "--prefix", str(config_dir), "--no-audit", "--no-fund", "--ignore-scripts",
                      "--no-package-lock", "--save-exact", PACKAGE_SPEC],
             env=install_env, cwd=config_dir, identity=identity, timeout_seconds=240,
         )
+        code = result.returncode
         if code or safe_files.read_managed_json(package_json).get("version") != PACKAGE_VERSION or not entry.is_file():
             logger.warning("Hindsight 原生插件安装失败 阶段=安装 状态码=%s", code)
             raise ValidationError("Hindsight 原生插件安装失败，请检查网络与 npm 依赖")

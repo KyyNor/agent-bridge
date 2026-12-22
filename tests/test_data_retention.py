@@ -1025,3 +1025,140 @@ def test_app_startup_runs_first_upgrade_before_serving(wm_paths) -> None:
         assert markers.get("retention_v1.main_vacuum") == "done"
         # 迁移完成后日常调度器已启动。
         assert service.data_retention_scheduler.get_status()["running"] is True
+
+
+# -- 脚本运行目录：按详情窗口与 mtime 清理（issue #63） --
+
+
+def _make_script_run_dir(
+    base: Path, name: str, *, age_days: float, result: bool = True
+) -> Path:
+    import os
+    import time
+
+    path = base / name
+    path.mkdir(parents=True)
+    (path / "script.py").write_text("print('hi')\n", encoding="utf-8")
+    if result:
+        (path / "result.json").write_text("{}", encoding="utf-8")
+    stamp = time.time() - age_days * 86400
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def test_script_run_dirs_cleanup_by_mtime_and_prefix(service, retention, wm_paths) -> None:
+    import os
+    import time
+
+    base = wm_paths.run_dir / "scripts"
+    base.mkdir(parents=True, exist_ok=True)
+    old_success = _make_script_run_dir(base, "script_run_old_success", age_days=21)
+    # 失败/超时目录没有 result.json，同样按 mtime 清理。
+    old_failed = _make_script_run_dir(base, "script_run_old_failed", age_days=40, result=False)
+    old_timeout = _make_script_run_dir(base, "script_run_old_timeout", age_days=21, result=False)
+    recent_19d = _make_script_run_dir(base, "script_run_recent_19d", age_days=19)
+    recent_now = _make_script_run_dir(base, "script_run_recent_now", age_days=0.5)
+
+    # 非 script_run_ 前缀、非目录条目一律不删。
+    other_dir = base / "other_run_old"
+    other_dir.mkdir()
+    other_stamp = time.time() - 40 * 86400
+    os.utime(other_dir, (other_stamp, other_stamp))
+    notes = base / "notes.txt"
+    notes.write_text("keep", encoding="utf-8")
+    os.utime(notes, (other_stamp, other_stamp))
+    prefixed_file = base / "script_run_file"
+    prefixed_file.write_text("keep", encoding="utf-8")
+    os.utime(prefixed_file, (other_stamp, other_stamp))
+
+    summary = retention.run_daily_cleanup()
+
+    assert summary["dirs"]["script_run_dirs"] == 3
+    assert not old_success.exists()
+    assert not old_failed.exists()
+    assert not old_timeout.exists()
+    assert recent_19d.exists()
+    assert recent_now.exists()
+    assert other_dir.exists()
+    assert notes.exists()
+    assert prefixed_file.exists()
+
+
+def test_script_run_dirs_cleanup_skips_symlinks_and_out_of_tree(
+    service, retention, wm_paths, tmp_path: Path
+) -> None:
+    import os
+    import time
+    from types import SimpleNamespace
+
+    base = wm_paths.run_dir / "scripts"
+    base.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("do not delete", encoding="utf-8")
+    link = base / "script_run_symlink"
+    link.symlink_to(outside, target_is_directory=True)
+    old_real = _make_script_run_dir(base, "script_run_real_old", age_days=25)
+
+    summary = retention.run_daily_cleanup()
+
+    assert summary["dirs"]["script_run_dirs"] == 1
+    assert not old_real.exists()
+    assert link.is_symlink()
+    assert outside.exists() and (outside / "keep.txt").is_file()
+
+    # scripts 根本身是软链时整体拒绝，不跟随删除目标目录中的内容。
+    run_root = tmp_path / "run-root"
+    run_root.mkdir()
+    target_scripts = tmp_path / "outside-scripts"
+    target_scripts.mkdir()
+    victim = _make_script_run_dir(target_scripts, "script_run_victim", age_days=30)
+    (run_root / "scripts").symlink_to(target_scripts, target_is_directory=True)
+    isolated = DataRetentionService(
+        store=object(), paths=SimpleNamespace(run_dir=run_root)
+    )
+    assert isolated._cleanup_script_run_dirs(20) == 0
+    assert victim.exists()
+
+    # 越界判断：解析后不在 run_dir 下的 base 也拒绝。
+    bad_root = tmp_path / "bad-run"
+    bad_root.mkdir()
+    outside_scripts = tmp_path / "outside-real"
+    outside_scripts.mkdir()
+    victim2 = _make_script_run_dir(outside_scripts, "script_run_victim2", age_days=30)
+    isolated_bad = DataRetentionService(
+        store=object(),
+        paths=SimpleNamespace(run_dir=bad_root),
+    )
+    # 通过把 scripts 目录替换成指向外部的软链后，确保返回 0 且不删除目标。
+    (bad_root / "scripts").symlink_to(outside_scripts, target_is_directory=True)
+    assert isolated_bad._cleanup_script_run_dirs(20) == 0
+    assert victim2.exists()
+
+
+def test_script_run_dirs_cleanup_logs_aggregate_only(
+    service, retention, wm_paths, caplog
+) -> None:
+    import logging
+
+    base = wm_paths.run_dir / "scripts"
+    base.mkdir(parents=True, exist_ok=True)
+    for index in range(25):
+        _make_script_run_dir(base, f"script_run_bulk_{index:02d}", age_days=25)
+
+    caplog.set_level(logging.INFO, logger="agent_bridge.system_config.data_retention")
+    caplog.clear()
+    summary = retention.run_daily_cleanup()
+
+    assert summary["dirs"]["script_run_dirs"] == 25
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "agent_bridge.system_config.data_retention"
+    ]
+    script_logs = [message for message in messages if "脚本运行目录已清理" in message]
+    assert len(script_logs) == 1
+    assert "count=25" in script_logs[0]
+    # 仅抽样少量目录名，绝不逐目录输出。
+    assert script_logs[0].count("script_run_bulk_") <= 3
+    assert sum(message.count("script_run_bulk_") for message in messages) <= 3

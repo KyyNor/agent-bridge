@@ -29,6 +29,7 @@ from agent_bridge.agent_workspace.adapter import WorkspaceLaunchPlan
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
 from agent_bridge.agent_workspace.launcher import (
     LinuxIdentity,
+    RunCommandResult,
     ensure_user_config_dir,
 )
 from agent_bridge.agent_workspace.cookies import dsh_session_cookie_name
@@ -278,7 +279,7 @@ class DshWorkspaceAdapter:
         env: dict[str, str],
         cwd: Path,
         identity: LinuxIdentity,
-    ) -> tuple[int, str] | None:
+    ) -> RunCommandResult | None:
         """执行一条一次性 dsh 插件命令；进程异常时返回 None（已记日志）。"""
         try:
             return runner(
@@ -350,12 +351,12 @@ class DshWorkspaceAdapter:
                 cwd=cwd,
                 identity=identity,
             )
-            if init is None or init[0] != 0:
+            if init is None or init.returncode != 0:
                 logger.warning(
                     "DSH profile 初始化失败 user=%s profile=%s exit=%s（继续尝试插件安装）",
                     user_id,
                     profile_dir,
-                    init[0] if init is not None else "-",
+                    init.returncode if init is not None else "-",
                 )
         plugins.ensure_build_blocks(profile_dir)
         installed = plugins.read_installed_specs(config_dir)
@@ -386,12 +387,16 @@ class DshWorkspaceAdapter:
             )
             if result is None:
                 continue
-            exit_code, output = result
+            exit_code = result.returncode
             elapsed = time.monotonic() - started
             if exit_code != 0:
                 logger.warning(
                     "DSH 插件安装失败 user=%s plugin=%s exit=%s 耗时=%.1fs 输出尾部=%s（下次启动重试）",
-                    user_id, spec, exit_code, elapsed, output[-500:] or "(空)",
+                    user_id,
+                    spec,
+                    exit_code,
+                    elapsed,
+                    result.combined_output[-500:] or "(空)",
                 )
                 continue
             succeeded.append(spec)

@@ -12,8 +12,13 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agent_bridge.agent_workspace.launcher import RunCommandResult
 from agent_bridge.agent_workspace.models import workspace_model
 from agent_bridge.dsh import process_tree
+
+
+def _result(returncode: int, stdout: str = "", *, stderr: str = "") -> RunCommandResult:
+    return RunCommandResult(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
 class FakeProcess:
@@ -69,7 +74,7 @@ class FakeLauncher:
         self.order.append(("install", command[-1]))
         if self.once_handler is not None:
             return self.once_handler(list(command))
-        return 0, "installed"
+        return _result(0, "installed")
 
 
 @pytest.fixture
@@ -847,7 +852,7 @@ def test_install_plugins_records_marker_and_retries_failures(
     from agent_bridge.dsh.launcher import resolve_linux_identity
 
     launcher = install_fake_launcher(service, home, passwd_lookup)
-    results = {"dsh-context": (0, "ok"), "deepseek-idesign": (1, "pnpm ERR")}
+    results = {"dsh-context": _result(0, "ok"), "deepseek-idesign": _result(1, "pnpm ERR")}
     launcher.once_handler = lambda command: results[command[-1]]
     identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"
@@ -873,7 +878,7 @@ def test_install_plugins_records_marker_and_retries_failures(
     assert plugins.read_installed_specs(config_dir) == ["dsh-context"]
     assert oct(marker.stat().st_mode & 0o777) == "0o600"
 
-    launcher.once_handler = lambda command: (0, "ok")
+    launcher.once_handler = lambda command: _result(0, "ok")
     service.dsh._install_plugins(
         "user1", identity=identity, config_dir=config_dir, dsh_binary="dsh", specs=specs
     )
@@ -893,10 +898,10 @@ def test_install_plugins_initializes_profile_before_build_blocks_and_adds(
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"
     config_dir.mkdir(parents=True)
 
-    def handler(command: list[str]) -> tuple[int, str]:
+    def handler(command: list[str]) -> RunCommandResult:
         if command[-1] == "install":  # dsh 初始化 profile 模板
             _seed_profile(config_dir)
-        return 0, "ok"
+        return _result(0, "ok")
 
     launcher.once_handler = handler
     service.dsh._install_plugins(
@@ -921,7 +926,7 @@ def test_install_plugins_writes_build_blocks_without_commands(
     from agent_bridge.dsh.launcher import resolve_linux_identity
 
     launcher = install_fake_launcher(service, home, passwd_lookup)
-    launcher.once_handler = lambda command: (0, "ok")
+    launcher.once_handler = lambda command: _result(0, "ok")
     identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"
     config_dir.mkdir(parents=True)
@@ -1034,8 +1039,8 @@ def test_plugin_failure_does_not_write_success_fingerprint_and_retries(
     config_dir.mkdir(parents=True)
     _seed_profile(config_dir)
 
-    def handler(command: list[str]) -> tuple[int, str]:
-        return (1, "install failed") if "dsh-broken" in command else (0, "installed")
+    def handler(command: list[str]) -> RunCommandResult:
+        return _result(1, "install failed") if "dsh-broken" in command else _result(0, "installed")
 
     launcher.once_handler = handler
     service.dsh.ensure_running("user1")
@@ -1139,7 +1144,7 @@ def test_install_plugins_stops_at_total_budget(service, home, passwd_lookup, mon
     from agent_bridge.dsh import service as service_module
 
     launcher = install_fake_launcher(service, home, passwd_lookup)
-    launcher.once_handler = lambda command: (0, "ok")
+    launcher.once_handler = lambda command: _result(0, "ok")
     monkeypatch.setattr(service_module, "PLUGIN_INSTALL_TOTAL_BUDGET_SECONDS", 0.0)
     identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"

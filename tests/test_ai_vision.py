@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from agent_bridge.agent_workspace import ai_vision
-from agent_bridge.agent_workspace.launcher import LinuxIdentity, PopenDshLauncher
+from agent_bridge.agent_workspace.launcher import LinuxIdentity, PopenDshLauncher, RunCommandResult
 from agent_bridge.core.domain import ValidationError
 
 
@@ -36,6 +36,23 @@ def _settings(**overrides: Any) -> ai_vision.AiVisionSettings:
     return ai_vision.AiVisionSettings(**payload)
 
 
+def _result(
+    returncode: int,
+    stdout: str = "",
+    *,
+    stderr: str = "",
+    stdout_truncated: bool = False,
+    stderr_truncated: bool = False,
+) -> RunCommandResult:
+    return RunCommandResult(
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+        stdout_truncated=stdout_truncated,
+        stderr_truncated=stderr_truncated,
+    )
+
+
 class FakeLauncher:
     """记录 ``aiv`` 一次性命令并模拟安装产物（覆盖真实 CLI 行为的最小桩）。"""
 
@@ -47,6 +64,8 @@ class FakeLauncher:
         self.fail_space_create = False
         self.fail_space_use = False
         self.space_list_output_override: str | None = None
+        self.space_list_stderr = ""
+        self.space_list_stdout_truncated = False
         self.space_create_output_override: str | None = None
         self.space_create_race_on_fail = False
         self.space_create_delay = 0.0
@@ -143,7 +162,7 @@ class FakeLauncher:
         identity: LinuxIdentity,
         timeout_seconds: float,
         stdin_text: str | None = None,
-    ) -> tuple[int, str]:
+    ) -> RunCommandResult:
         with self._lock:
             self.calls.append(
                 {
@@ -156,16 +175,26 @@ class FakeLauncher:
             )
         args = list(command[1:])
         if args[:1] == ["--version"]:
-            return 0, self.version + "\n"
+            return _result(0, self.version + "\n")
         if args[:2] == ["auth", "login"]:
-            return (1, "bad credentials") if self.fail_login else (0, "Logged in")
+            return _result(1, "bad credentials") if self.fail_login else _result(0, "Logged in")
         if args[:2] == ["space", "list"]:
             if self.fail_space_list:
-                return 1, "list failed"
+                return _result(1, "list failed")
             if self.space_list_output_override is not None:
-                return 0, self.space_list_output_override
+                return _result(
+                    0,
+                    self.space_list_output_override,
+                    stderr=self.space_list_stderr,
+                    stdout_truncated=self.space_list_stdout_truncated,
+                )
             with self._lock:
-                return 0, self._render_space_list()
+                return _result(
+                    0,
+                    self._render_space_list(),
+                    stderr=self.space_list_stderr,
+                    stdout_truncated=self.space_list_stdout_truncated,
+                )
         if args[:2] == ["space", "create"]:
             if self.space_create_delay:
                 time.sleep(self.space_create_delay)
@@ -176,31 +205,31 @@ class FakeLauncher:
                         self._next_space_seq += 1
                         space_id = f"space-race-{self._next_space_seq}"
                         self.spaces.append({"id": space_id, "name": name, "type": 2})
-                    return 1, "create failed"
+                    return _result(1, "create failed")
                 self._next_space_seq += 1
                 space_id = f"space-auto-{self._next_space_seq}"
                 self.spaces.append({"id": space_id, "name": name, "type": 2})
                 self.current_space_id = space_id
             if self.space_create_output_override is not None:
-                return 0, self.space_create_output_override
-            return 0, f"Created and selected space {name} ({space_id})\n"
+                return _result(0, self.space_create_output_override)
+            return _result(0, f"Created and selected space {name} ({space_id})\n")
         if args[:2] == ["space", "use"]:
             if self.fail_space_use:
-                return 1, "use failed"
+                return _result(1, "use failed")
             with self._lock:
                 space_id = command[3] if len(command) > 3 else ""
                 if not any(space["id"] == space_id for space in self.spaces):
-                    return 1, f'space "{space_id}" is not accessible to this account'
+                    return _result(1, f'space "{space_id}" is not accessible to this account')
                 self.current_space_id = space_id
-            return 0, f"Current space: {space_id}"
+            return _result(0, f"Current space: {space_id}")
         if args[:1] == ["connect"]:
             if self.fail_connect:
-                return 2, "connect failed"
+                return _result(2, "connect failed")
             self._materialize(list(command))
-            return 0, "Connected"
+            return _result(0, "Connected")
         if args[:1] == ["plugin"]:
-            return 0, "removed"
-        return 0, "ok"
+            return _result(0, "removed")
+        return _result(0, "ok")
 
 
 def _commands(launcher: FakeLauncher, verb: str) -> list[list[str]]:
@@ -924,7 +953,7 @@ class _PlanLauncher:
 
     def run_once(self, *, command, env, cwd, identity, timeout_seconds, stdin_text=None):
         self.calls.append({"command": list(command), "stdin": stdin_text})
-        return 0, "ok"
+        return _result(0, "ok")
 
 
 def test_workspace_and_terminal_launch_plans_request_ai_vision(
@@ -1073,7 +1102,7 @@ def test_acp_resolver_requests_ai_vision_for_acp_profile(service, tmp_path, monk
 def test_run_once_passes_secret_via_stdin(tmp_path: Path) -> None:
     """密码经 stdin 传递，不出现在命令参数与环境变量中。"""
     identity = _identity(tmp_path)
-    code, output = PopenDshLauncher().run_once(
+    result = PopenDshLauncher().run_once(
         command=[sys.executable, "-c", "import sys; print(sys.stdin.readline().strip())"],
         env={"PATH": os.defpath, "HOME": str(tmp_path), "SECRET_MARKER": "not-in-argv"},
         cwd=tmp_path,
@@ -1081,8 +1110,8 @@ def test_run_once_passes_secret_via_stdin(tmp_path: Path) -> None:
         timeout_seconds=10,
         stdin_text="pw-from-stdin\n",
     )
-    assert code == 0
-    assert output.strip() == "pw-from-stdin"
+    assert result.returncode == 0
+    assert result.stdout.strip() == "pw-from-stdin"
     assert "pw-from-stdin" not in " ".join(
         [sys.executable, "-c", "import sys; print(sys.stdin.readline().strip())"]
     )
@@ -1310,3 +1339,200 @@ def test_disable_cleanup_works_without_aiv_binary(tmp_path, monkeypatch) -> None
     assert "user-plugin" in updated and "keep: true" in updated
     assert ai_vision.DSH_OBSERV_MARK_BEGIN not in updated
     assert "observ-dsh" not in updated
+
+
+# -- run_once 完整输出与 AI Vision 大空间列表回归（issue #62） --
+
+
+def test_run_once_keeps_full_stdout_beyond_4000_chars_and_separates_stderr(tmp_path: Path) -> None:
+    """真实子进程输出超过旧 4000 字符上限时保留完整 stdout，stderr 不混入。"""
+    header = "CURRENT  SPACE_ID  NAME  TYPE\n"
+    rows = "".join(
+        f"         space-{index:04d}  Space {index:04d} with a long display name  2\n"
+        for index in range(120)
+    )
+    payload = header + rows
+    assert len(payload) > 4000
+    script = (
+        "import sys; "
+        f"sys.stdout.write({payload!r}); "
+        "sys.stderr.write('warning: stderr noise\\n')"
+    )
+    result = PopenDshLauncher().run_once(
+        command=[sys.executable, "-c", script],
+        env={"PATH": os.defpath, "HOME": str(tmp_path), "PYTHONIOENCODING": "utf-8"},
+        cwd=tmp_path,
+        identity=_identity(tmp_path),
+        timeout_seconds=10,
+    )
+    assert result.returncode == 0
+    assert result.stdout == payload
+    assert result.stdout_truncated is False
+    assert result.stderr == "warning: stderr noise\n"
+    assert result.stderr_truncated is False
+    assert "stderr noise" not in result.stdout
+    spaces = ai_vision.parse_space_list(result.stdout)
+    assert spaces is not None and len(spaces) == 120
+    assert spaces[0]["id"] == "space-0000" and spaces[-1]["id"] == "space-0119"
+
+
+def test_list_spaces_parses_large_output_with_stderr_and_connects(tmp_path: Path) -> None:
+    """空间列表 >4000 字符且 stderr 有告警时，完整解析并继续 space use / connect。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    config_dir = tmp_path / "pi-config"
+    config_dir.mkdir()
+    launcher = FakeLauncher()
+    target_name = ai_vision.auto_space_name("user1")
+    launcher.spaces = [
+        {
+            "id": f"space-{index:04d}",
+            "name": f"Filler Space {index:04d} padding padding padding padding",
+            "type": 2,
+        }
+        for index in range(120)
+    ]
+    launcher.spaces.append({"id": "space-auto-target", "name": target_name, "type": 2})
+    rendered = launcher._render_space_list()
+    assert len(rendered) > 4000
+    launcher.space_list_stderr = "warning: telemetry unavailable\n"
+    connector = ai_vision.AiVisionConnector(launcher=launcher)
+    connector._which = lambda name, path=None: "/usr/bin/aiv"
+
+    assert connector.sync(
+        _settings(space_id=""), agent="pi", block_key="web",
+        identity=_identity(home), config_dir=config_dir, label="user1",
+    ) is True
+    assert [c[1:3] for c in _commands(launcher, "space")] == [["space", "list"], ["space", "use"]]
+    assert _commands(launcher, "space")[1][3] == "space-auto-target"
+    assert len(_commands(launcher, "connect")) == 1
+    marker = json.loads(
+        ai_vision._marker_path(config_dir, "pi", "web").read_text(encoding="utf-8")
+    )
+    assert marker["space_id"] == "space-auto-target"
+
+
+def test_truncated_space_list_fails_closed_without_creating_space(
+    tmp_path: Path, caplog
+) -> None:
+    """stdout 超过上限被截断时按失败处理，不把残缺列表当全量结果继续新建空间。"""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="agent_bridge.agent_workspace.ai_vision")
+    home = tmp_path / "home"
+    home.mkdir()
+    config_dir = tmp_path / "pi-config"
+    config_dir.mkdir()
+    launcher = FakeLauncher()
+    launcher.spaces = [
+        {"id": "space-1", "name": "Personal", "type": 1},
+        {"id": "space-auto-target", "name": ai_vision.auto_space_name("user1"), "type": 2},
+    ]
+    launcher.space_list_output_override = launcher._render_space_list()
+    launcher.space_list_stdout_truncated = True
+    connector = ai_vision.AiVisionConnector(launcher=launcher)
+    connector._which = lambda name, path=None: "/usr/bin/aiv"
+
+    assert connector.sync(
+        _settings(space_id=""), agent="pi", block_key="web",
+        identity=_identity(home), config_dir=config_dir, label="user1",
+    ) is False
+    assert not ai_vision._marker_path(config_dir, "pi", "web").exists()
+    assert [c[1:3] for c in _commands(launcher, "space")] == [["space", "list"]]
+    assert not _commands(launcher, "connect")
+    message = next(
+        record.getMessage()
+        for record in caplog.records
+        if "空间列表读取或解析失败" in record.getMessage()
+    )
+    assert "truncated=True" in message
+
+
+def test_run_once_output_limit_marks_truncation_and_logs_without_content(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """超过单路输出上限时保留前缀并显式标记截断；日志不输出大段内容。"""
+    import logging
+
+    from agent_bridge.agent_workspace import launcher as launcher_module
+
+    caplog.set_level(logging.WARNING, logger="agent_bridge.agent_workspace.launcher")
+    monkeypatch.setattr(launcher_module, "MAX_RUN_ONCE_OUTPUT_BYTES", 64)
+    script = (
+        "import sys; "
+        "sys.stdout.write('A' * 200); "
+        "sys.stderr.write('B' * 200)"
+    )
+    result = PopenDshLauncher().run_once(
+        command=[sys.executable, "-c", script],
+        env={"PATH": os.defpath, "HOME": str(tmp_path)},
+        cwd=tmp_path,
+        identity=_identity(tmp_path),
+        timeout_seconds=10,
+    )
+    assert result.returncode == 0
+    assert result.stdout == "A" * 64
+    assert result.stderr == "B" * 64
+    assert result.stdout_truncated is True
+    assert result.stderr_truncated is True
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("一次性命令输出超过上限" in message for message in messages)
+    assert all("A" * 65 not in message and "B" * 65 not in message for message in messages)
+
+    # 边界内不标记截断。
+    exact_script = "import sys; sys.stdout.write('C' * 64)"
+    exact = PopenDshLauncher().run_once(
+        command=[sys.executable, "-c", exact_script],
+        env={"PATH": os.defpath, "HOME": str(tmp_path)},
+        cwd=tmp_path,
+        identity=_identity(tmp_path),
+        timeout_seconds=10,
+    )
+    assert exact.returncode == 0
+    assert exact.stdout == "C" * 64
+    assert exact.stdout_truncated is False
+
+
+def test_run_once_timeout_returns_124_with_partial_output(tmp_path: Path) -> None:
+    """超时维持 exit 124 语义，并保留超时前已读到的部分输出。"""
+    script = "import sys, time; sys.stdout.write('partial-out'); sys.stdout.flush(); time.sleep(5)"
+    started = time.monotonic()
+    result = PopenDshLauncher().run_once(
+        command=[sys.executable, "-c", script],
+        env={"PATH": os.defpath, "HOME": str(tmp_path)},
+        cwd=tmp_path,
+        identity=_identity(tmp_path),
+        timeout_seconds=0.5,
+    )
+    assert time.monotonic() - started < 4
+    assert result.returncode == 124
+    assert "partial-out" in result.stdout
+
+
+def test_space_list_failure_log_is_still_truncated(tmp_path: Path, caplog) -> None:
+    """结构化失败日志仍走 _safe_tail，不把大输出整段写入日志。"""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="agent_bridge.agent_workspace.ai_vision")
+    home = tmp_path / "home"
+    home.mkdir()
+    config_dir = tmp_path / "pi-config"
+    config_dir.mkdir()
+    launcher = FakeLauncher()
+    huge = ("broken output " * 500) + " TAIL-MARKER"
+    launcher.space_list_output_override = huge
+    connector = ai_vision.AiVisionConnector(launcher=launcher)
+    connector._which = lambda name, path=None: "/usr/bin/aiv"
+
+    assert connector.sync(
+        _settings(space_id=""), agent="pi", block_key="web",
+        identity=_identity(home), config_dir=config_dir, label="user1",
+    ) is False
+    message = next(
+        record.getMessage()
+        for record in caplog.records
+        if "空间列表读取或解析失败" in record.getMessage()
+    )
+    assert "TAIL-MARKER" in message
+    assert len(message) < 900
+    assert "broken output " * 100 not in message
