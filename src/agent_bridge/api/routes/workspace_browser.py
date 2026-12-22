@@ -35,16 +35,24 @@ from agent_bridge.server_runtime.server_process import WS_MAX_MESSAGE_BYTES
 logger = logging.getLogger(__name__)
 
 
+def browser_ws_origin_allowed(scope_scheme: str, origin_header: str, host: str | None) -> bool:
+    """WebSocket 同源判断；HTTPS 反代下 uvicorn 代理头会给出 wss scheme。"""
+    origin = urlsplit(origin_header or "")
+    expected_scheme = "https" if scope_scheme in {"https", "wss"} else "http"
+    return bool(host) and origin.scheme == expected_scheme and origin.netloc == host
+
+
 def _error_html(message: str, *, status_code: int = 400) -> HTMLResponse:
     body = (
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"referrer\" content=\"no-referrer\">"
         "<title>远程浏览器</title></head><body style=\"font-family: sans-serif; padding: 2rem;\">"
         f"<h1>无法打开远程浏览器</h1><p>{message}</p></body></html>"
     )
     return HTMLResponse(
         content=body,
         status_code=status_code,
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
     )
 
 
@@ -69,13 +77,15 @@ def _ws_upstream_url(target: str, path: str, query: str) -> str:
     return urlunsplit((scheme, target_parts.netloc, upstream_path, query, ""))
 
 
-def _ws_headers(socket: WebSocket, target: str) -> list[tuple[str, str]]:
+def _ws_headers(socket: WebSocket, target: str, authorization: str = "") -> list[tuple[str, str]]:
     target_parts = urlsplit(target)
     target_origin = f"{target_parts.scheme}://{target_parts.netloc}"
     headers: list[tuple[str, str]] = [
         ("host", target_parts.netloc),
         ("origin", target_origin),
     ]
+    if authorization:
+        headers.append(("authorization", authorization))
     user_agent = socket.headers.get("user-agent")
     if user_agent:
         headers.append(("user-agent", user_agent))
@@ -114,7 +124,7 @@ async def _relay_websocket(socket: WebSocket, upstream, *, service, user_id: str
         # 保持长连接期间刷新空闲时间，并在归属/小组变化时及时断开。
         while True:
             await asyncio.sleep(30)
-            alive = await asyncio.to_thread(service.browser.require_target, user_id)
+            alive = await asyncio.to_thread(service.browser.require_proxy_target, user_id)
             if alive is None:
                 return False
 
@@ -210,6 +220,12 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
 
     @router.get("/agent-browser/bootstrap")
     def browser_bootstrap(ticket: str = Query(min_length=1, max_length=512)) -> Response:
+        # 先校验签发前提再消费一次性票据：配置缺失时不让票据白白作废。
+        if not identity_resolver.config.sso_secret:
+            return _error_html(
+                "Agent Bridge 未配置 SSO 密钥，无法为远程浏览器写入登录态。",
+                status_code=503,
+            )
         entry = service.browser.consume_bootstrap_ticket(ticket)
         if entry is None:
             return _error_html("登录引导票据无效或已过期，请返回 Agent Bridge 重新进入。", status_code=403)
@@ -229,6 +245,7 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
             path="/",
         )
         response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
         logger.info("远程浏览器 SSO 引导完成 user=%s next=%s", entry.get("user_id"), entry.get("next_path"))
         return response
 
@@ -239,9 +256,12 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
     @router.websocket(f"{BROWSER_PROXY_PREFIX}/{{path:path}}")
     async def browser_websocket(socket: WebSocket, path: str) -> None:
         # 与网页终端一致：Cookie 鉴权的 WebSocket 必须校验同源 Origin。
-        origin = urlsplit(socket.headers.get("origin", ""))
-        expected_scheme = "https" if socket.url.scheme == "wss" else "http"
-        if origin.scheme != expected_scheme or origin.netloc != socket.headers.get("host"):
+        # 反向代理终止 TLS 时由 uvicorn --proxy-headers 将 scope.scheme 置为 wss。
+        if not browser_ws_origin_allowed(
+            socket.url.scheme,
+            socket.headers.get("origin", ""),
+            socket.headers.get("host"),
+        ):
             await socket.close(code=1008)
             return
         try:
@@ -251,21 +271,23 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
             await socket.close(code=1008)
             return
         try:
-            target = await asyncio.to_thread(service.browser.require_target, user_id)
+            info = await asyncio.to_thread(service.browser.require_proxy_target, user_id)
         except AgentBridgeError as exc:
             logger.info("远程浏览器代理目标不可用 user=%s 原因=%s", user_id, exc)
             await socket.close(code=4001, reason="远程浏览器不可用")
             return
-        if target is None:
+        if info is None:
             await socket.close(code=4001, reason="远程浏览器未启动或已回收")
             return
+        target = info["target"]
+        authorization = str(info.get("authorization") or "")
         query = socket.scope.get("query_string", b"").decode("latin-1")
         upstream_url = _ws_upstream_url(target, path, query)
         subprotocols = [str(item) for item in socket.scope.get("subprotocols", [])] or None
         try:
             async with connect(
                 upstream_url,
-                additional_headers=_ws_headers(socket, target),
+                additional_headers=_ws_headers(socket, target, authorization),
                 subprotocols=subprotocols,
                 open_timeout=10.0,
                 close_timeout=5.0,

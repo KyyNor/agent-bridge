@@ -185,17 +185,27 @@ docker pull lscr.io/linuxserver/chromium:version-4e17f678
 ```
 
 - 每个业务用户至多一个容器，按需启动、空闲回收（默认 30 分钟）、服务启动清理遗留
-  受管容器、退出时回收；镜像、空闲时长、最大并发容器数、内存/CPU 上限、开关与容器内
-  访问地址都在「系统管理 → Agent 工作台 Runtime → 远程浏览器」配置。
+  受管容器、退出时回收；镜像、空闲时长、最大并发容器数（1–50，与本地端口池一致）、
+  内存/CPU 上限、开关与容器内访问地址都在「系统管理 → Agent 工作台 Runtime → 远程
+  浏览器」配置。
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带
-  `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签。
+  `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签。每次启动生成
+  随机 Selkies Basic Auth 密钥（仅在当前启动期间保存于 0600 状态文件、0600 密钥文件与内存中），启用 `SELKIES_ENABLE_BASIC_AUTH=true` 且只允许目标回环 origin；平台代理在 HTTP
+  与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。容器加入按
+  `$AGENT_BRIDGE_ROOT` 隔离的独立 bridge 网络（`com.docker.network.bridge.enable_icc=false`），
+  禁止容器间直接通信。
 - 容器以所属小组映射 Linux 用户的 `PUID`/`PGID` 运行，挂载该用户的 home 目录（同路径、
   读写）与按业务用户隔离的 `/config` 持久目录
-  `$AGENT_BRIDGE_ROOT/data/browser-profiles/<business-user>/`；停止容器保留 `/config`。
+  `$AGENT_BRIDGE_ROOT/data/browser-profiles/<safe-user-key>/`（安全前缀 + 哈希，防止
+  不同用户 ID 撞目录）；停止容器保留 `/config`。状态文件位于
+  `run/browser-runtimes/<safe-user-key>.json`。
   注意：容器内页面因此可以读写该 Linux 用户 home（按需求设计），且容器本身不是强
-  隔离边界。
+  隔离边界；宿主 root / Docker 管理员仍可读取容器与密钥。
+- 容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问地址、所属小组映射的
+  Linux 用户或工作台目标变化时会先回收旧容器再重建；仅空闲阈值变化不会重建。关闭
+  远程浏览器开关后，已有容器会在下次代理访问或空闲回收扫描时被停止，新会话启动被拒绝。
 - 容器内 Chromium 访问 Agent Bridge 的地址由 `browser_internal_base_url` 配置，留空
   时按服务监听地址推导为 `http://host.docker.internal:<port>`（回环监听自动替换主机名）。
   Linux 宿主机需让服务监听可被容器访问的地址（例如 `server.toml` 的 `host = "0.0.0.0"`
@@ -204,14 +214,25 @@ docker pull lscr.io/linuxserver/chromium:version-4e17f678
   `[identity] sso_secret` 已配置：引导端点用它签发 12 小时 HttpOnly SSO Cookie（容器内
   地址为 HTTPS 时带 `Secure`），浏览器本地访问生产环境仍需 HTTPS 以满足 Selkies 的
   secure context 要求。
-- 容器内的 Chromium 启动 URL 携带一次性、5 分钟有效、仅内存保存的引导票据；引导端点
-  `/agent-browser/bootstrap` 消费票据后写入 SSO Cookie 并 303 跳转到所选工作台前缀。
-  票据不写入持久配置；重新进入同一目标复用容器，切换目标/能力平面或运行实例重启时
-  重建容器并重新引导。
+- 生产环境通过 HTTPS 反向代理暴露 Agent Bridge 时，代理必须保留原始 `Host` 并传递
+  `X-Forwarded-Proto: https`，且 uvicorn 必须信任该代理来源（`server start` 启动的
+  uvicorn 默认开启 `--proxy-headers`，默认仅信任本机回环代理；反向代理在其他地址时
+  应为服务进程设置 `FORWARDED_ALLOW_IPS=<代理 IP>`，并禁止外部客户端直达服务端口伪造
+  转发头）。这样 `/agent-browser/**` 的 HTTP 与 WebSocket 同源校验才能按外部 `https`
+  scheme 通过；否则会出现 HTTPS 页面请求被误判为跨站而返回 403/1008。
+- 容器内的 Chromium 启动 URL 携带一次性、5 分钟有效的引导票据；票据注册表只保存在
+  当前单 uvicorn worker 进程内存，不写入 Agent Bridge 持久配置或状态文件。引导端点
+  `/agent-browser/bootstrap` 先确认 `sso_secret` 已配置再消费票据，写入 SSO Cookie 并
+  303 跳转到所选工作台前缀。票据仍可能出现在容器 `CHROME_CLI` 命令行参数、Chromium
+  持久 History/会话恢复数据以及进程参数中，因此它只是短时一次性票据，不能当作长期
+  凭据；引导与错误响应带 `Referrer-Policy: no-referrer` 且不缓存，访问日志会把
+  `ticket=` 查询值脱敏为 `ticket=***`。重新进入同一目标复用容器，切换目标/能力平面、
+  组映射/组归属变化或影响容器参数的配置变化时重建容器并重新引导。
 - `/agent-browser/**` 的 HTTP 与 WebSocket 均由 Agent Bridge 代理到当前登录用户已登记
   的容器端口，复用现有登录态、同源校验（Origin / Sec-Fetch-Site）与 64 MiB 帧上限；
   平台 Cookie 不透传给容器，Selkies 流使用 WebSocket 模式、不启用 WebRTC。容器端口
-  只绑定回环，不接受客户端指定端口或 URL。
+  只绑定回环，不接受客户端指定端口或 URL。代理不会直接暴露 Selkies 端口；宿主机本地
+  进程访问 127.0.0.1 动态端口仍需随机 Selkies Basic Auth 凭据。
 
 ### Pi Agent
 

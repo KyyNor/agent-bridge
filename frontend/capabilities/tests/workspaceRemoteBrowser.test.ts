@@ -48,7 +48,6 @@ test('直达页在浏览器模式启动会话后跳转 Selkies 页面', () => {
   assert.match(live, /startBrowserSession\(/)
   assert.match(live, /location\.replace\(/)
   assert.match(client, /startBrowserSession:[\s\S]*?\/agent-workspace\/browser\/session/)
-  assert.match(client, /stopBrowserSession:/)
   assert.match(types, /supports_browser\?: boolean/)
   assert.match(types, /browser_unavailable_reason\?: string/)
   assert.match(types, /interface WorkspaceBrowserSession/)

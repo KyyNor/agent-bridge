@@ -24,6 +24,7 @@ from agent_bridge.agent_workspace.browser_service import (
     DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES,
     DEFAULT_BROWSER_MAX_CONTAINERS,
     DEFAULT_BROWSER_MEMORY_MB,
+    MAX_BROWSER_CONTAINERS,
 )
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
@@ -181,8 +182,10 @@ def normalize_browser_max_containers(value: Any) -> int:
         limit = int(value)
     except (TypeError, ValueError) as exc:
         raise ValidationError("远程浏览器最大容器数必须是整数") from exc
-    if isinstance(value, bool) or not 1 <= limit <= 100:
-        raise ValidationError("远程浏览器最大容器数必须在 1-100 之间")
+    if isinstance(value, bool) or not 1 <= limit <= MAX_BROWSER_CONTAINERS:
+        raise ValidationError(
+            f"远程浏览器最大容器数必须在 1-{MAX_BROWSER_CONTAINERS} 之间（与本地端口池一致）"
+        )
     return limit
 
 

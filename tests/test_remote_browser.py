@@ -17,13 +17,18 @@ import respx
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import base64
+
 from agent_bridge.agent_workspace.browser_service import (
     BROWSER_BOOTSTRAP_PATH,
     BROWSER_BOOTSTRAP_TTL_SECONDS,
     BROWSER_PROXY_PREFIX,
     BrowserBootstrapTicketRegistry,
+    _basic_auth_header,
+    _user_path_key,
     sanitize_browser_text,
 )
+from agent_bridge.core.logging import redact_ticket_query
 from agent_bridge.core.domain import BackendUnavailable, ValidationError
 
 
@@ -36,11 +41,16 @@ class FakeDocker:
         self.runs: list[dict] = []
         self.removed: list[str] = []
         self.containers: dict[str, dict] = {}
+        self.networks: dict[str, dict] = {}
         self.next_id = 1
         self.lock = threading.Lock()
         self.run_started = threading.Event()
         self.run_release = threading.Event()
         self.block_run = False
+        self.run_barrier: threading.Barrier | None = None
+        self.inspect_block_ref: str | None = None
+        self.inspect_started = threading.Event()
+        self.inspect_release = threading.Event()
 
     def status(self) -> dict[str, object]:
         if not self.available:
@@ -50,7 +60,13 @@ class FakeDocker:
     def image_exists(self, image: str) -> bool:
         return self.image_present
 
+    def ensure_network(self, name: str, *, labels: dict[str, str] | None = None) -> None:
+        with self.lock:
+            self.networks[name] = {"labels": dict(labels or {})}
+
     def run_detached(self, args: list[str], *, timeout: float = 60.0) -> str:
+        if self.run_barrier is not None:
+            self.run_barrier.wait(timeout=5)
         if self.block_run:
             self.run_started.set()
             assert self.run_release.wait(5), "测试未释放 docker run"
@@ -62,6 +78,9 @@ class FakeDocker:
             return container_id
 
     def inspect_running(self, ref: str) -> bool:
+        if self.inspect_block_ref and ref == self.inspect_block_ref:
+            self.inspect_started.set()
+            assert self.inspect_release.wait(5), "测试未释放 inspect"
         with self.lock:
             for container_id, info in self.containers.items():
                 name = _arg_after(info["args"], "--name")
@@ -147,8 +166,8 @@ def _install_fakes(service, *, home: Path, docker: FakeDocker | None = None) -> 
     fake_docker = docker or FakeDocker()
     service.browser._docker = fake_docker
     service.browser._passwd_lookup = _make_passwd_lookup(home)
-    service.browser._probe_http = lambda port: True
-    service.browser._status_cache = None
+    service.browser._probe_http = lambda port, state=None: True
+    service.browser._clear_availability_cache()
     return fake_docker
 
 
@@ -220,29 +239,45 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     port = int(_arg_after(args, "-p").split(":")[1])
     assert _arg_after(args, "-p") == f"127.0.0.1:{port}:3000"
     assert f"type=bind,src={linux_home},dst={linux_home}" in args
-    profile_dir = wm_paths.data_dir / "browser-profiles" / "user1"
+    profile_dir = service.browser._profile_dir("user1")
     assert profile_dir.is_dir()
     assert f"type=bind,src={profile_dir},dst=/config" in args
     assert "com.agent-bridge.managed=true" in args
     assert "com.agent-bridge.browser=true" in args
+    network_name = _arg_after(args, "--network")
+    assert network_name and network_name.startswith("agent-bridge-browser-net-")
+    assert network_name in docker.networks
     env = {token.split("=", 1)[0]: token.split("=", 1)[1] for token in args if "=" in token and not token.startswith("--")}
     assert env["HARDEN_DESKTOP"] == "true"
     assert env["START_DOCKER"] == "false"
     assert env["SELKIES_MODE"] == "websockets"
-    assert env["SELKIES_ENABLE_BASIC_AUTH"] == "false"
+    # P1: Selkies 必须启用每次启动随机密码的 Basic Auth，密钥只经 0600 文件挂载。
+    assert env["SELKIES_ENABLE_BASIC_AUTH"] == "true"
+    assert env["CUSTOM_USER"] == "agent-bridge"
+    assert env["SELKIES_BASIC_AUTH_PASSWORD_FILE"] == "/run/agent-bridge-selkies-password"
+    assert "PASSWORD" not in env
+    assert env["SELKIES_ALLOWED_ORIGINS"] == f"http://127.0.0.1:{port}"
     assert env["SUBFOLDER"] == BROWSER_PROXY_PREFIX
+    state_path = service.browser._state_path("user1")
+    assert state_path.exists()
+    assert state_path.stat().st_mode & 0o777 == 0o600
+    state = json.loads(state_path.read_text())
+    secret_path = service.browser._secret_path("user1")
+    assert secret_path.exists()
+    assert secret_path.stat().st_mode & 0o777 == 0o600
+    assert secret_path.read_text() == state["selkies_password"]
+    assert f"type=bind,src={secret_path},dst=/run/agent-bridge-selkies-password,readonly" in args
+    assert state["secret_file"] == str(secret_path)
+    assert state["container_id"] == docker.runs[0]["container_id"]
+    assert state["target_key"].startswith("dsh:personal:")
+    assert state["image"] == "lscr.io/linuxserver/chromium:version-4e17f678"
+    assert state["memory_mb"] == 2048 and state["cpus"] == 2.0
     bootstrap_url = env["CHROME_CLI"]
     assert bootstrap_url.startswith("http://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH)
     ticket = parse_qs(urlsplit(bootstrap_url).query)["ticket"][0]
     consumed = service.browser.consume_bootstrap_ticket(ticket)
     assert consumed["user_id"] == "user1"
     assert consumed["next_path"] == "/agent-workspace/"
-    state_path = wm_paths.run_dir / "browser-runtimes" / "user1.json"
-    assert state_path.exists()
-    assert state_path.stat().st_mode & 0o777 == 0o600
-    state = json.loads(state_path.read_text())
-    assert state["container_id"] == docker.runs[0]["container_id"]
-    assert state["target_key"].startswith("dsh:personal:")
 
     # 相同目标复用存量容器，不重复 docker run
     reused = service.browser.ensure_session(
@@ -270,6 +305,13 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert restarted["target_path"] == "/agent-workspace-shared/"
     assert len(docker.runs) == 2
     assert docker.removed
+    assert service.browser._secret_path("user1").exists()
+    # 公开状态/会话响应与管理端列表都不返回 Selkies 密钥
+    assert "selkies_password" not in restarted
+    assert "selkies_password" not in json.dumps(service.browser.status("user1"))
+    runtime_rows = service.browser.list_runtimes("root")
+    assert runtime_rows and "selkies_password" not in runtime_rows[0]
+    assert runtime_rows[0]["selkies_auth_enabled"] is True
 
 
 def test_concurrent_same_user_session_only_starts_one_container(service, linux_home) -> None:
@@ -307,6 +349,141 @@ def test_concurrent_same_user_session_only_starts_one_container(service, linux_h
     assert len(docker.runs) == 1
 
 
+def test_concurrent_different_users_get_distinct_ports(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    docker.run_barrier = threading.Barrier(2)
+    results: dict[str, dict] = {}
+    errors: list[BaseException] = []
+
+    def call(user_id: str) -> None:
+        try:
+            results[user_id] = service.browser.ensure_session(
+                user_id,
+                user_name=user_id,
+                agent="dsh",
+                scope="personal",
+                profile_key=None,
+                target_path="/agent-workspace/",
+            )
+        except BaseException as exc:  # noqa: BLE001 - 测试收集线程异常
+            errors.append(exc)
+
+    threads = [threading.Thread(target=call, args=(uid,)) for uid in ("user1", "user2")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert set(results) == {"user1", "user2"}
+    assert len(docker.runs) == 2
+    state_ports = {
+        service.browser._read_state(uid)["port"] for uid in ("user1", "user2")
+    }
+    assert len(state_ports) == 2
+    assert min(state_ports) >= 48900 and max(state_ports) < 48950
+
+
+def test_slow_inspect_for_one_user_does_not_block_another(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    for uid in ("user1", "user2"):
+        service.browser.ensure_session(
+            uid, user_name=uid, agent="dsh", scope="personal",
+            profile_key=None, target_path="/agent-workspace/",
+        )
+    user1_container = service.browser._read_state("user1")["container_id"]
+    docker.inspect_block_ref = user1_container
+    user1_result: list[str | None] = []
+    user2_result: list[str | None] = []
+
+    def call_user1() -> None:
+        user1_result.append(service.browser.require_target("user1"))
+
+    first = threading.Thread(target=call_user1)
+    first.start()
+    assert docker.inspect_started.wait(5)
+    second = threading.Thread(target=lambda: user2_result.append(service.browser.require_target("user2")))
+    second.start()
+    second.join(timeout=2)
+    try:
+        assert not second.is_alive(), "user1 的慢 inspect 阻塞了 user2 的代理目标解析"
+        assert user2_result and user2_result[0] is not None
+    finally:
+        docker.inspect_release.set()
+        first.join(timeout=5)
+    assert user1_result and user1_result[0] is not None
+
+
+def test_config_change_and_disable_rebuild_or_reject_existing_container(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+
+    # 修改影响容器启动的配置后，再次进入必须重建容器
+    service.dsh_configs.save_runtime_config(
+        "root",
+        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+        idle_timeout_minutes=120,
+        base_url="http://model.internal/v1",
+        available_models=["gpt-x"],
+        browser_internal_base_url="http://host.docker.internal:8765",
+        browser_memory_mb=1024,
+        browser_cpus=1.5,
+    )
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    assert _arg_after(docker.runs[1]["args"], "--memory") == "1024m"
+    assert _arg_after(docker.runs[1]["args"], "--cpus") == "1.5"
+    assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
+
+    # 组级 Linux 用户变化后也必须重建容器
+    service.dsh_configs.save_group_config(
+        "root", group_key="groupa", linux_user="otherlinux", default_model="gpt-x", api_key="sk-secret",
+    )
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 3
+    assert service.browser._read_state("user1")["linux_user"] == "otherlinux"
+
+    # 关闭开关后：已有容器经代理访问时被拒绝并清理，再次会话启动明确失败
+    service.dsh_configs.save_runtime_config(
+        "root",
+        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+        idle_timeout_minutes=120,
+        base_url="http://model.internal/v1",
+        available_models=["gpt-x"],
+        browser_enabled=False,
+    )
+    assert service.browser.require_target("user1") is None
+    assert service.browser._read_state("user1") is None
+    assert not service.browser._secret_path("user1").exists()
+    assert docker.containers[docker.runs[2]["container_id"]]["running"] is False
+    with pytest.raises(ValidationError, match="关闭"):
+        service.browser.ensure_session(
+            "user1", user_name="用户一", agent="dsh", scope="personal",
+            profile_key=None, target_path="/agent-workspace/",
+        )
+
+
+def test_user_path_key_is_injective_and_log_redacts_ticket() -> None:
+    assert _user_path_key("a:b") != _user_path_key("a_b")
+    assert _user_path_key("a:b") == _user_path_key("a:b")
+    assert _basic_auth_header("pw") == "Basic " + base64.b64encode(b"agent-bridge:pw").decode()
+    redacted = redact_ticket_query('/agent-browser/bootstrap?ticket=secret123&x=1 failed')
+    assert "secret123" not in redacted
+    assert "ticket=***" in redacted
+
+
 def test_idle_reaper_stops_expired_container_and_touch_keeps_it(service, linux_home) -> None:
     _configure(service, home=linux_home)
     docker = _install_fakes(service, home=linux_home)
@@ -329,6 +506,7 @@ def test_idle_reaper_stops_expired_container_and_touch_keeps_it(service, linux_h
     ticket = parse_qs(urlsplit(_env_value(docker.runs[0]["args"], "CHROME_CLI")).query)["ticket"][0]
     assert service.browser.stop_idle_expired() == ["user1"]
     assert service.browser._read_state("user1") is None
+    assert not service.browser._secret_path("user1").exists()
     assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
     # 空闲回收同时撤销未消费票据
     assert service.browser.consume_bootstrap_ticket(ticket) is None
@@ -357,7 +535,7 @@ def test_max_containers_limit_and_availability_degradation(service, linux_home) 
     assert len(docker.runs) == 1
 
     service.browser._docker = FakeDocker(available=False)
-    service.browser._status_cache = None
+    service.browser._clear_availability_cache()
     availability = service.browser.availability()
     assert availability["available"] is False
     assert "Docker 不可用" in availability["reason"]
@@ -365,7 +543,7 @@ def test_max_containers_limit_and_availability_degradation(service, linux_home) 
         service.browser.require_available()
 
     service.browser._docker = FakeDocker(image_present=False)
-    service.browser._status_cache = None
+    service.browser._clear_availability_cache()
     availability = service.browser.availability()
     assert availability["available"] is False
     assert "docker pull" in availability["reason"]
@@ -381,7 +559,7 @@ def test_max_containers_limit_and_availability_degradation(service, linux_home) 
         browser_enabled=False,
     )
     service.browser._docker = FakeDocker()
-    service.browser._status_cache = None
+    service.browser._clear_availability_cache()
     availability = service.browser.availability()
     assert availability["available"] is False
     assert "关闭" in availability["reason"]
@@ -418,7 +596,7 @@ def test_recover_and_stop_all_clean_managed_containers(service, linux_home, wm_p
     assert service.browser._all_states() == []
 
 
-def _write_identity_config(paths, *, secret: str = "test-sso-secret-0123456789abcdef") -> None:
+def _write_identity_config(paths, *, secret: str = "test-sso-secret-0123456789abcdef-0123456789") -> None:
     paths.config_dir.mkdir(parents=True, exist_ok=True)
     paths.server_config_path.write_text(
         "host = \"127.0.0.1\"\nport = 8765\nadmins = [\"root\"]\n"
@@ -511,9 +689,10 @@ def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
         )
         assert bootstrap.status_code == 303
         assert bootstrap.headers["location"] == "/agent-workspace/"
+        assert bootstrap.headers["referrer-policy"] == "no-referrer"
         cookie_token = bootstrap.cookies.get("agent_bridge_sso")
         assert cookie_token
-        claims = jwt.decode(cookie_token, "test-sso-secret-0123456789abcdef", algorithms=["HS256"])
+        claims = jwt.decode(cookie_token, "test-sso-secret-0123456789abcdef-0123456789", algorithms=["HS256"])
         assert claims["user_id"] == "user1"
         assert claims["exp"] > time.time()
         # 一次性票据不能再次使用
@@ -528,8 +707,10 @@ def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
         assert status.json()["status"] == "running"
         assert status.json()["available"] is True
 
-        # HTTP 代理：保持 /agent-browser 前缀、剥离平台 Cookie、改写同源
-        port = service.browser._read_state("user1")["port"]
+        # HTTP 代理：保持 /agent-browser 前缀、剥离平台 Cookie、注入 Selkies Basic Auth
+        state = service.browser._read_state("user1")
+        port = state["port"]
+        expected_authorization = _basic_auth_header(state["selkies_password"])
         with respx.mock(assert_all_called=False) as mock:
             upstream = mock.get(f"http://127.0.0.1:{port}/agent-browser/assets/app.js").mock(
                 return_value=httpx.Response(
@@ -548,6 +729,7 @@ def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
             assert sent.headers.get("host") == f"127.0.0.1:{port}"
             assert sent.headers.get("origin") == f"http://127.0.0.1:{port}"
             assert "cookie" not in sent.headers
+            assert sent.headers.get("authorization") == expected_authorization
 
             redirect_upstream = mock.get(
                 f"http://127.0.0.1:{port}/agent-browser/redirect"
@@ -578,10 +760,46 @@ def test_browser_api_session_bootstrap_cookie_and_proxy(browser_app) -> None:
         assert all(not info["running"] for info in docker.containers.values())
 
 
+def test_browser_proxy_accepts_https_origin_behind_tls_reverse_proxy(browser_app) -> None:
+    """HTTPS 反代（uvicorn 信任代理头后 scope.scheme=https）下 HTTPS Origin 应通过，HTTP Origin 拒绝。"""
+    app, service, _docker, _home = browser_app
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = {"X-Agent-Bridge-User": "user1"}
+        created = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "pi", "scope": "personal"},
+        )
+        assert created.status_code == 200, created.text
+        state = service.browser._read_state("user1")
+        port = state["port"]
+        with respx.mock(assert_all_called=False) as mock:
+            upstream = mock.get(f"http://127.0.0.1:{port}/agent-browser/").mock(
+                return_value=httpx.Response(200, text="selkies-https")
+            )
+            ok = client.get(
+                "/agent-browser/", headers={**headers, "Origin": "https://testserver"}
+            )
+            assert ok.status_code == 200, ok.text
+            assert ok.text == "selkies-https"
+            assert upstream.calls.last.request.headers.get("origin") == f"http://127.0.0.1:{port}"
+            rejected = client.get(
+                "/agent-browser/", headers={**headers, "Origin": "http://testserver"}
+            )
+            assert rejected.status_code == 403
+        # TestClient 的 WebSocket 恒用 ws scheme，无法模拟反代后的 wss；直接覆盖 helper。
+        from agent_bridge.api.routes.workspace_browser import browser_ws_origin_allowed
+
+        assert browser_ws_origin_allowed("wss", "https://testserver", "testserver")
+        assert not browser_ws_origin_allowed("wss", "http://testserver", "testserver")
+        assert browser_ws_origin_allowed("ws", "http://testserver", "testserver")
+        assert not browser_ws_origin_allowed("ws", "https://evil.example", "testserver")
+
+
 def test_browser_api_degrades_when_docker_unavailable(browser_app) -> None:
     app, service, _docker, _home = browser_app
     service.browser._docker = FakeDocker(available=False)
-    service.browser._status_cache = None
+    service.browser._clear_availability_cache()
     with TestClient(app) as client:
         headers = {"X-Agent-Bridge-User": "user1"}
         catalog = client.get("/api/v1/agent-workspace/agents", headers=headers)
@@ -602,6 +820,7 @@ def test_browser_api_degrades_when_docker_unavailable(browser_app) -> None:
 class _EchoWebSocketServer:
     def __init__(self) -> None:
         self.port = 0
+        self.headers: dict[str, str] = {}
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -611,6 +830,11 @@ class _EchoWebSocketServer:
 
         async def _run() -> None:
             async def handler(connection) -> None:
+                header_map = getattr(getattr(connection, "request", None), "headers", None)
+                if header_map is not None:
+                    self.headers = {
+                        "authorization": str(header_map.get("authorization", "")),
+                    }
                 async for message in connection:
                     await connection.send(message)
 
@@ -675,6 +899,8 @@ def test_browser_websocket_proxy_relays_large_binary_frames_and_checks_origin(br
                 large = b"x" * (2 * 1024 * 1024)
                 socket.send_bytes(large)
                 assert socket.receive_bytes() == large
+            state = service.browser._read_state("user1")
+            assert server.headers.get("authorization") == _basic_auth_header(state["selkies_password"])
             # 连接期间端口目标保持不变；断开不影响容器状态
             assert service.browser._read_state("user1") is not None
     finally:
@@ -735,7 +961,7 @@ def test_browser_config_api_round_trip_and_validation(browser_app) -> None:
         for invalid in (
             {"browser_image": "-rm"},
             {"browser_idle_timeout_minutes": 0},
-            {"browser_max_containers": 101},
+            {"browser_max_containers": 51},
             {"browser_memory_mb": 128},
             {"browser_cpus": 0},
             {"browser_internal_base_url": "ftp://example.com"},
@@ -754,6 +980,26 @@ def test_browser_config_api_round_trip_and_validation(browser_app) -> None:
                 },
             )
             assert rejected.status_code in {400, 422}, (invalid, rejected.status_code, rejected.text)
+
+
+def test_bootstrap_checks_sso_secret_before_consuming_ticket(wm_paths) -> None:
+    from agent_bridge.api.app import create_app
+
+    _write_identity_config(wm_paths, secret="")
+    app = create_app(wm_paths, {"root"})
+    service = app.state.agent_bridge_service
+    ticket = service.browser.issue_bootstrap_ticket(
+        user_id="user1", user_name="用户一", next_path="/agent-workspace/",
+    )
+    with TestClient(app) as client:
+        response = client.get(
+            f"{BROWSER_BOOTSTRAP_PATH}?ticket={ticket}", follow_redirects=False
+        )
+        assert response.status_code == 503
+        assert response.headers["referrer-policy"] == "no-referrer"
+        assert "SSO 密钥" in response.text
+        # 未配置密钥时票据不应被提前消费（仍在 lifespan 内，stop_all 尚未撤销）
+        assert service.browser.consume_bootstrap_ticket(ticket) is not None
 
 
 def test_sanitize_browser_text_hides_ticket() -> None:

@@ -66,11 +66,13 @@ def _target_origin(target: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _request_overrides(scope: Scope, target: str) -> dict[str, str | None]:
+def _request_overrides(
+    scope: Scope, target: str, authorization: str
+) -> dict[str, str | None]:
     overrides: dict[str, str | None] = {
-        # 容器 Selkies 无内建认证，平台 Cookie/Authorization/身份头不进入容器。
+        # 平台 Cookie/身份头不进入容器；换成本容器随机的 Selkies Basic Auth。
         "cookie": None,
-        "authorization": None,
+        "authorization": authorization or None,
         "x-agent-bridge-user": None,
     }
     origin = _header_value(scope, "origin")
@@ -149,13 +151,17 @@ class AgentBrowserProxyMiddleware:
             await _send_html(send, 403, "拒绝跨站远程浏览器请求".encode("utf-8"))
             return
         try:
-            target = await asyncio.to_thread(self.service.browser.require_target, user_id)
+            info = await asyncio.to_thread(
+                self.service.browser.require_proxy_target, user_id
+            )
         except AgentBridgeError as exc:
             await _send_html(send, exc.status_code, exc.message.encode("utf-8"))
             return
-        if target is None:
+        if info is None:
             await _send_html(send, 409, _UNAVAILABLE_HTML)
             return
+        target = info["target"]
+        authorization = str(info.get("authorization") or "")
         await _proxy_stream_response(
             scope,
             receive,
@@ -168,5 +174,5 @@ class AgentBrowserProxyMiddleware:
             response_header_builder=lambda headers: _response_headers(
                 headers, target=target
             ),
-            request_header_overrides=_request_overrides(scope, target),
+            request_header_overrides=_request_overrides(scope, target, authorization),
         )

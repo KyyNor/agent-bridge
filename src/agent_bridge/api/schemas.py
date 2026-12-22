@@ -81,7 +81,7 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     browser_enabled: bool | None = None
     browser_image: str | None = Field(default=None, max_length=256)
     browser_idle_timeout_minutes: int | None = Field(default=None, ge=1, le=1440)
-    browser_max_containers: int | None = Field(default=None, ge=1, le=100)
+    browser_max_containers: int | None = Field(default=None, ge=1, le=50)
     browser_memory_mb: int | None = Field(default=None, ge=256, le=65536)
     browser_cpus: float | None = Field(default=None, ge=0.1, le=64)
     browser_internal_base_url: str | None = Field(default=None, max_length=2048)

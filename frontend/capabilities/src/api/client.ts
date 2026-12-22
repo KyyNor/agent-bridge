@@ -571,7 +571,6 @@ export const api = {
       scope,
       profile_key: profileKey || null,
     }),
-  stopBrowserSession: () => post<{ user_id: string; stopped: boolean }>('/agent-workspace/browser/stop', {}),
   browseTerminalDirectories: (agent: WorkspaceAgent, path?: string) =>
     get<TerminalDirectoryListing>(`/agent-workspace/terminal/${agent}/directories${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   startTerminal: (agent: WorkspaceAgent, directory: string, profileKey: string | null) =>

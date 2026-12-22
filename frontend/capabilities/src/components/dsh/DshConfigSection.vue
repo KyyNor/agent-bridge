@@ -499,7 +499,7 @@ async function saveGroupConfig() {
               </label>
               <label class="space-y-1 text-xs">
                 <span class="text-sm text-foreground">最大并发容器数</span>
-                <Input v-model.number="runtimeForm.browser_max_containers" type="number" min="1" max="100" class="font-mono text-sm" />
+                <Input v-model.number="runtimeForm.browser_max_containers" type="number" min="1" max="50" class="font-mono text-sm" />
               </label>
               <label class="space-y-1 text-xs">
                 <span class="text-sm text-foreground">单容器内存上限（MB）</span>
