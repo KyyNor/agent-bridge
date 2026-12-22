@@ -1,12 +1,14 @@
 """Orca 工作台 Runtime 服务。
 
 通用进程托管与代理路由由 :class:`WorkspaceRuntimeService` 承担；本模块只
-补充 Orca 特有的两点：
+补充 Orca 特有的几点：
 
 - 启动完成后从运行日志解析 ``--json`` 就绪行里的配对入口（``pairing.url`` /
   ``webClientUrl``），把设备 token 只保存在 0600 状态文件中，供根导航引导页
   在浏览器端改写到站内代理 WebSocket；
-- 提供 :meth:`pairing_entry` 给 adapter 的 ``browser_bootstrap_html`` 使用。
+- 提供 :meth:`pairing_entry` 给 adapter 的 ``browser_bootstrap_html`` 使用；
+- 启动失败时补做能力平面注入恢复（通用 runtime 只在正常停止路径调用
+  ``on_stopped``）。
 """
 
 from __future__ import annotations
@@ -17,12 +19,16 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.agent_runtime.service import DEFAULT_MCP_URL
+from agent_bridge.agent_workspace import orca_injection
 from agent_bridge.agent_workspace.adapters.orca import (
     OrcaPairingUnavailableError,
     OrcaWorkspaceAdapter,
     capture_orca_readiness,
 )
-from agent_bridge.agent_workspace.launcher import PopenDshLauncher
+from agent_bridge.agent_workspace.launcher import (
+    PopenDshLauncher,
+    resolve_linux_identity,
+)
 from agent_bridge.agent_workspace.orca_versions import (
     normalize_orca_command,
     redact_orca_secrets,
@@ -92,14 +98,32 @@ class OrcaRuntimeService(WorkspaceRuntimeService):
                 min_offset = int(log_path.stat().st_size)
         except OSError:
             min_offset = 0
-        state = super()._start_runtime(
-            user_id,
-            group_key,
-            config,
-            workspace=workspace,
-            scope=scope,
-            runtime_key=resolved_key,
-        )
+        try:
+            state = super()._start_runtime(
+                user_id,
+                group_key,
+                config,
+                workspace=workspace,
+                scope=scope,
+                runtime_key=resolved_key,
+            )
+        except Exception:
+            # 启动失败（含就绪超时/进程早退）时通用 runtime 不会调用 on_stopped，
+            # 这里补做能力平面设置与托管文件恢复，避免用户之后启动 Orca 带着旧注入。
+            try:
+                identity = resolve_linux_identity(linux_user, self._passwd_lookup)
+                runtime_owner = linux_user if scope == "shared" else user_id
+                config_dir = self.adapter.config_dir(identity, runtime_owner)
+                orca_injection.restore_orca_capability_injection(
+                    config_dir, uid=identity.uid, gid=identity.gid
+                )
+            except Exception:
+                logger.warning(
+                    "Orca Runtime 启动失败后恢复能力平面注入失败 runtime=%s",
+                    resolved_key,
+                    exc_info=True,
+                )
+            raise
         state_scope = str(state.get("scope") or "personal")
         state_key = str(state.get("user_id") or "")
         expected_port = int(state.get("port") or 0)

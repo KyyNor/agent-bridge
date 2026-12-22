@@ -93,7 +93,6 @@ class PiWorkspaceAdapter:
 
     slug = "pi"
     display_name = "Pi Agent"
-    supports_profile = True
     personal_proxy_prefix = PI_PERSONAL_PROXY_PREFIX
     shared_proxy_prefix = PI_SHARED_PROXY_PREFIX
     mark_env = process_tree.PI_RUNTIME_MARK_ENV

@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import re
+import sqlite3
 import stat
 import sys
 import threading
@@ -220,6 +221,17 @@ def install_fakes(service, home, passwd_lookup, monkeypatch) -> FakeLauncher:
     return launcher
 
 
+
+def _read_orca_settings(config_dir: Path) -> dict:
+    db_path = config_dir / "profiles" / "local-default" / "profile-state.db"
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT payload FROM profile_state_documents WHERE domain = 'settings'"
+        ).fetchone()
+    assert row is not None
+    return json.loads(row[0])
+
+
 # -- adapter 与注册表 --
 
 
@@ -237,7 +249,6 @@ def test_orca_adapter_is_registered_with_isolated_identity() -> None:
     assert adapter.mark_env == ORCA_RUNTIME_MARK_ENV
     assert adapter.probe_path == "/"
     assert adapter.supports_scope("personal") and adapter.supports_scope("shared")
-    assert adapter.supports_profile is False
     assert adapter.needs_proxy_auth() is False
     assert adapter.blocked_paths() == ()
     assert adapter.probe_auth({}) == {}
@@ -271,16 +282,17 @@ def test_orca_authorize_starts_with_isolated_profile_and_captures_pairing(
 
     assert result["status"] == "running"
     assert result["agent"] == "orca"
-    assert result["profile_key"] is None
+    assert result["profile_key"] == "safe"
     assert result["workspace_url"] == "/agent-workspace-orca/"
-    assert service.orca.capabilities.current_for_user("user1") is None
+    capability = service.orca.capabilities.current_for_user("user1")
+    assert capability is not None and capability.profile_key == "safe"
     config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
     assert result["config_dir"] == str(config_dir)
     assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
     state_path = service.orca.paths.run_dir / "orca-runtimes" / "user1.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["config_dir"] == str(config_dir)
-    assert state["profile_key"] is None
+    assert state["profile_key"] == "safe"
     assert state["pairing_url"] == _pairing_url(launcher.starts[0]["port"])
     assert state["auth_secret"] == state["pairing_url"]
     assert state["web_client_url"].endswith("#pairing=" + quote(state["pairing_url"], safe=""))
@@ -295,8 +307,19 @@ def test_orca_authorize_starts_with_isolated_profile_and_captures_pairing(
     assert env["ORCA_USER_DATA"] == str(config_dir)
     assert env["HOME"] == str(home / "groupa")
     assert env[ORCA_RUNTIME_MARK_ENV] == "personal:user1"
+    assert env["AGENT_BRIDGE_ORCA_CAPABILITY"] == capability.token
     # Orca 不注入模型 API Key；组级密钥不得出现在进程环境里
     assert "sk-secret" not in " ".join(f"{key}={value}" for key, value in env.items())
+    # 能力平面注入到 Orca 的 pi/dsh/opencode 启动配置中，token 不写进设置库
+    settings = _read_orca_settings(config_dir)
+    assert settings["agentDefaultEnv"]["pi"]["PI_CODING_AGENT_DIR"].endswith(
+        "/.agent-bridge/capability/pi/agent"
+    )
+    assert settings["agentDefaultEnv"]["opencode"]["OPENCODE_CONFIG"].endswith(
+        "/.agent-bridge/capability/opencode/opencode.json"
+    )
+    assert "--patch" in settings["agentCmdOverrides"]["dsh"]
+    assert capability.token not in json.dumps(settings)
     # 公开状态不暴露配对秘密或进程内部细节
     public = service.orca.runtime_status("user1")
     assert "auth_secret" not in public and "pairing_url" not in public
@@ -313,7 +336,7 @@ def test_orca_shared_scope_ignores_profile_key_and_uses_linux_user_profile(
 
     assert result["status"] == "running"
     assert result["scope"] == "shared"
-    assert result["profile_key"] is None
+    assert result["profile_key"] == "safe"
     assert result["workspace_url"] == "/agent-workspace-orca-shared/"
     config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "groupa"
     assert result["config_dir"] == str(config_dir)
@@ -321,14 +344,16 @@ def test_orca_shared_scope_ignores_profile_key_and_uses_linux_user_profile(
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["user_id"] == "groupa"
     assert state["scope"] == "shared"
-    assert state["profile_key"] is None
-    assert service.orca.capabilities.current_for_user("groupa") is None
+    assert state["profile_key"] == "safe"
+    shared_token = launcher.starts[0]["env"]["AGENT_BRIDGE_ORCA_CAPABILITY"]
+    shared_capability = service.orca.capabilities.require(shared_token)
+    assert shared_capability.profile_key == "safe" and shared_capability.shared_runtime
     assert launcher.starts[0]["env"]["ORCA_USER_DATA_PATH"] == str(config_dir)
     assert launcher.starts[0]["env"][ORCA_RUNTIME_MARK_ENV] == "shared:groupa"
 
-    # 同组成员即使携带无权/不存在的 Profile 也应复用共享实例，不触发 403 或重启
+    # 运行中的共享实例锁定 active profile：成员带其它选择仍复用现实例、不重启
     reused = service.orca.authorize_workspace("user2", profile_key="missing-profile", scope="shared")
-    assert reused["profile_key"] is None
+    assert reused["profile_key"] == "safe"
     assert len(launcher.starts) == 1
 
 
@@ -429,6 +454,10 @@ def test_orca_startup_fails_when_web_client_is_missing(
     with pytest.raises(ValidationError, match="Web 客户端"):
         service.orca.authorize_workspace("user1", profile_key="safe")
     assert launcher.terminated, "缺少 Web 客户端时必须回收已启动的进程"
+    # 启动失败也要恢复能力平面设置并清理托管文件
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
+    assert not (config_dir / ".agent-bridge" / "capability").exists()
+    assert "agentDefaultEnv" not in _read_orca_settings(config_dir)
 
 
 # -- 代理路由与引导页 --
@@ -838,20 +867,55 @@ def test_orca_invalid_saved_command_does_not_block_runtime_config_read(
         service.orca.authorize_workspace("user1", profile_key=None)
 
 
-def test_orca_capability_plane_ignored_without_restart(
+def test_orca_profile_switch_restarts_and_reinjects(
     service, home, passwd_lookup, monkeypatch
 ) -> None:
     configure_runtime(service)
+    service.governance.upsert_profile("user1", "other", "其它平面", "", "active")
     launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
 
     first = service.orca.authorize_workspace("user1", profile_key="safe")
-    assert first["profile_key"] is None
-    # 切换/清空/无权 Profile 都不应再次校验权限或重启 Orca 实例
-    second = service.orca.authorize_workspace("user1", profile_key="missing-profile")
-    assert second["profile_key"] is None
+    assert first["profile_key"] == "safe"
+    first_token = service.orca.capabilities.current_for_user("user1").token
+    assert launcher.starts[0]["env"]["AGENT_BRIDGE_ORCA_CAPABILITY"] == first_token
+    # 相同平面复用实例，不重签也不重启
+    reused = service.orca.authorize_workspace("user1", profile_key="safe")
+    assert reused["profile_key"] == "safe"
+    assert len(launcher.starts) == 1
+
+    # 切换能力平面：旧实例回收，新 token/Profile 重新注入
+    second = service.orca.authorize_workspace("user1", profile_key="other")
+    assert second["profile_key"] == "other"
+    assert len(launcher.starts) == 2
+    assert launcher.starts[0]["pid"] in launcher.terminated
+    second_token = service.orca.capabilities.current_for_user("user1").token
+    assert second_token != first_token
+    assert launcher.starts[1]["env"]["AGENT_BRIDGE_ORCA_CAPABILITY"] == second_token
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
+    pi_mcp = json.loads(
+        (config_dir / ".agent-bridge/capability/pi/agent/mcp.json").read_text(encoding="utf-8")
+    )
+    assert pi_mcp["mcpServers"]["agent-bridge"]["headers"][
+        "X-Agent-Bridge-MetaMCP-Profile"
+    ] == "other"
+    dsh_patch = (config_dir / ".agent-bridge/capability/dsh/agent-bridge-mcp.patch.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "X-Agent-Bridge-MetaMCP-Profile: other" in dsh_patch
+    assert second_token in dsh_patch
+    assert first_token not in dsh_patch
+
+    # 无权 Profile 仍按既有权限规则拒绝，不影响现有实例
+    with pytest.raises(Exception):
+        service.orca.authorize_workspace("user1", profile_key="missing-profile")
+    assert len(launcher.starts) == 2
+
+    # 清空能力平面：回收实例并清理注入文件/恢复设置
     third = service.orca.authorize_workspace("user1", profile_key=None)
     assert third["profile_key"] is None
-    assert len(launcher.starts) == 1
+    assert len(launcher.starts) == 3
+    assert "AGENT_BRIDGE_ORCA_CAPABILITY" not in launcher.starts[2]["env"]
+    assert not (config_dir / ".agent-bridge" / "capability").exists()
     assert service.orca.capabilities.current_for_user("user1") is None
     public = service.orca.runtime_status("user1")
     assert public["profile_key"] is None
@@ -1054,6 +1118,25 @@ def test_orca_lifecycle_stop_and_idle_reap(
     assert reaped == ["user1"]
     assert second_pid in launcher.terminated
     assert not state_path.exists()
+
+
+def test_orca_stop_runtime_restores_injected_settings(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    configure_runtime(service)
+    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+
+    service.orca.authorize_workspace("user1", profile_key="safe")
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
+    assert (config_dir / ".agent-bridge" / "capability" / "state.json").is_file()
+    assert "agentDefaultEnv" in _read_orca_settings(config_dir)
+
+    stopped = service.orca.stop_runtime("user1")
+    assert stopped["stopped"] is True
+    assert not (config_dir / ".agent-bridge" / "capability").exists()
+    assert "agentDefaultEnv" not in _read_orca_settings(config_dir)
+    assert service.orca.capabilities.current_for_user("user1") is None
+    assert launcher.terminated
 
 
 def test_orca_lifecycle_recover_keeps_alive_personal_and_stops_shared(

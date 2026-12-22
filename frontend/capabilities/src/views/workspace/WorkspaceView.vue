@@ -18,7 +18,6 @@ import {
   WORKSPACE_STATUS_LABELS,
   isWorkspaceAlive,
   workspaceAgentLabel,
-  workspaceAgentSupportsProfile,
   workspaceAgentSupportsTerminal,
   workspaceEntryUrl,
   workspaceTitle,
@@ -63,8 +62,6 @@ const agentLabel = computed(() => descriptor.value?.display_name || workspaceAge
 const sharedSupported = computed(() => descriptor.value ? descriptor.value.supports_shared : true)
 const terminalSupported = computed(() =>
   descriptor.value ? descriptor.value.supports_terminal !== false : workspaceAgentSupportsTerminal(agent.value))
-const profileSupported = computed(() =>
-  descriptor.value ? descriptor.value.supports_profile !== false : workspaceAgentSupportsProfile(agent.value))
 const browserSupported = computed(() =>
   descriptor.value ? descriptor.value.supports_browser !== false : false)
 const browserAvailable = computed(() =>
@@ -153,7 +150,6 @@ function fallbackAgents(): WorkspaceAgentDescriptor[] {
     workspace_url: workspaceEntryUrl(item, 'personal'),
     shared_workspace_url: workspaceEntryUrl(item, 'shared'),
     supports_shared: true,
-    supports_profile: workspaceAgentSupportsProfile(item),
     supports_terminal: workspaceAgentSupportsTerminal(item),
     supports_browser: false,
     browser_available: false,
@@ -205,7 +201,7 @@ function openWorkspace() {
   openWorkspaceLive(router, {
     agent: agent.value,
     scope: scope.value,
-    profileKey: profileSupported.value ? selectedProfile.value : '',
+    profileKey: selectedProfile.value,
     mode: mode.value,
   })
 }
@@ -245,7 +241,7 @@ async function stopRuntime() {
             </div>
             <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground empty:hidden">
               <span v-if="runtime?.linux_user">运行身份：<span class="font-mono">{{ runtime.linux_user }}</span>（小组 Linux 用户）</span>
-              <span v-if="profileSupported && runtime?.profile_key">当前能力平面：<span class="font-mono">{{ runtime.profile_key }}</span></span>
+              <span v-if="runtime?.profile_key">当前能力平面：<span class="font-mono">{{ runtime.profile_key }}</span></span>
               <span v-if="runtime?.last_access_at">最近访问：{{ formatLocalDatetime(runtime.last_access_at) }}</span>
               <span v-if="running">空闲 {{ runtime?.idle_minutes ?? 0 }} 分钟（长期未使用会自动回收）</span>
             </div>
@@ -291,11 +287,7 @@ async function stopRuntime() {
             <WorkspaceOptionGrid v-model="scope" name="workspace-scope" :options="scopeOptions" />
           </fieldset>
           <div class="min-w-0">
-            <fieldset v-if="!profileSupported" class="min-w-0">
-              <legend class="mb-2 text-sm font-medium">能力平面</legend>
-              <p class="text-xs text-muted-foreground">{{ agentLabel }} 在工作台内自行管理 MCP，不注入 Agent Bridge 能力平面。</p>
-            </fieldset>
-            <ErrorState v-else-if="profilesError" title="无法加载能力平面" :description="profilesError" compact>
+            <ErrorState v-if="profilesError" title="无法加载能力平面" :description="profilesError" compact>
               <Button variant="outline" size="sm" @click="loadProfiles()">重试</Button>
             </ErrorState>
             <fieldset v-else :disabled="profileLocked">

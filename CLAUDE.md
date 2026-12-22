@@ -249,14 +249,8 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 `dsh/` 是 DSH 专属包：`DshRuntimeService` 现在是通用 runtime + DSH adapter 的薄壳
 （并保留 DSH 首访 token 入口维护）；`injection.py` 负责把模型接入写进 DSH 原生配置；
 `DshBotRuntimeService` 通过类属性替换 adapter 与状态目录复用同一生命周期。
-`/api/v1/agent-workspace/agents` 返回每个 Agent 的 `supports_shared`、
-`supports_profile` 与 `supports_terminal`；dshbot 与 orca 仅 web
-（`supports_terminal=false`），前端据此禁用终端模式。`WorkspaceAgentAdapter.supports_profile`
-声明该后端是否注入 Agent Bridge 能力平面；为 `false`（当前仅 Orca）时通用
-runtime 忽略 `profile_key`：不校验 Profile 权限、不签发 capability、不落盘/展示
-`profile_key`、不因 Profile 变化触发重启，共享模式也不因无关 Profile 权限拒绝
-成员；前端入口页隐藏能力平面选择并说明该 Agent 自行管理 MCP，直达页不显示
-能力平面标签。
+`/api/v1/agent-workspace/agents` 返回每个 Agent 的 `supports_shared` 与
+`supports_terminal`；dshbot 与 orca 仅 web（`supports_terminal=false`），前端据此禁用终端模式。
 
 ### DSH Bots 工作台
 
@@ -325,7 +319,26 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   静态资源 `/assets/**` 与 WebSocket 均经站内代理，浏览器不接触动态端口；所有
   工作台 WebSocket（含前缀路由 `/agent-workspace-orca*/ws`）在入口强制同源 Origin
   校验（缺失或跨域以 1008 关闭）。Orca 仅提供 Web 工作台，不注册
-  `TERMINAL_ADAPTERS`；当前不注入能力平面或模型配置（`supports_profile=false`）。
+  `TERMINAL_ADAPTERS`。
+- **能力平面注入**：Orca 与 DSH/Pi 一样选择/切换 Profile 并签发 capability；
+  `agent_workspace/orca_injection.py` 在 Orca **停止时**合并
+  `<ORCA_USER_DATA_PATH>/profiles/<active>/profile-state.db` 的 `settings` 文档
+  （按 Orca 修订号 + SHA-256 文档哈希写入；首次无库时按 v3 schema 创建并写
+  `.authority` 标记，遗留 `orca-data.json` 则改 JSON），只改并记录三个托管子键：
+  `agentDefaultEnv.pi.PI_CODING_AGENT_DIR`、`agentDefaultEnv.opencode.OPENCODE_CONFIG`
+  与 `agentCmdOverrides.dsh`，其他 harness 设置原样保留。
+  Pi 指向 `<config_dir>/.agent-bridge/capability/pi/agent`（软链镜像用户真实 Pi
+  目录的配置/会话/扩展，写入合并用户 `mcpServers` 的 `mcp.json`）；OpenCode 写入
+  合并用户配置与 `mcp.agent-bridge` 的托管 `opencode.json` 并以 `OPENCODE_CONFIG`
+  追加（不改写 Orca 管理的 `OPENCODE_CONFIG_DIR`/`ORCA_OPENCODE_CONFIG_DIR` 与状态
+  插件覆盖层）；DSH 在托管目录写 0600 `--patch`（同 DSH 能力平面覆盖行），把
+  `--patch <path>` 插入 `agentCmdOverrides.dsh`（无覆盖时用 `dsh-tui --patch <path> .`，
+  简单 `dsh-tui`/`dst`/`dsh` 覆盖保留参数；复杂 shell 或其它入口覆盖保持原值并跳过
+  DSH 注入）。capability token 只经 Orca 进程环境 `AGENT_BRIDGE_ORCA_CAPABILITY`
+  传给子进程（Pi `${...}`、OpenCode `{env:...}` 展开，DSH patch 沿用直写 0600 文件），
+  不写入 Orca 设置库或 Pi/OpenCode 配置。能力平面切换、清空、停止、空闲回收、启动
+  失败与服务重启清理已退出状态时恢复仍等于注入值的原设置并删除托管目录，运行期间
+  用户自行修改的键保留当前值。Orca 的模型接入仍沿用 Orca 自身配置。
   Orca 的配对链接在 runtime 存活期间可重复用于多个浏览器（`orca pair --rotate`
   才会替换未使用 offer，已配对客户端保持访问），共享工作台多成员复用同一静态
   链接；多浏览器同时真实配对尚未端到端验证，列入已知未验证项。

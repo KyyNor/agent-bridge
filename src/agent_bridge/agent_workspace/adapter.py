@@ -80,10 +80,6 @@ class WorkspaceAgentAdapter(Protocol):
     #: ``AttributeError`` 并被吞成 False，使 runtime 永远等不到就绪并被回收，
     #: 因此每个 adapter 都必须显式声明。
     probe_path: str
-    #: 是否支持注入 Agent Bridge 能力平面（Profile MCP）。为 False 时通用 runtime
-    #: 忽略 profile_key：不校验 Profile 权限、不签发 capability、不落盘/展示
-    #: profile_key，也不因 profile 变化触发重启（例如 Orca 自行管理工作台内 MCP）。
-    supports_profile: bool
 
     def supports_scope(self, scope: str) -> bool:
         """该 adapter 是否支持此工作空间范围。"""

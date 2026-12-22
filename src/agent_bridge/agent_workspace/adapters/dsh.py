@@ -83,7 +83,6 @@ class DshWorkspaceAdapter:
     plugin_profile = plugins.PLUGIN_PROFILE
     slug = "dsh"
     display_name = "DeepSeek Harness"
-    supports_profile = True
     personal_proxy_prefix = WORKSPACE_PROXY_PREFIX
     shared_proxy_prefix = WORKSPACE_PROXY_SHARED_PREFIX
     mark_env = process_tree.RUNTIME_MARK_ENV

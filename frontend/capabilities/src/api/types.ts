@@ -1551,8 +1551,6 @@ export interface WorkspaceAgentDescriptor {
   /** 共享范围的浏览器入口前缀（含尾斜杠）。 */
   shared_workspace_url: string
   supports_shared: boolean
-  /** 是否注入 Agent Bridge 能力平面（Profile MCP）；Orca 自行管理 MCP。 */
-  supports_profile?: boolean
   /** 是否提供网页终端（dshbot 仅提供 Web 工作台）。 */
   supports_terminal?: boolean
   /** 是否提供远程浏览器入口（依赖部署机 Docker 与浏览器镜像）。 */

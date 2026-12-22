@@ -6,7 +6,6 @@ import {
   WORKSPACE_AGENTS,
   normalizeWorkspaceAgent,
   workspaceAgentLabel,
-  workspaceAgentSupportsProfile,
   workspaceAgentSupportsTerminal,
   workspaceEntryUrl,
   workspaceTitle,
@@ -31,8 +30,4 @@ test('dshbot and orca are first-class workspace agents with their own entry urls
   assert.equal(workspaceAgentSupportsTerminal('orca'), false)
   assert.equal(workspaceAgentSupportsTerminal('dsh'), true)
   assert.equal(workspaceAgentSupportsTerminal('pi'), true)
-  assert.equal(workspaceAgentSupportsProfile('orca'), false)
-  assert.equal(workspaceAgentSupportsProfile('dsh'), true)
-  assert.equal(workspaceAgentSupportsProfile('pi'), true)
-  assert.equal(workspaceAgentSupportsProfile('dshbot'), true)
 })

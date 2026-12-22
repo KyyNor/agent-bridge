@@ -23,6 +23,10 @@ Web 客户端（``out/renderer`` 里的 ``web-index.html`` 与 ``assets/``），
   由浏览器把配对入口里的 ``endpoint`` 改写为站内代理的 WebSocket 地址
   （``ws(s)://<bridge>/<prefix>/ws``）后再跳转到 ``web-index.html#pairing=...``；
   token 不经过 API 响应，也不进入上游日志之外的持久化状态（仅 0600 状态文件）。
+- **能力平面**：启动前由 :mod:`agent_bridge.agent_workspace.orca_injection`
+  在 Orca 停止时修改其 ``profile-state.db`` / ``orca-data.json`` 设置，把 Profile
+  MCP 注入 Orca 启动的 pi/dsh/opencode；capability 经进程环境
+  ``AGENT_BRIDGE_ORCA_CAPABILITY`` 传给子进程，停止/切换时恢复用户原设置。
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from agent_bridge.agent_workspace import process_tree
+from agent_bridge.agent_workspace import orca_injection
 from agent_bridge.agent_workspace.adapter import WorkspaceLaunchPlan
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
 from agent_bridge.agent_workspace.launcher import LinuxIdentity, ensure_user_config_dir
@@ -302,8 +307,6 @@ class OrcaWorkspaceAdapter:
 
     slug = "orca"
     display_name = "Orca"
-    # Orca 在工作台内自行管理 MCP，不注入 Agent Bridge 能力平面。
-    supports_profile = False
     personal_proxy_prefix = ORCA_PERSONAL_PROXY_PREFIX
     shared_proxy_prefix = ORCA_SHARED_PROXY_PREFIX
     mark_env = process_tree.ORCA_RUNTIME_MARK_ENV
@@ -354,11 +357,29 @@ class OrcaWorkspaceAdapter:
             config_dir,
             mark=process_tree.runtime_mark_value(scope, runtime_key),
         )
+        capability = workspace.capability if workspace is not None else None
+        profile_key = str(workspace.profile_key or "") if workspace is not None else ""
+        if capability is not None and profile_key:
+            orca_injection.apply_orca_capability_injection(
+                config_dir=config_dir,
+                identity=identity,
+                profile_key=profile_key,
+                mcp_url=self.mcp_url,
+                capability_token=capability.token,
+            )
+            # cap 只经 Orca 进程环境传给由其启动的 pi/dsh/opencode，不写进设置库。
+            env[orca_injection.ORCA_CAPABILITY_ENV] = capability.token
+        else:
+            # 未选能力平面或缺少 capability：恢复用户设置并清理上一次注入文件。
+            orca_injection.restore_orca_capability_injection(
+                config_dir, uid=identity.uid, gid=identity.gid
+            )
         logger.info(
-            "Orca 工作台启动准备完成 runtime=%s config_dir=%s command=%s",
+            "Orca 工作台启动准备完成 runtime=%s config_dir=%s command=%s profile=%s",
             runtime_key,
             config_dir,
             command,
+            profile_key or "-",
         )
         return WorkspaceLaunchPlan(
             command=command,
@@ -389,7 +410,19 @@ class OrcaWorkspaceAdapter:
         return None
 
     def on_stopped(self, state: dict[str, Any], *, scope: str, runtime_key: str) -> None:
-        return None
+        config_dir = str(state.get("config_dir") or "").strip()
+        if not config_dir:
+            return
+        try:
+            orca_injection.restore_orca_capability_injection(Path(config_dir))
+        except Exception:
+            logger.warning(
+                "Orca 能力平面注入恢复失败 config_dir=%s scope=%s runtime=%s",
+                config_dir,
+                scope,
+                runtime_key,
+                exc_info=True,
+            )
 
     def on_recovered(self, state: dict[str, Any], *, scope: str, runtime_key: str) -> None:
         return None

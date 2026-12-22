@@ -48,12 +48,9 @@ def test_agents_catalog_lists_all(client) -> None:
     assert agents["orca"]["shared_workspace_url"] == "/agent-workspace-orca-shared/"
     assert agents["orca"]["supports_shared"] is True
     assert agents["orca"]["supports_terminal"] is False
-    assert agents["orca"]["supports_profile"] is False
+    assert all("supports_profile" not in item for item in agents.values())
     assert agents["dsh"]["supports_terminal"] is True
     assert agents["pi"]["supports_terminal"] is True
-    assert agents["dsh"]["supports_profile"] is True
-    assert agents["pi"]["supports_profile"] is True
-    assert agents["dshbot"]["supports_profile"] is True
 
 
 def test_dsh_alias_matches_generic_route(client) -> None:
