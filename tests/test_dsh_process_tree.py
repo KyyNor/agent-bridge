@@ -103,3 +103,40 @@ def test_process_is_zombie_detected_from_stat(tmp_path: Path) -> None:
 
 def test_discard_own_process() -> None:
     assert process_tree.discard_own_process({1, os.getpid(), 2}) == {1, 2}
+
+
+def _write_proc_cmdline(proc: Path, pid: int, argv: list[str]) -> None:
+    entry = proc / str(pid)
+    entry.mkdir(parents=True, exist_ok=True)
+    (entry / "cmdline").write_bytes(b"\x00".join(part.encode("utf-8") for part in argv) + b"\x00")
+
+
+def test_pnpm_processes_for_path_matches_only_scoped_pnpm(tmp_path: Path) -> None:
+    proc = tmp_path / "proc"
+    profile = tmp_path / "home" / ".config" / "agent-bridge" / "dsh-terminal" / "user1" / "profiles" / "tui"
+    other = tmp_path / "home" / ".config" / "agent-bridge" / "dsh-terminal" / "user1" / "profiles" / "web"
+    # 直接引用了本 profile 的 pnpm 进程
+    _write_proc_cmdline(proc, 100, ["/usr/local/bin/pnpm", "--dir", str(profile), "add", "x"])
+    # node 执行的 pnpm.cjs 同样匹配
+    _write_proc_cmdline(proc, 101, ["node", "/usr/lib/node_modules/pnpm/bin/pnpm.cjs", "--dir", str(profile)])
+    # 其他 profile（前缀相近 /profiles/tui2、profiles/web）不得误中
+    _write_proc_cmdline(proc, 102, ["pnpm", "--dir", str(profile) + "2"])
+    _write_proc_cmdline(proc, 103, ["pnpm", "--dir", str(other)])
+    # 引用本 profile 但不是 pnpm（例如 dsh 进程）不得误中
+    _write_proc_cmdline(proc, 104, ["node", "/usr/local/bin/dsh", "--profile", "tui", str(profile)])
+    # 自身进程即使匹配也排除
+    _write_proc_cmdline(proc, os.getpid(), ["pnpm", "--dir", str(profile)])
+
+    matched = process_tree.pnpm_processes_for_path(
+        profile, uid=os.getuid(), proc_root=proc
+    )
+    assert matched == {100, 101}
+    # uid 不匹配时不清理
+    assert (
+        process_tree.pnpm_processes_for_path(
+            profile, uid=os.getuid() + 1, proc_root=proc
+        )
+        == set()
+    )
+    # 没有 /proc 时退回 ps 或空集，不抛错
+    assert process_tree.pnpm_processes_for_path(profile, proc_root=proc) == {100, 101}

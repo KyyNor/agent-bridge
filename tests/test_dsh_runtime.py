@@ -807,18 +807,25 @@ def test_packaged_plugin_list_is_pinned() -> None:
         assert version[0].isdigit(), f"插件版本未钉住（浮动 tag 或范围）：{spec}"
 
 
-def _seed_profile(config_dir: Path, *, allow_builds: dict[str, bool] | None = None) -> Path:
+def _seed_profile(
+    config_dir: Path,
+    *,
+    allow_builds: dict[str, bool] | None = None,
+    profile: str = "web",
+) -> Path:
     """模拟 dsh 已初始化的 profile（package.json + pnpm-workspace.yaml）。"""
-    profile = config_dir / "profiles" / "web"
-    profile.mkdir(parents=True, exist_ok=True)
-    (profile / "package.json").write_text('{"name":"dsh-profile-web","private":true}', encoding="utf-8")
+    profile_dir = config_dir / "profiles" / profile
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    (profile_dir / "package.json").write_text(
+        f'{{"name":"dsh-profile-{profile}","private":true}}', encoding="utf-8"
+    )
     payload = "packages:\n  - .\n\nnodeLinker: hoisted\n"
     if allow_builds is not None:
         payload += "\nallowBuilds:\n" + "".join(
             f"  {name}: {'true' if flag else 'false'}\n" for name, flag in allow_builds.items()
         )
-    (profile / "pnpm-workspace.yaml").write_text(payload, encoding="utf-8")
-    return profile
+    (profile_dir / "pnpm-workspace.yaml").write_text(payload, encoding="utf-8")
+    return profile_dir
 
 
 def test_ensure_build_blocks_writes_deny_and_is_idempotent(tmp_path) -> None:
@@ -831,12 +838,19 @@ def test_ensure_build_blocks_writes_deny_and_is_idempotent(tmp_path) -> None:
     # 早期版本写入的放行条目必须被清掉，避免放行/拒绝并存
     payload = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     payload["onlyBuiltDependencies"] = ["node-pty", "esbuild"]
+    payload["minimumReleaseAge"] = 1440
+    payload["minimumReleaseAgeExclude"] = ["user-pkg@1.0.0"]
+    payload["shamefullyHoist"] = True
     yaml_path.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     assert plugins.ensure_build_blocks(profile) is True
     saved = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     assert saved["allowBuilds"] == {"some-pkg": True, "node-pty": False}
     assert saved["onlyBuiltDependencies"] == ["esbuild"]
+    assert saved["minimumReleaseAge"] == 0
+    # 用户已有键原样保留
+    assert saved["minimumReleaseAgeExclude"] == ["user-pkg@1.0.0"]
+    assert saved["shamefullyHoist"] is True
     assert saved["packages"] == ["."] and saved["nodeLinker"] == "hoisted"
 
     assert plugins.ensure_build_blocks(profile) is False
@@ -874,6 +888,7 @@ def test_install_plugins_records_marker_and_retries_failures(
     # 原生依赖已在安装前显式声明不构建（避免构建失败拖垮整份名单）
     blocked = yaml.safe_load((profile / "pnpm-workspace.yaml").read_text(encoding="utf-8"))
     assert blocked["allowBuilds"] == {"node-pty": False}
+    assert blocked["minimumReleaseAge"] == 0
     marker = config_dir / "agent-bridge-plugins.txt"
     assert plugins.read_installed_specs(config_dir) == ["dsh-context"]
     assert oct(marker.stat().st_mode & 0o777) == "0o600"
@@ -941,6 +956,397 @@ def test_install_plugins_writes_build_blocks_without_commands(
         (config_dir / "profiles" / "web" / "pnpm-workspace.yaml").read_text(encoding="utf-8")
     )
     assert blocked["allowBuilds"] == {"node-pty": False}
+
+
+def test_install_plugins_recovers_from_eexist_by_cleaning_managed_profile(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    """旧 profile 升级报 pnpm EEXIST：限定清理后重试一次并重装完整名单。"""
+    import agent_bridge.agent_workspace.process_tree as ws_process_tree
+    from agent_bridge.dsh import plugins
+    from agent_bridge.dsh.launcher import resolve_linux_identity
+
+    launcher = install_fake_launcher(service, home, passwd_lookup)
+    identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
+    config_dir = home / "groupa" / ".config" / "dsh" / "user1"
+    config_dir.mkdir(parents=True)
+    profile = _seed_profile(config_dir)
+    old_package = profile / "node_modules" / "@deepseek-harness-tui" / "dsh-tui"
+    old_package.mkdir(parents=True)
+    (old_package / "package.json").write_text(
+        '{"name":"@deepseek-harness-tui/dsh-tui","version":"0.16.1"}', encoding="utf-8"
+    )
+    (profile / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    (profile / "user-settings.json").write_text('{"user":true}', encoding="utf-8")
+    (config_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    plugins.write_installed_specs(
+        config_dir,
+        [
+            "@deepseek-harness-tui/dsh-tui@0.16.1",
+            "@vectorize-io/hindsight-coding-agents@0.8.7",
+        ],
+    )
+    specs = [
+        "@deepseek-harness-tui/dsh-tui@0.21.3",
+        "@vectorize-io/hindsight-coding-agents@0.8.7",
+    ]
+    calls: list[str] = []
+    cleanup_seen: list[dict[str, bool]] = []
+
+    def handler(command: list[str]) -> tuple[int, str]:
+        spec = command[-1]
+        calls.append(spec)
+        cleanup_seen.append(
+            {
+                "node_modules": (profile / "node_modules").exists(),
+                "lock": (profile / "pnpm-lock.yaml").exists(),
+            }
+        )
+        if len(calls) == 1:
+            return 1, (
+                "ERR_PNPM_EEXIST: rename .../dsh-tui/node_modules -> "
+                ".../dsh-tui_tmp_.../node_modules"
+            )
+        return 0, "ok"
+
+    launcher.once_handler = handler
+    monkeypatch.setattr(ws_process_tree, "pnpm_processes_for_path", lambda *a, **k: set())
+    failures = service.dsh._install_plugins(
+        "user1", identity=identity, config_dir=config_dir, dsh_binary="dsh", specs=specs
+    )
+
+    assert calls == [specs[0], specs[0], specs[1]]
+    assert cleanup_seen[0] == {"node_modules": True, "lock": True}
+    assert cleanup_seen[1] == {"node_modules": False, "lock": False}
+    assert cleanup_seen[2] == {"node_modules": False, "lock": False}
+    assert plugins.read_installed_specs(config_dir) == specs
+    assert {failure.kind for failure in failures} == {"eexist"}
+    # 受管清单外文件、package.json 与用户配置保留
+    assert (profile / "package.json").exists()
+    assert (profile / "user-settings.json").read_text(encoding="utf-8") == '{"user":true}'
+    assert (config_dir / "keep.txt").exists()
+    # 清理重装后写入成功指纹与 minimumReleaseAge 策略
+    assert plugins.plugin_state_path(config_dir).exists()
+    policy = yaml.safe_load((profile / "pnpm-workspace.yaml").read_text(encoding="utf-8"))
+    assert policy["allowBuilds"] == {"node-pty": False}
+    assert policy["minimumReleaseAge"] == 0
+
+
+def test_install_plugins_eexist_retry_is_bounded(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    """EEXIST 只清理并重试一次，持续失败不无限循环、不写成功指纹。"""
+    import agent_bridge.agent_workspace.process_tree as ws_process_tree
+    from agent_bridge.dsh import plugins
+    from agent_bridge.dsh.launcher import resolve_linux_identity
+
+    launcher = install_fake_launcher(service, home, passwd_lookup)
+    identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
+    config_dir = home / "groupa" / ".config" / "dsh" / "user1"
+    config_dir.mkdir(parents=True)
+    profile = _seed_profile(config_dir)
+    (profile / "node_modules").mkdir()
+    launcher.once_handler = lambda command: (1, "ERR_PNPM_EEXIST: rename failed")
+    monkeypatch.setattr(ws_process_tree, "pnpm_processes_for_path", lambda *a, **k: set())
+
+    failures = service.dsh._install_plugins(
+        "user1",
+        identity=identity,
+        config_dir=config_dir,
+        dsh_binary="dsh",
+        specs=["dsh-context@1.0.0"],
+    )
+    assert len(launcher.once_calls) == 2
+    assert [failure.kind for failure in failures] == ["eexist", "eexist"]
+    assert plugins.read_installed_specs(config_dir) == []
+    assert not plugins.plugin_state_path(config_dir).exists()
+    assert not (profile / "node_modules").exists()
+
+
+def test_install_plugins_generic_failure_preserves_profile_dependencies(
+    service, home, passwd_lookup
+) -> None:
+    """非可恢复失败（如内网源 404/500）不得清理已有依赖。"""
+    from agent_bridge.dsh.launcher import resolve_linux_identity
+
+    launcher = install_fake_launcher(service, home, passwd_lookup)
+    identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
+    config_dir = home / "groupa" / ".config" / "dsh" / "user1"
+    config_dir.mkdir(parents=True)
+    profile = _seed_profile(config_dir)
+    (profile / "node_modules").mkdir()
+    (profile / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    launcher.once_handler = lambda command: (1, "ERR_PNPM_FETCH_404 package not found")
+
+    failures = service.dsh._install_plugins(
+        "user1",
+        identity=identity,
+        config_dir=config_dir,
+        dsh_binary="dsh",
+        specs=["dsh-context@1.0.0"],
+    )
+    assert len(launcher.once_calls) == 1
+    assert [failure.kind for failure in failures] == ["generic"]
+    assert (profile / "node_modules").exists()
+    assert (profile / "pnpm-lock.yaml").exists()
+
+
+def test_install_plugins_stale_lock_cleans_scoped_profile_before_commands(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    """遗留安装锁：只清理受管 profile 与引用该 profile 的 pnpm 进程。"""
+    import agent_bridge.agent_workspace.process_tree as ws_process_tree
+    from agent_bridge.dsh import plugins
+    from agent_bridge.dsh.launcher import resolve_linux_identity
+
+    launcher = install_fake_launcher(service, home, passwd_lookup)
+    identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
+    config_dir = home / "groupa" / ".config" / "dsh" / "user1"
+    config_dir.mkdir(parents=True)
+    profile = _seed_profile(config_dir)
+    (profile / "node_modules").mkdir()
+    (profile / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    home_lock = config_dir / ".plugin-manager" / "run.json"
+    home_lock.parent.mkdir()
+    home_lock.write_text('{"pid": 424242}', encoding="utf-8")
+    profile_lock = profile / ".plugin-manager" / "run.json"
+    profile_lock.parent.mkdir()
+    profile_lock.write_text('{"pid": 424242}', encoding="utf-8")
+    (profile / "user-settings.json").write_text("{}", encoding="utf-8")
+
+    calls: list[tuple[Path, int | None]] = []
+
+    def fake_processes(path, *, uid=None, **kwargs):
+        calls.append((Path(path), uid))
+        return {424242}
+
+    terminated: list[list[int]] = []
+    adapter = service.dsh.adapter
+    monkeypatch.setattr(ws_process_tree, "pnpm_processes_for_path", fake_processes)
+    monkeypatch.setattr(
+        adapter,
+        "_terminate_plugin_processes",
+        lambda pids: terminated.append(sorted(pids)) or set(),
+    )
+    failures = service.dsh._install_plugins(
+        "user1",
+        identity=identity,
+        config_dir=config_dir,
+        dsh_binary="dsh",
+        specs=["dsh-context"],
+    )
+
+    assert failures == []
+    assert calls == [(profile, identity.uid)]
+    assert terminated == [[424242]]
+    assert not home_lock.exists() and not profile_lock.exists()
+    assert not (profile / "node_modules").exists()
+    assert not (profile / "pnpm-lock.yaml").exists()
+    assert (profile / "user-settings.json").exists()
+    assert [call["command"][-1] for call in launcher.once_calls] == ["dsh-context"]
+    assert plugins.read_installed_specs(config_dir) == ["dsh-context"]
+
+
+def test_install_plugins_stale_lock_keeps_files_when_process_survives(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    """残留 pnpm 进程无法清理时不得删除锁/依赖，仅记录并保留下次重试。"""
+    import agent_bridge.agent_workspace.process_tree as ws_process_tree
+    from agent_bridge.dsh.launcher import resolve_linux_identity
+
+    launcher = install_fake_launcher(service, home, passwd_lookup)
+    identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
+    config_dir = home / "groupa" / ".config" / "dsh" / "user1"
+    config_dir.mkdir(parents=True)
+    profile = _seed_profile(config_dir)
+    (profile / "node_modules").mkdir()
+    lock = config_dir / ".plugin-manager" / "run.json"
+    lock.parent.mkdir()
+    lock.write_text('{"pid": 424242}', encoding="utf-8")
+    launcher.once_handler = lambda command: (1, "install lock busy")
+
+    monkeypatch.setattr(ws_process_tree, "pnpm_processes_for_path", lambda *a, **k: {424242})
+    monkeypatch.setattr(
+        service.dsh.adapter,
+        "_terminate_plugin_processes",
+        lambda pids: {424242},
+    )
+    service.dsh._install_plugins(
+        "user1",
+        identity=identity,
+        config_dir=config_dir,
+        dsh_binary="dsh",
+        specs=["dsh-context"],
+    )
+    assert lock.exists()
+    assert (profile / "node_modules").exists()
+
+
+def test_tui_plugin_failure_reports_version_mismatch_and_eexist(
+    service, home, passwd_lookup, monkeypatch, tmp_path
+) -> None:
+    """TUI 安装失败提示包含旧版本不兼容与 EEXIST 诊断，且不触碰 Web profile。"""
+    import agent_bridge.agent_workspace.process_tree as ws_process_tree
+    from agent_bridge.agent_workspace.terminal_adapter import DshTerminalAdapter, TUI_PLUGIN_LIST
+    from agent_bridge.core.domain import ValidationError
+    from agent_bridge.dsh import plugins
+    from agent_bridge.dsh.launcher import resolve_linux_identity
+
+    configure_runtime(service)
+    service.dsh._passwd_lookup = passwd_lookup
+    identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "dsh-terminal" / "user1"
+    profile = config_dir / "profiles" / "tui"
+    profile.mkdir(parents=True)
+    (profile / "package.json").write_text('{"name":"dsh-profile-tui"}', encoding="utf-8")
+    (profile / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - .\n\nnodeLinker: hoisted\n", encoding="utf-8"
+    )
+    old_package = profile / "node_modules" / "@deepseek-harness-tui" / "dsh-tui"
+    old_package.mkdir(parents=True)
+    (old_package / "package.json").write_text(
+        '{"name":"@deepseek-harness-tui/dsh-tui","version":"0.16.1"}', encoding="utf-8"
+    )
+    launcher = FakeLauncher()
+    launcher.once_handler = lambda command: (
+        1,
+        "ERR_PNPM_EEXIST: rename .../dsh-tui/node_modules -> .../dsh-tui_tmp_.../node_modules",
+    )
+    adapter = DshTerminalAdapter(
+        configs=service.dsh_configs, launcher=launcher, mcp_url="http://127.0.0.1:8080/mcp"
+    )
+    monkeypatch.setattr(ws_process_tree, "pnpm_processes_for_path", lambda *a, **k: set())
+    specs = plugins.parse_plugin_list(TUI_PLUGIN_LIST.read_text(encoding="utf-8"))
+
+    with pytest.raises(ValidationError) as error:
+        adapter.build_launch_plan(
+            identity=identity,
+            runtime_owner="user1",
+            scope="personal",
+            runtime_key="user1",
+            port=48601,
+            workspace=None,
+            model_binding=service.dsh_configs.model_binding_for("groupa"),
+            log_path=tmp_path/"tui.log",
+        )
+    message = str(error.value)
+    assert "DSH TUI 插件未安装完成" in message
+    assert "0.16.1" in message and "0.21.3" in message
+    assert "skipping profile bundle" in message
+    assert "ERR_PNPM_EEXIST" in message
+    assert all(call["command"][:4] == ["dsh", "plugin", "--profile", "tui"] for call in launcher.once_calls)
+    # 只在 TUI profile 写入 pnpm 策略，不触碰 Web profile/DHS_HOME
+    tui_policy = yaml.safe_load((profile / "pnpm-workspace.yaml").read_text(encoding="utf-8"))
+    assert tui_policy["minimumReleaseAge"] == 0
+    assert not (config_dir / "profiles" / "web").exists()
+    assert not (home / "groupa" / ".config" / "dsh").exists()
+
+
+def test_tui_marker_mismatch_reports_installed_version(
+    service, home, passwd_lookup, tmp_path
+) -> None:
+    """标记齐全但实际包仍是旧版本时，启动直接给出明确版本不匹配提示。"""
+    from agent_bridge.agent_workspace.terminal_adapter import DshTerminalAdapter, TUI_PLUGIN_LIST
+    from agent_bridge.core.domain import ValidationError
+    from agent_bridge.dsh import plugins
+    from agent_bridge.dsh.launcher import resolve_linux_identity
+
+    configure_runtime(service)
+    service.dsh._passwd_lookup = passwd_lookup
+    identity = resolve_linux_identity("groupa", service.dsh._passwd_lookup)
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "dsh-terminal" / "user1"
+    profile = config_dir / "profiles" / "tui"
+    profile.mkdir(parents=True)
+    (profile / "package.json").write_text('{"name":"dsh-profile-tui"}', encoding="utf-8")
+    (profile / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - .\n\nnodeLinker: hoisted\n", encoding="utf-8"
+    )
+    specs = plugins.parse_plugin_list(TUI_PLUGIN_LIST.read_text(encoding="utf-8"))
+    plugins.write_installed_specs(config_dir, specs)
+    plugins.write_plugin_state(
+        config_dir,
+        fingerprint=plugins.compute_plugin_fingerprint(specs),
+        specs=specs,
+    )
+    old_package = profile / "node_modules" / "@deepseek-harness-tui" / "dsh-tui"
+    old_package.mkdir(parents=True)
+    (old_package / "package.json").write_text(
+        '{"name":"@deepseek-harness-tui/dsh-tui","version":"0.16.1"}', encoding="utf-8"
+    )
+    launcher = FakeLauncher()
+    adapter = DshTerminalAdapter(
+        configs=service.dsh_configs, launcher=launcher, mcp_url="http://127.0.0.1:8080/mcp"
+    )
+
+    with pytest.raises(ValidationError) as error:
+        adapter.build_launch_plan(
+            identity=identity,
+            runtime_owner="user1",
+            scope="personal",
+            runtime_key="user1",
+            port=48602,
+            workspace=None,
+            model_binding=service.dsh_configs.model_binding_for("groupa"),
+            log_path=tmp_path/"tui.log",
+        )
+    message = str(error.value)
+    assert "DSH TUI 插件版本不匹配" in message
+    assert "0.16.1" in message and "0.21.3" in message
+    assert "skipping profile bundle" in message
+    assert launcher.once_calls == []
+
+
+def test_web_tui_dshbot_managed_profiles_are_isolated(service, home) -> None:
+    """Web / TUI / DSH Bots 的受管 profile 目录与 pnpm 策略互相隔离。"""
+    from agent_bridge.agent_workspace.adapters.dsh import DshWorkspaceAdapter
+    from agent_bridge.agent_workspace.adapters.dshbot import DshBotWorkspaceAdapter
+    from agent_bridge.agent_workspace.launcher import LinuxIdentity
+    from agent_bridge.agent_workspace.terminal_adapter import DshTerminalAdapter
+    from agent_bridge.dsh import plugins
+
+    identity = LinuxIdentity(user="groupa", uid=os.getuid(), gid=os.getgid(), home=home)
+    entries = [
+        (
+            DshWorkspaceAdapter(
+                configs=service.dsh_configs, mcp_url="http://127.0.0.1:8080/mcp"
+            ),
+            "web",
+            "web-user-key",
+        ),
+        (
+            DshTerminalAdapter(
+                configs=service.dsh_configs, mcp_url="http://127.0.0.1:8080/mcp"
+            ),
+            "tui",
+            "tui-user-key",
+        ),
+        (
+            DshBotWorkspaceAdapter(
+                configs=service.dsh_configs, mcp_url="http://127.0.0.1:8080/mcp"
+            ),
+            "web",
+            "dshbot-user-key",
+        ),
+    ]
+    config_dirs = [adapter.config_dir(identity, "user1") for adapter, _, _ in entries]
+    assert config_dirs == [
+        home / ".config" / "dsh" / "user1",
+        home / ".config" / "agent-bridge" / "dsh-terminal" / "user1",
+        home / ".config" / "dshbot" / "user1",
+    ]
+    for (adapter, profile, user_key), config_dir in zip(entries, config_dirs):
+        profile_dir = plugins.profile_dir_for(config_dir, profile)
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "pnpm-workspace.yaml").write_text(
+            f"packages:\n  - .\nuserKey: {user_key}\n", encoding="utf-8"
+        )
+    for (adapter, profile, user_key), config_dir in zip(entries, config_dirs):
+        profile_dir = plugins.profile_dir_for(config_dir, profile)
+        assert plugins.ensure_build_blocks(profile_dir) is True
+        saved = yaml.safe_load((profile_dir / "pnpm-workspace.yaml").read_text(encoding="utf-8"))
+        assert saved["minimumReleaseAge"] == 0
+        assert saved["allowBuilds"] == {"node-pty": False}
+        assert saved["userKey"] == user_key
 
 
 # -- 空闲回收默认值与插件依赖指纹（issue #14） --
