@@ -116,6 +116,18 @@ BROWSER_NETWORK_PREFIX = "agent-bridge-browser-net"
 # Selkies 容器内 Basic Auth 固定用户名；密码每次启动随机生成。
 SELKIES_AUTH_USER = "agent-bridge"
 SELKIES_AUTH_PASSWORD_FILE = "/run/agent-bridge-selkies-password"
+# 容器内 Chromium 由镜像的 LinuxServer wrapper 启动（Wayland 会话 + /config profile）。
+# 复用同一容器切换目标时以同一 uid/gid 与显示环境再次调用该 wrapper，由 Chromium
+# 单实例 IPC 在现有进程内打开新的引导 URL，不重启容器或 Chromium 主进程。
+BROWSER_CHROMIUM_WRAPPER = "/usr/bin/wrapped-chromium"
+BROWSER_CONTAINER_HOME = "/config"
+BROWSER_CONTAINER_DISPLAY = ":0"
+BROWSER_CONTAINER_WAYLAND_DISPLAY = "wayland-0"
+BROWSER_CONTAINER_XDG_RUNTIME_DIR = "/config/.XDG"
+BROWSER_CONTAINER_XAUTHORITY = "/config/.XDG/Xauthority"
+BROWSER_EXEC_TIMEOUT_SECONDS = 15.0
+# 等待并发 stop_user_session 完成的上限，避免在停止窗口内复用或重建容器。
+BROWSER_STOP_WAIT_SECONDS = 45.0
 
 # 引导票据只允许跳转到工作台代理前缀，避免变成开放重定向。
 ALLOWED_NEXT_PREFIXES = (
@@ -541,6 +553,59 @@ class DockerCliBrowserRuntime:
             f"创建远程浏览器隔离网络失败：{sanitize_browser_text(message, max_chars=400)}"
         )
 
+    def open_url(
+        self,
+        ref: str,
+        url: str,
+        *,
+        uid: int,
+        gid: int,
+        chrome_spki: str | None = None,
+    ) -> bool:
+        """在容器内以目标 Linux 用户身份用同一 profile/显示环境打开 URL。
+
+        调用镜像自带的 ``wrapped-chromium``：Chromium 已运行时由单实例 IPC 在现有
+        进程内打开新标签（不产生第二个主进程），未运行时 wrapper 会清理陈旧
+        Singleton 锁并启动 Chromium（同时带上启动抑制参数与 https 证书 SPKI 放行）。
+        命令以 detached exec 执行，避免未运行时阻塞调用方；失败只记录已脱敏日志并
+        返回 ``False``，由调用方决定重建容器。
+        """
+        extra_args = BROWSER_CHROMIUM_STARTUP_FLAGS.split()
+        if chrome_spki:
+            extra_args.append(f"{CHROME_SPKI_FLAG}={chrome_spki}")
+        args = [
+            "exec", "-d",
+            "-u", f"{uid}:{gid}",
+            "-e", f"HOME={BROWSER_CONTAINER_HOME}",
+            "-e", f"DISPLAY={BROWSER_CONTAINER_DISPLAY}",
+            "-e", f"WAYLAND_DISPLAY={BROWSER_CONTAINER_WAYLAND_DISPLAY}",
+            "-e", f"XDG_RUNTIME_DIR={BROWSER_CONTAINER_XDG_RUNTIME_DIR}",
+            "-e", f"XAUTHORITY={BROWSER_CONTAINER_XAUTHORITY}",
+            "-e", "PIXELFLUX_WAYLAND=true",
+            ref,
+            BROWSER_CHROMIUM_WRAPPER,
+            *extra_args,
+            url,
+        ]
+        try:
+            result = self._run(args, timeout=BROWSER_EXEC_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning(
+                "远程浏览器容器内打开新目标失败 ref=%s 原因=%s",
+                ref,
+                sanitize_browser_text(str(exc), max_chars=300),
+            )
+            return False
+        if result.returncode:
+            message = (result.stderr or result.stdout or "").strip()
+            logger.warning(
+                "远程浏览器容器内打开新目标失败 ref=%s 输出=%s",
+                ref,
+                sanitize_browser_text(message, max_chars=300),
+            )
+            return False
+        return True
+
     def run_detached(self, args: list[str], *, timeout: float = 60.0) -> str:
         cli = self._cli_name()
         try:
@@ -832,45 +897,81 @@ class BrowserContainerService:
         config_digest = self._config_digest(config, internal_base, chrome_spki)
 
         user_lock = self._user_lock(normalized_user)
-        with user_lock:
-            state = self._read_state(normalized_user)
-            if self._is_reusable(
-                state,
-                target_key=target_key,
-                group_key=group_key,
-                linux_user=linux_user,
-                config_digest=config_digest,
-            ):
+        stop_deadline = time.monotonic() + BROWSER_STOP_WAIT_SECONDS
+        while True:
+            if not self._wait_for_stop_completion(normalized_user, deadline=stop_deadline):
+                raise BackendUnavailable("远程浏览器正在停止，请稍后重试")
+            with user_lock:
                 with self._lock:
-                    self._touch_state_locked(normalized_user, state)
-                logger.info(
-                    "远程浏览器复用存量容器 user=%s container=%s port=%s target=%s",
+                    stop_in_progress = normalized_user in self._stopping
+                if stop_in_progress:
+                    # 停止请求在拿到用户锁前已标记 stopping；释放锁让停止流程完成。
+                    continue
+                state = self._read_state(normalized_user)
+                compatible = self._container_compatible(
+                    state,
+                    group_key=group_key,
+                    linux_user=linux_user,
+                    config_digest=config_digest,
+                )
+                if compatible and not self.is_stopping(normalized_user):
+                    if (
+                        state.get("target_key") == target_key
+                        and state.get("target_path") == target_path
+                    ):
+                        with self._lock:
+                            self._touch_state_locked(normalized_user, state)
+                        logger.info(
+                            "远程浏览器复用存量容器 user=%s container=%s port=%s target=%s",
+                            normalized_user,
+                            state.get("container_id"),
+                            state.get("port"),
+                            target_key,
+                        )
+                        return self._session_payload(state)
+                    switched = self._switch_target(
+                        normalized_user,
+                        state=state,
+                        user_name=user_name,
+                        agent=agent,
+                        scope=scope,
+                        profile_key=profile_key,
+                        target_path=target_path,
+                        target_key=target_key,
+                        runtime_started_at=runtime_started_at,
+                        identity=identity,
+                        internal_base=internal_base,
+                        chrome_spki=chrome_spki,
+                    )
+                    if switched is not None:
+                        return self._session_payload(switched)
+                    logger.warning(
+                        "远程浏览器切换目标失败，回收并重建容器 user=%s container=%s target=%s",
+                        normalized_user,
+                        state.get("container_id"),
+                        target_key,
+                    )
+                if state is not None:
+                    self._stop_user_container(normalized_user, strict=True)
+                    self._tickets.revoke_for_user(normalized_user)
+                state = self._start_container(
                     normalized_user,
-                    state.get("container_id"),
-                    state.get("port"),
-                    target_key,
+                    user_name=user_name,
+                    group_key=group_key,
+                    linux_user=linux_user,
+                    identity=identity,
+                    agent=agent,
+                    scope=scope,
+                    profile_key=profile_key,
+                    target_path=target_path,
+                    target_key=target_key,
+                    runtime_started_at=runtime_started_at,
+                    config=config,
+                    internal_base=internal_base,
+                    config_digest=config_digest,
+                    chrome_spki=chrome_spki,
                 )
                 return self._session_payload(state)
-            if state is not None:
-                self._stop_user_container(normalized_user, strict=True)
-                self._tickets.revoke_for_user(normalized_user)
-            state = self._start_container(
-                normalized_user,
-                user_name=user_name,
-                group_key=group_key,
-                linux_user=linux_user,
-                identity=identity,
-                agent=agent,
-                scope=scope,
-                profile_key=profile_key,
-                target_path=target_path,
-                target_key=target_key,
-                config=config,
-                internal_base=internal_base,
-                config_digest=config_digest,
-                chrome_spki=chrome_spki,
-            )
-        return self._session_payload(state)
 
     def require_proxy_target(self, user_id: str) -> dict[str, str] | None:
         """代理层解析当前用户的 Selkies 上游与认证头；不可用/归属变化返回 None。"""
@@ -1111,18 +1212,31 @@ class BrowserContainerService:
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
-    def _is_reusable(
+    def _wait_for_stop_completion(self, user_id: str, *, deadline: float) -> bool:
+        while True:
+            with self._lock:
+                active = user_id in self._stopping
+            if not active:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+    def _container_compatible(
         self,
         state: dict[str, Any] | None,
         *,
-        target_key: str,
         group_key: str,
         linux_user: str,
         config_digest: str,
     ) -> bool:
+        """容器本身是否仍可复用（不含工作台目标）。
+
+        目标（agent/scope/profile/runtime_started_at/target_path）变化只切换页面，
+        不重建容器；group_key、linux_user、镜像/资源/内部地址/证书 SPKI 配置变化
+        或容器不存活/不健康时仍需重建。
+        """
         if not state:
-            return False
-        if state.get("target_key") != target_key:
             return False
         if state.get("group_key") != group_key or state.get("linux_user") != linux_user:
             return False
@@ -1132,6 +1246,73 @@ class BrowserContainerService:
             return False
         port = int(state.get("port") or 0)
         return port > 0 and self._container_alive(state) and self._probe(port, state)
+
+    def _switch_target(
+        self,
+        user_id: str,
+        *,
+        state: dict[str, Any],
+        user_name: str,
+        agent: str,
+        scope: str,
+        profile_key: str | None,
+        target_path: str,
+        target_key: str,
+        runtime_started_at: str | None,
+        identity,
+        internal_base: str,
+        chrome_spki: str | None = None,
+    ) -> dict[str, Any] | None:
+        """复用存量容器，把容器内 Chromium 导航到新目标的一次性引导 URL。"""
+        ref = str(state.get("container_id") or state.get("container_name") or "")
+        if not ref:
+            return None
+        ticket = self._tickets.issue(
+            user_id=user_id, user_name=user_name, next_path=target_path
+        )
+        bootstrap_url = (
+            f"{internal_base}{BROWSER_BOOTSTRAP_PATH}?ticket={quote(ticket, safe='')}"
+        )
+        try:
+            opened = bool(
+                self._docker.open_url(
+                    ref,
+                    bootstrap_url,
+                    uid=identity.uid,
+                    gid=identity.gid,
+                    chrome_spki=chrome_spki,
+                )
+            )
+        except Exception as exc:
+            logger.warning(
+                "远程浏览器容器内打开新目标异常 user=%s container=%s 原因=%s",
+                user_id,
+                ref,
+                sanitize_browser_text(str(exc), max_chars=300),
+            )
+            opened = False
+        if not opened:
+            return None
+        now = time.time()
+        state.update({
+            "agent": agent,
+            "scope": scope,
+            "profile_key": profile_key,
+            "runtime_started_at": runtime_started_at,
+            "target_path": target_path,
+            "target_key": target_key,
+            "last_access_at": now,
+        })
+        with self._lock:
+            self._write_state(user_id, state)
+        logger.info(
+            "远程浏览器复用存量容器并切换目标 user=%s container=%s port=%s target=%s",
+            user_id,
+            state.get("container_id"),
+            state.get("port"),
+            target_key,
+        )
+        return state
 
     def _start_container(
         self,
@@ -1146,6 +1327,7 @@ class BrowserContainerService:
         profile_key: str | None,
         target_path: str,
         target_key: str,
+        runtime_started_at: str | None,
         config: dict[str, Any],
         internal_base: str,
         config_digest: str,
@@ -1171,6 +1353,7 @@ class BrowserContainerService:
             "agent": agent,
             "scope": scope,
             "profile_key": profile_key,
+            "runtime_started_at": runtime_started_at,
             "target_path": target_path,
             "target_key": target_key,
             "image": image,

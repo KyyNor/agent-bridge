@@ -298,10 +298,18 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `run/browser-runtimes/<safe-user-key>.json`。
   注意：容器内页面因此可以读写该 Linux 用户 home（按需求设计），且容器本身不是强
   隔离边界；宿主 root / Docker 或 Podman 管理员仍可读取容器与密钥。
-- 容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问地址、小组映射的
-  Linux 用户或工作台目标变化时会先回收旧容器再重建（https 模式下 `ssl_certfile` 叶子证书
-  SPKI 指纹变化同样重建）；仅空闲阈值变化不会重建。关闭远程浏览器开关后，已有容器会在
-  下次代理访问或空闲回收扫描时被停止，新会话启动被拒绝。
+- 同一业务用户在容器本身兼容时，仅切换工作台目标（Agent、个人/小组范围、能力平面、
+  运行时重启或目标路径变化）会**复用现有容器与容器内 Chromium 进程**，不会停止/重建
+  容器：服务以容器内映射的 Linux 用户身份通过 `docker/podman exec` 调用镜像自带的
+  `wrapped-chromium`（同一 `/config` profile 与 Wayland 显示环境），由 Chromium 单实例
+  机制在现有进程内打开新的一次性引导 URL，新票据写入 SSO Cookie 并跳转到新工作台页面；
+  原有标签页保留，Selkies 端口与随机 Basic Auth 密钥不变，状态文件中的目标字段与
+  `last_access_at` 随之更新。若旧 Chromium 已退出，该调用会直接把它启动到新目标；若
+  容器内打开新目标失败，则回落到回收并重建容器。容器配置在下次会话启动时生效：镜像、
+  内存、CPU、内部访问地址、小组归属/映射 Linux 用户或 https 证书 SPKI 变化、容器已停止
+  或 Selkies 不健康、正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。
+  关闭远程浏览器开关后，已有容器会在下次代理访问或空闲回收扫描时被停止，新会话启动被
+  拒绝。
 - 容器内 Chromium 访问 Agent Bridge 的地址由 `browser_internal_base_url` 配置，留空
   时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<port>`（http 模式
   `http`，https 模式 `https`；回环/通配监听自动替换主机名）。Linux 宿主机需让服务监听

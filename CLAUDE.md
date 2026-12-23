@@ -529,8 +529,21 @@ LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 lo
 （与端口池一致）、内存、CPU、`browser_internal_base_url`）持久化在
 `dsh_runtime_config` 并与现有运行配置共用 edit_token 快照；`browser_internal_base_url`
 留空时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<svc port>`（http
-模式 `http`、https 模式 `https`；回环/通配监听替换主机名）。容器复用必须同时匹配 target/group_key/linux_user 和镜像/内存/CPU/内部地址
-与证书 SPKI 指纹；这些配置或组映射/组归属变化时下次进入先回收重建，仅空闲阈值变化不重建
+模式 `http`、https 模式 `https`；回环/通配监听替换主机名）。容器兼容性（`group_key` / `linux_user` / `config_digest`（镜像/内存/CPU/内部地址/证书
+SPKI）与容器存活、Selkies 健康、未处于 stopping）与工作台目标分开判断：同一业务用户在
+容器兼容且目标（agent / scope / profile_key / runtime_started_at / target_path）变化时，
+必须复用现有容器与容器内 Chromium 进程，不停止/重建容器——服务签发新的一次性票据，经
+`docker/podman exec -d` 以映射 Linux 用户 uid/gid、`/config` HOME 与 Wayland 显示环境
+（`DISPLAY=:0`、`WAYLAND_DISPLAY=wayland-0`、`XDG_RUNTIME_DIR=/config/.XDG`、
+`XAUTHORITY=/config/.XDG/Xauthority`、`PIXELFLUX_WAYLAND=true`）调用镜像自带
+`/usr/bin/wrapped-chromium`（带启动抑制参数，https 模式带同一证书 SPKI 放行参数）打开
+新引导 URL；Chromium 单实例机制在现有进程内打开新标签（旧标签保留，不产生第二个主进程；
+旧 Chromium 已退出时 wrapper 清理 Singleton 锁并直接启动到新目标），不暴露调试端口、
+不改安全边界；随后更新状态文件中的目标字段（agent/scope/profile_key/runtime_started_at/
+target_path/target_key）与 `last_access_at`，Selkies 端口/密码/容器不变。该 exec 打开失败
+时回落到回收并重建容器；容器不可用/不健康、正在停止（`ensure_session` 等待进行中的
+`stop_user_session` 完成，不复用停止窗口内的容器）、组归属/映射 Linux 用户/配置指纹变化、
+开关关闭时仍走原停止重建或拒绝逻辑。仅空闲阈值变化不重建
 （`ssl_certfile` 叶子证书公钥指纹按解析路径 + mtime/size 缓存，证书轮换后重新计算并使容器
 重建；指纹解析失败只记录 warning 并保持不追加参数的原有行为，不得阻断容器启动）；关闭
 开关后已有容器由代理访问或回收扫描停止、新会话明确拒绝。全局服务锁只做短暂内存/状态
@@ -551,8 +564,9 @@ TTL、绑定业务用户与允许的工作台前缀，禁止开放重定向）�
 必须先校验 `identity.sso_secret` 存在再消费票据（缺失返回 503 且不消耗票据），随后签发
 12 小时 HttpOnly SSO Cookie（Secure 取决于 `browser_internal_base_url` scheme）并 303
 跳转目标工作台。票据注册表不写入 Agent Bridge 持久文件、只存在于当前单 uvicorn worker
-进程内存，但票据会出现在容器 `CHROME_CLI` 命令行参数与 Chromium 持久 History/会话恢复
-数据中，文档必须如实描述为“一次性 5 分钟短时票据”，不得声称完全不落盘；引导端点与
+进程内存，但票据会出现在容器 `CHROME_CLI` 命令行参数、切换目标时容器内
+`wrapped-chromium` 的短时 exec 命令行与 Chromium 持久 History/会话恢复数据中，文档必须
+如实描述为“一次性 5 分钟短时票据”，不得声称完全不落盘；引导端点与
 错误页返回 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`，日志拦截器将
 `ticket=` 查询值脱敏为 `ticket=***`。代理实现：`api/workspace_browser_proxy.py`
 处理 `/agent-browser/**` HTTP（复用 `dashboard_proxy._proxy_stream_response`，保持前缀

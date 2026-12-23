@@ -28,6 +28,12 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_BOOTSTRAP_TTL_SECONDS,
     BROWSER_CHROMIUM_LOCALE_FLAGS,
     BROWSER_CHROMIUM_STARTUP_FLAGS,
+    BROWSER_CHROMIUM_WRAPPER,
+    BROWSER_CONTAINER_DISPLAY,
+    BROWSER_CONTAINER_HOME,
+    BROWSER_CONTAINER_WAYLAND_DISPLAY,
+    BROWSER_CONTAINER_XAUTHORITY,
+    BROWSER_CONTAINER_XDG_RUNTIME_DIR,
     BROWSER_LANGUAGE,
     BROWSER_LOCALE,
     BROWSER_PROXY_PREFIX,
@@ -73,6 +79,11 @@ class FakeDocker:
         self.inspect_block_ref: str | None = None
         self.inspect_started = threading.Event()
         self.inspect_release = threading.Event()
+        self.open_url_calls: list[dict] = []
+        self.open_url_result = True
+        self.block_open_url = False
+        self.open_url_started = threading.Event()
+        self.open_url_release = threading.Event()
 
     def status(self) -> dict[str, object]:
         if not self.available:
@@ -105,6 +116,28 @@ class FakeDocker:
             self.runs.append({"container_id": container_id, "args": list(args)})
             self.containers[container_id] = {"args": list(args), "running": True}
             return container_id
+
+    def open_url(
+        self,
+        ref: str,
+        url: str,
+        *,
+        uid: int,
+        gid: int,
+        chrome_spki: str | None = None,
+    ) -> bool:
+        if self.block_open_url:
+            self.open_url_started.set()
+            assert self.open_url_release.wait(5), "测试未释放 open_url"
+        with self.lock:
+            self.open_url_calls.append({
+                "ref": ref,
+                "url": url,
+                "uid": uid,
+                "gid": gid,
+                "chrome_spki": chrome_spki,
+            })
+            return self.open_url_result
 
     def inspect_running(self, ref: str) -> bool:
         if self.inspect_block_ref and ref == self.inspect_block_ref:
@@ -376,7 +409,7 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert reused["status"] == "running"
     assert len(docker.runs) == 1
 
-    # 切换目标会停止旧容器并重新启动
+    # 仅目标变化时复用同一容器，通过容器内 Chromium 打开新的引导 URL
     restarted = service.browser.ensure_session(
         "user1",
         user_name="用户一",
@@ -387,8 +420,16 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
         runtime_started_at="2026-12-22T00:00:00+00:00",
     )
     assert restarted["target_path"] == "/agent-workspace-shared/"
-    assert len(docker.runs) == 2
-    assert docker.removed
+    assert len(docker.runs) == 1
+    assert docker.removed == []
+    assert len(docker.open_url_calls) == 1
+    switched_call = docker.open_url_calls[0]
+    assert switched_call["ref"] == docker.runs[0]["container_id"]
+    assert switched_call["uid"] == os.getuid() and switched_call["gid"] == os.getgid()
+    switched_url = switched_call["url"]
+    assert switched_url.startswith("http://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH)
+    switched_ticket = parse_qs(urlsplit(switched_url).query)["ticket"][0]
+    assert service.browser.consume_bootstrap_ticket(switched_ticket)["next_path"] == "/agent-workspace-shared/"
     assert service.browser._secret_path("user1").exists()
     # 公开状态/会话响应与管理端列表都不返回 Selkies 密钥
     assert "selkies_password" not in restarted
@@ -396,6 +437,373 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     runtime_rows = service.browser.list_runtimes("root")
     assert runtime_rows and "selkies_password" not in runtime_rows[0]
     assert runtime_rows[0]["selkies_auth_enabled"] is True
+
+
+def test_target_switch_reuses_container_across_agent_scope_profile_and_runtime(
+    service, linux_home
+) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    first = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="orca",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-orca/",
+        runtime_started_at="2026-12-22T00:00:00+00:00",
+    )
+    initial_state = service.browser._read_state("user1")
+    container_id = initial_state["container_id"]
+    port = initial_state["port"]
+    password = initial_state["selkies_password"]
+    started_at = initial_state["started_at"]
+    assert first["agent"] == "orca"
+    assert len(docker.runs) == 1
+    first_ticket = parse_qs(
+        urlsplit(_env_value(docker.runs[0]["args"], "CHROME_CLI")).query
+    )["ticket"][0]
+
+    switches = [
+        ("dsh", "personal", None, "/agent-workspace/", "2026-12-22T01:00:00+00:00"),
+        ("pi", "personal", "profile-a", "/agent-workspace-pi/", "2026-12-22T02:00:00+00:00"),
+        ("dsh", "shared", None, "/agent-workspace-shared/", "2026-12-22T03:00:00+00:00"),
+    ]
+    for index, (agent, scope, profile_key, target_path, runtime_started_at) in enumerate(
+        switches, start=1
+    ):
+        payload = service.browser.ensure_session(
+            "user1",
+            user_name="用户一",
+            agent=agent,
+            scope=scope,
+            profile_key=profile_key,
+            target_path=target_path,
+            runtime_started_at=runtime_started_at,
+        )
+        assert payload["status"] == "running"
+        assert payload["agent"] == agent
+        assert payload["scope"] == scope
+        assert payload["profile_key"] == profile_key
+        assert payload["target_path"] == target_path
+        # 容器与 Chromium 进程不重建：没有新的 run、没有 remove
+        assert len(docker.runs) == 1
+        assert docker.removed == []
+        assert len(docker.open_url_calls) == index
+        call = docker.open_url_calls[-1]
+        assert call["ref"] == container_id
+        assert call["uid"] == os.getuid() and call["gid"] == os.getgid()
+        assert call["url"].startswith(
+            "http://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH
+        )
+        ticket = parse_qs(urlsplit(call["url"]).query)["ticket"][0]
+        # 新票据绑定新目标，旧票据被撤销
+        assert service.browser.consume_bootstrap_ticket(ticket)["next_path"] == target_path
+        if index == 1:
+            assert service.browser.consume_bootstrap_ticket(first_ticket) is None
+        state = service.browser._read_state("user1")
+        assert state["container_id"] == container_id
+        assert state["port"] == port
+        assert state["selkies_password"] == password
+        assert state["started_at"] == started_at
+        assert state["agent"] == agent
+        assert state["scope"] == scope
+        assert state["profile_key"] == profile_key
+        assert state["runtime_started_at"] == runtime_started_at
+        assert state["target_path"] == target_path
+        assert state["target_key"] == f"{agent}:{scope}:{profile_key or ''}:{runtime_started_at}"
+
+    # 同一目标再次进入：不重复导航
+    same = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="shared",
+        profile_key=None,
+        target_path="/agent-workspace-shared/",
+        runtime_started_at="2026-12-22T03:00:00+00:00",
+    )
+    assert same["target_path"] == "/agent-workspace-shared/"
+    assert len(docker.open_url_calls) == 3
+    assert len(docker.runs) == 1
+
+
+def test_target_switch_rebuilds_when_group_or_linux_user_or_config_changes(
+    service, linux_home
+) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="orca",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-orca/",
+    )
+    assert len(docker.runs) == 1
+
+    # group_key 变化（即使 linux_user 相同）必须重建
+    service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+    service.dsh_configs.save_group_config(
+        "root",
+        group_key="groupb",
+        linux_user="linuxgroup",
+        default_model="gpt-x",
+        api_key="sk-secret",
+    )
+    service.access.set_user_group(actor="root", user_id="user1", group_key="groupb")
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    assert docker.open_url_calls == []
+    assert service.browser._read_state("user1")["group_key"] == "groupb"
+    assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
+
+    # linux_user 变化必须重建
+    service.dsh_configs.save_group_config(
+        "root",
+        group_key="groupb",
+        linux_user="otherlinux",
+        default_model="gpt-x",
+        api_key="sk-secret",
+    )
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 3
+    assert docker.open_url_calls == []
+    assert service.browser._read_state("user1")["linux_user"] == "otherlinux"
+
+    # config_digest（镜像/资源/内部地址/SPKI）变化必须重建
+    service.dsh_configs.save_runtime_config(
+        "root",
+        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+        idle_timeout_minutes=120,
+        base_url="http://model.internal/v1",
+        available_models=["gpt-x"],
+        browser_internal_base_url="http://host.docker.internal:8765",
+        browser_memory_mb=1024,
+    )
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 4
+    assert docker.open_url_calls == []
+
+
+def test_target_switch_rebuilds_when_container_dead_unhealthy_or_stopping(
+    service, linux_home
+) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="orca",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-orca/",
+    )
+    first_id = docker.runs[0]["container_id"]
+
+    # 容器已停止：按原逻辑回收并重建
+    docker.containers[first_id]["running"] = False
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    assert docker.open_url_calls == []
+    assert first_id in docker.removed
+    second_id = docker.runs[1]["container_id"]
+
+    # 容器存活但 Selkies 不健康：按原逻辑重建（仅让旧容器探测失败）
+    service.browser._probe_http = (
+        lambda port, state=None: (state or {}).get("container_id") != second_id
+    )
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="pi",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-pi/",
+    )
+    assert len(docker.runs) == 3
+    assert docker.open_url_calls == []
+    assert second_id in docker.removed
+    service.browser._probe_http = lambda port, state=None: True
+    third_id = docker.runs[2]["container_id"]
+
+    # 正在停止：等待停止完成后重建，不复用即将被停止的容器
+    entered = threading.Event()
+    release = threading.Event()
+    original_remove = docker.remove
+
+    def blocking_remove(ref: str) -> bool:
+        entered.set()
+        assert release.wait(5), "测试未释放 remove"
+        return original_remove(ref)
+
+    docker.remove = blocking_remove
+    stop_result: dict = {}
+
+    def run_stop() -> None:
+        stop_result["payload"] = service.browser.stop_user_session("user1")
+
+    stop_thread = threading.Thread(target=run_stop)
+    stop_thread.start()
+    assert entered.wait(5)
+    assert service.browser.is_stopping("user1") is True
+    session_result: dict = {}
+    session_errors: list[BaseException] = []
+
+    def run_session() -> None:
+        try:
+            session_result["payload"] = service.browser.ensure_session(
+                "user1",
+                user_name="用户一",
+                agent="dsh",
+                scope="shared",
+                profile_key=None,
+                target_path="/agent-workspace-shared/",
+            )
+        except BaseException as exc:  # noqa: BLE001 - 测试收集线程异常
+            session_errors.append(exc)
+
+    session_thread = threading.Thread(target=run_session)
+    session_thread.start()
+    time.sleep(0.2)
+    assert session_thread.is_alive(), "停止进行中不应复用或重建容器"
+    release.set()
+    stop_thread.join(timeout=5)
+    session_thread.join(timeout=5)
+    assert not session_errors
+    assert stop_result["payload"] == {"user_id": "user1", "stopped": True}
+    assert session_result["payload"]["status"] == "running"
+    assert session_result["payload"]["target_path"] == "/agent-workspace-shared/"
+    assert len(docker.runs) == 4
+    assert docker.open_url_calls == []
+    assert third_id in docker.removed
+    assert service.browser._read_state("user1")["container_id"] == docker.runs[3]["container_id"]
+
+
+def test_target_switch_navigation_failure_falls_back_to_rebuild(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="orca",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-orca/",
+    )
+    first_id = docker.runs[0]["container_id"]
+
+    # 容器内导航命令返回失败：回收重建，仍能打开新目标
+    docker.open_url_result = False
+    payload = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert payload["status"] == "running"
+    assert payload["target_path"] == "/agent-workspace/"
+    assert len(docker.runs) == 2
+    assert len(docker.open_url_calls) == 1
+    assert first_id in docker.removed
+    new_cli = _env_value(docker.runs[1]["args"], "CHROME_CLI")
+    new_ticket = parse_qs(urlsplit(new_cli).query)["ticket"][0]
+    assert service.browser.consume_bootstrap_ticket(new_ticket)["next_path"] == "/agent-workspace/"
+
+    # exec 抛异常同样回落到重建
+    def exploding_open_url(*args, **kwargs):
+        raise RuntimeError("exec failed")
+
+    docker.open_url = exploding_open_url
+    payload = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="pi",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-pi/",
+    )
+    assert payload["status"] == "running"
+    assert len(docker.runs) == 3
+    assert docker.runs[1]["container_id"] in docker.removed
+
+
+def test_concurrent_target_switch_same_user_is_serialized(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="orca",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-orca/",
+    )
+    docker.block_open_url = True
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            results.append(service.browser.ensure_session(
+                "user1",
+                user_name="用户一",
+                agent="dsh",
+                scope="personal",
+                profile_key=None,
+                target_path="/agent-workspace/",
+                runtime_started_at="2026-12-22T01:00:00+00:00",
+            ))
+        except BaseException as exc:  # noqa: BLE001 - 测试收集线程异常
+            errors.append(exc)
+
+    first = threading.Thread(target=call)
+    first.start()
+    assert docker.open_url_started.wait(5)
+    second = threading.Thread(target=call)
+    second.start()
+    time.sleep(0.2)
+    assert second.is_alive(), "同一用户的并发目标切换必须被用户锁串行化"
+    docker.open_url_release.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not errors
+    assert len(results) == 2
+    assert all(item["target_path"] == "/agent-workspace/" for item in results)
+    assert len(docker.runs) == 1
+    assert docker.removed == []
+    assert len(docker.open_url_calls) == 1
 
 
 def test_concurrent_same_user_session_only_starts_one_container(service, linux_home) -> None:
@@ -878,6 +1286,15 @@ def test_browser_api_accepts_orca_and_bootstraps_orca_workspace(browser_app) -> 
         assert shared.status_code == 200, shared.text
         assert shared.json()["workspace_url"] == "/agent-workspace-orca-shared/"
         assert shared.json()["agent"] == "orca"
+        # 仅范围变化：复用容器并通过容器内 Chromium 打开新目标的引导 URL
+        assert len(docker.runs) == 1
+        assert len(docker.open_url_calls) == 1
+        switched_ticket = parse_qs(urlsplit(docker.open_url_calls[0]["url"]).query)["ticket"][0]
+        switched = client.get(
+            f"{BROWSER_BOOTSTRAP_PATH}?ticket={switched_ticket}", follow_redirects=False
+        )
+        assert switched.status_code == 303
+        assert switched.headers["location"] == "/agent-workspace-orca-shared/"
 
 
 def test_browser_api_rejects_insecure_external_http_and_allows_local_or_proxy_https(browser_app) -> None:
@@ -1306,6 +1723,60 @@ def test_docker_remove_keeps_single_rm_force_call() -> None:
     runtime._run = handler
     assert runtime.remove("docker-ref") is True
     assert calls == [["version"], ["rm", "-f", "docker-ref"]]
+
+
+def test_cli_open_url_execs_wrapped_chromium_as_user_with_container_env(caplog) -> None:
+    calls: list[tuple[list[str], float | None]] = []
+
+    def handler(args, *, timeout=None):
+        calls.append((list(args), timeout))
+        return _completed(args)
+
+    runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    runtime._run = handler
+    url = "http://host.docker.internal:8765/agent-browser/bootstrap?ticket=secret-token"
+    assert runtime.open_url("cid-1", url, uid=2001, gid=2002) is True
+    args, timeout = calls[0]
+    assert args == [
+        "exec", "-d",
+        "-u", "2001:2002",
+        "-e", f"HOME={BROWSER_CONTAINER_HOME}",
+        "-e", f"DISPLAY={BROWSER_CONTAINER_DISPLAY}",
+        "-e", f"WAYLAND_DISPLAY={BROWSER_CONTAINER_WAYLAND_DISPLAY}",
+        "-e", f"XDG_RUNTIME_DIR={BROWSER_CONTAINER_XDG_RUNTIME_DIR}",
+        "-e", f"XAUTHORITY={BROWSER_CONTAINER_XAUTHORITY}",
+        "-e", "PIXELFLUX_WAYLAND=true",
+        "cid-1",
+        BROWSER_CHROMIUM_WRAPPER,
+        *BROWSER_CHROMIUM_STARTUP_FLAGS.split(),
+        url,
+    ]
+    assert timeout is not None
+
+    # https 模式下若 Chromium 需要重新启动，同样传入证书 SPKI 放行参数
+    calls.clear()
+    assert runtime.open_url(
+        "cid-1", url, uid=2001, gid=2002, chrome_spki="spki-value"
+    ) is True
+    assert calls[0][0][-2] == f"{CHROME_SPKI_FLAG}=spki-value"
+
+    def failing(args, *, timeout=None):
+        return _completed(args, rc=125, stderr=f"Error: failed for {url}")
+
+    failing_runtime = DockerCliBrowserRuntime(docker_bin="docker")
+    failing_runtime._run = failing
+    with caplog.at_level(logging.WARNING, logger="agent_bridge.agent_workspace.browser_service"):
+        assert failing_runtime.open_url("cid-1", url, uid=2001, gid=2002) is False
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "ticket=***" in messages
+    assert "secret-token" not in messages
+
+    def timed_out(args, *, timeout=None):
+        raise subprocess.TimeoutExpired(args, timeout or 0)
+
+    timeout_runtime = DockerCliBrowserRuntime(docker_bin="podman")
+    timeout_runtime._run = timed_out
+    assert timeout_runtime.open_url("cid-1", url, uid=2001, gid=2002) is False
 
 
 def test_stop_user_session_marks_stopping_and_suppresses_runtime_autostart(
