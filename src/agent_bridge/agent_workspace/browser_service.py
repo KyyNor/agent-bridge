@@ -20,6 +20,7 @@ ShutdownStep。容器运行时不可用或镜像未预拉取时明确降级，�
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -28,6 +29,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -134,6 +136,18 @@ BROWSER_NETWORK_PREFIX = "agent-bridge-browser-net"
 # Selkies 容器内 Basic Auth 固定用户名；密码每次启动随机生成。
 SELKIES_AUTH_USER = "agent-bridge"
 SELKIES_AUTH_PASSWORD_FILE = "/run/agent-bridge-selkies-password"
+# 远程浏览器下载目录与 Selkies 侧栏文件区共用同一目录：
+# <linux home>/<业务用户 ID>/Downloads（容器内同路径挂载，宿主路径相同）。
+BROWSER_DOWNLOAD_DIRNAME = "Downloads"
+BROWSER_FILE_MANAGER_ENV = "SELKIES_FILE_MANAGER_PATH"
+# Debian/Ubuntu Chromium 读取的受管策略目录；下载目录由 DownloadDirectory 策略固定，
+# 策略文件按业务用户生成并只读挂载进单个容器，不修改镜像或其他容器。
+BROWSER_CHROMIUM_POLICY_MOUNT_DIR = "/etc/chromium/policies/managed"
+BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
+BROWSER_POLICY_STATE_SUBDIR = "policies"
+# 受管容器环境/挂载规则的配置版本；下载目录策略、侧栏路径或挂载变更时递增，
+# 使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
+BROWSER_MANAGED_CONFIG_REVISION = 1
 # 容器内 Chromium 由镜像的 LinuxServer wrapper 启动（Wayland/X11 会话 + /config profile）。
 # 复用同一容器切换目标时以同一 uid/gid 调用镜像的 with-contenv + wrapped-chromium，
 # 从 s6 容器环境读取实际 DISPLAY/WAYLAND/XDG/PATH 等变量（与镜像初始化脚本一致，兼容
@@ -258,6 +272,129 @@ def _validate_next_path(value: str) -> str:
     if not any(path.startswith(prefix) for prefix in ALLOWED_NEXT_PREFIXES):
         raise ValidationError("远程浏览器只允许打开工作台页面")
     return path
+
+
+def _normalize_browser_user_id(user_id: str) -> str:
+    """业务用户 ID 作为单个路径段校验：拒绝分隔符、空白、控制字符、. 与 ..。"""
+    normalized = str(user_id or "")
+    if (
+        not normalized
+        or not _USER_ID_PATTERN.fullmatch(normalized)
+        or normalized in {".", ".."}
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized)
+    ):
+        raise ValidationError(f"业务用户 ID 不合法：{user_id!r}")
+    return normalized
+
+
+def browser_download_dir(home: str | Path, user_id: str) -> Path:
+    """远程浏览器默认下载目录：<linux home>/<业务用户 ID>/Downloads。"""
+    normalized = _normalize_browser_user_id(user_id)
+    home_path = Path(home)
+    if not home_path.is_absolute():
+        raise ValidationError(f"Linux 用户 home 目录路径不合法：{home}")
+    return home_path / normalized / BROWSER_DOWNLOAD_DIRNAME
+
+
+def browser_download_policy(download_dir: str | Path) -> dict[str, Any]:
+    """Chromium managed policy：把默认下载目录固定到业务用户目录。"""
+    return {"DownloadDirectory": str(Path(download_dir))}
+
+
+def _open_browser_subdir(parent_fd: int, name: str, *, uid: int, gid: int) -> int:
+    """在父目录 fd 下逐段打开/创建目录，拒绝软链、非目录与越界路径。"""
+    if (
+        not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise ValidationError("远程浏览器下载目录路径段不合法")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise ValidationError(
+                f"创建远程浏览器下载目录失败：{name}（{exc.strerror or exc}）"
+            ) from exc
+        try:
+            fd = os.open(name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise ValidationError(
+                f"远程浏览器下载目录路径不安全（拒绝软链或非目录）：{name}"
+            ) from exc
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise ValidationError(
+                f"远程浏览器下载目录路径不安全（拒绝软链或非目录）：{name}"
+            ) from exc
+        raise ValidationError(
+            f"打开远程浏览器下载目录失败：{name}（{exc.strerror or exc}）"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValidationError(f"远程浏览器下载目录路径不是目录：{name}")
+        if os.geteuid() == 0 and (info.st_uid != uid or info.st_gid != gid):
+            os.fchown(fd, uid, gid)
+            info = os.fstat(fd)
+        if info.st_uid != uid or info.st_gid != gid:
+            raise ValidationError(
+                f"远程浏览器下载目录归属与映射 Linux 用户不一致：{name}（uid={info.st_uid} gid={info.st_gid}）"
+            )
+        # 目标目录必须让映射 Linux 用户（PUID）可进入与写入。
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o700 != 0o700:
+            os.fchmod(fd, mode | 0o700)
+        return fd
+    except ValidationError:
+        os.close(fd)
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise ValidationError(
+            f"设置远程浏览器下载目录权限失败：{name}（{exc.strerror or exc}）"
+        ) from exc
+
+
+def prepare_browser_download_dir(
+    home: str | Path, user_id: str, *, uid: int, gid: int
+) -> Path:
+    """安全创建并校验业务用户下载目录，确保属主为映射 Linux 用户（PUID/PGID）。
+
+    以 root 运行时也绝不对用户可控路径做跟随软链的 mkdir/chown：从 home 目录 fd
+    开始逐段使用 O_NOFOLLOW 打开/创建，拒绝软链、越界与路径穿越；目录归属和权限
+    通过已打开 fd 的 fchown/fchmod 收敛，避免校验后被替换。
+    """
+    normalized = _normalize_browser_user_id(user_id)
+    home_path = Path(home)
+    if not home_path.is_absolute():
+        raise ValidationError(f"Linux 用户 home 目录路径不合法：{home}")
+    try:
+        home_info = os.lstat(home_path)
+    except OSError as exc:
+        raise ValidationError(f"Linux 用户 home 目录不可用：{home_path}（{exc.strerror or exc}）") from exc
+    if stat.S_ISLNK(home_info.st_mode) or not stat.S_ISDIR(home_info.st_mode):
+        raise ValidationError(f"Linux 用户 home 目录不合法或为软链：{home_path}")
+    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        parent_fd = os.open(home_path, open_flags)
+    except OSError as exc:
+        raise ValidationError(f"打开 Linux 用户 home 目录失败：{home_path}（{exc.strerror or exc}）") from exc
+    try:
+        for segment in (normalized, BROWSER_DOWNLOAD_DIRNAME):
+            child_fd = _open_browser_subdir(parent_fd, segment, uid=uid, gid=gid)
+            os.close(parent_fd)
+            parent_fd = child_fd
+    finally:
+        os.close(parent_fd)
+    return home_path / normalized / BROWSER_DOWNLOAD_DIRNAME
 
 
 def sanitize_browser_text(value: str, *, max_chars: int = 1200) -> str:
@@ -982,10 +1119,13 @@ class BrowserContainerService:
         home = identity.home
         if not home.exists() or not home.is_dir():
             raise ValidationError(f"Linux 用户 {linux_user} 的 home 目录不存在：{home}")
+        download_dir = browser_download_dir(home, normalized_user)
         target_key = f"{agent}:{scope}:{profile_key or ''}:{runtime_started_at or ''}"
         internal_base = self._internal_base_url(config)
         chrome_spki = self._chrome_cert_spki(internal_base)
-        config_digest = self._config_digest(config, internal_base, chrome_spki)
+        config_digest = self._config_digest(
+            config, internal_base, chrome_spki, download_dir=download_dir
+        )
 
         user_lock = self._user_lock(normalized_user)
         stop_deadline = time.monotonic() + BROWSER_STOP_WAIT_SECONDS
@@ -1006,6 +1146,11 @@ class BrowserContainerService:
                     config_digest=config_digest,
                 )
                 if compatible and not self.is_stopping(normalized_user):
+                    self._prepare_browser_storage(
+                        normalized_user,
+                        download_dir=download_dir,
+                        identity=identity,
+                    )
                     if (
                         state.get("target_key") == target_key
                         and state.get("target_path") == target_path
@@ -1045,23 +1190,34 @@ class BrowserContainerService:
                 if state is not None:
                     self._stop_user_container(normalized_user, strict=True)
                     self._tickets.revoke_for_user(normalized_user)
-                state = self._start_container(
+                policy_dir = self._prepare_browser_storage(
                     normalized_user,
-                    user_name=user_name,
-                    group_key=group_key,
-                    linux_user=linux_user,
+                    download_dir=download_dir,
                     identity=identity,
-                    agent=agent,
-                    scope=scope,
-                    profile_key=profile_key,
-                    target_path=target_path,
-                    target_key=target_key,
-                    runtime_started_at=runtime_started_at,
-                    config=config,
-                    internal_base=internal_base,
-                    config_digest=config_digest,
-                    chrome_spki=chrome_spki,
                 )
+                try:
+                    state = self._start_container(
+                        normalized_user,
+                        user_name=user_name,
+                        group_key=group_key,
+                        linux_user=linux_user,
+                        identity=identity,
+                        agent=agent,
+                        scope=scope,
+                        profile_key=profile_key,
+                        target_path=target_path,
+                        target_key=target_key,
+                        runtime_started_at=runtime_started_at,
+                        config=config,
+                        download_dir=download_dir,
+                        policy_dir=policy_dir,
+                        internal_base=internal_base,
+                        config_digest=config_digest,
+                        chrome_spki=chrome_spki,
+                    )
+                except Exception:
+                    self._remove_download_policy(normalized_user)
+                    raise
                 return self._session_payload(state)
 
     def require_proxy_target(self, user_id: str) -> dict[str, str] | None:
@@ -1291,7 +1447,12 @@ class BrowserContainerService:
             return None
 
     def _config_digest(
-        self, config: dict[str, Any], internal_base: str, chrome_spki: str | None = None
+        self,
+        config: dict[str, Any],
+        internal_base: str,
+        chrome_spki: str | None = None,
+        *,
+        download_dir: Path,
     ) -> str:
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
         payload = {
@@ -1300,6 +1461,10 @@ class BrowserContainerService:
             "cpus": float(config.get("cpus") or DEFAULT_BROWSER_CPUS),
             "internal_base_url": internal_base,
             "cert_spki_sha256": chrome_spki,
+            "managed_config_revision": BROWSER_MANAGED_CONFIG_REVISION,
+            "download_dir": str(download_dir),
+            "download_policy": browser_download_policy(download_dir),
+            "file_manager_path": str(download_dir),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -1437,6 +1602,8 @@ class BrowserContainerService:
         target_key: str,
         runtime_started_at: str | None,
         config: dict[str, Any],
+        download_dir: Path,
+        policy_dir: Path,
         internal_base: str,
         config_digest: str,
         chrome_spki: str | None = None,
@@ -1476,6 +1643,9 @@ class BrowserContainerService:
             "port": None,
             "config_dir": str(config_dir),
             "secret_file": str(secret_path),
+            "download_dir": str(download_dir),
+            "download_policy_dir": str(policy_dir),
+            "file_manager_path": str(download_dir),
             "selkies_password": password,
             "status": "starting",
             "started_at": now,
@@ -1521,6 +1691,8 @@ class BrowserContainerService:
                 identity=identity,
                 config_dir=config_dir,
                 secret_file=secret_path,
+                policy_dir=policy_dir,
+                download_dir=download_dir,
                 network_name=network_name,
                 bootstrap_url=bootstrap_url,
                 user_id=user_id,
@@ -1528,7 +1700,7 @@ class BrowserContainerService:
                 chrome_spki=chrome_spki,
             )
             logger.info(
-                "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s",
+                "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s download_dir=%s",
                 user_id,
                 runtime_kind,
                 image,
@@ -1536,6 +1708,7 @@ class BrowserContainerService:
                 config_dir,
                 linux_user,
                 network_name,
+                download_dir,
             )
             container_id = self._docker.run_detached(args, timeout=120.0)
             state["container_id"] = container_id
@@ -1588,6 +1761,7 @@ class BrowserContainerService:
             self._target_cache.pop(user_id, None)
             self._remove_state(user_id)
         self._remove_secret_file(user_id)
+        self._remove_download_policy(user_id)
         self._tickets.revoke_for_user(user_id)
 
     def _build_run_args(
@@ -1599,6 +1773,8 @@ class BrowserContainerService:
         identity,
         config_dir: Path,
         secret_file: Path,
+        policy_dir: Path,
+        download_dir: Path,
         network_name: str,
         bootstrap_url: str,
         user_id: str,
@@ -1630,6 +1806,8 @@ class BrowserContainerService:
             "--mount", f"type=bind,src={identity.home},dst={identity.home}",
             "--mount", f"type=bind,src={config_dir},dst=/config",
             "--mount", f"type=bind,src={secret_file},dst={SELKIES_AUTH_PASSWORD_FILE},readonly",
+            # Chromium managed policy（DownloadDirectory）按业务用户生成并只读挂载。
+            "--mount", f"type=bind,src={policy_dir},dst={BROWSER_CHROMIUM_POLICY_MOUNT_DIR},readonly",
             "--env", f"PUID={identity.uid}",
             "--env", f"PGID={identity.gid}",
             "--env", f"LANG={BROWSER_LOCALE}",
@@ -1650,6 +1828,8 @@ class BrowserContainerService:
             # 仅显式恢复上传/下载和文件侧栏，不打开应用侧栏、终端或 sudo。
             "--env", "SELKIES_FILE_TRANSFERS=upload,download",
             "--env", "SELKIES_UI_SIDEBAR_SHOW_FILES=true",
+            # Selkies 侧栏文件浏览器与上传/下载接口使用同一下载目录（容器内绝对路径）。
+            "--env", f"{BROWSER_FILE_MANAGER_ENV}={download_dir}",
             "--env", f"SUBFOLDER={BROWSER_PROXY_PREFIX}",
             "--env", f"CHROME_CLI={chrome_cli}",
             *[
@@ -1722,11 +1902,13 @@ class BrowserContainerService:
                 if not state:
                     self._target_cache.pop(user_id, None)
                     self._remove_secret_file(user_id)
+                    self._remove_download_policy(user_id)
                     return False
                 ref = str(state.get("container_id") or state.get("container_name") or "")
                 self._target_cache.pop(user_id, None)
                 self._remove_state(user_id)
             self._remove_secret_file(user_id)
+            self._remove_download_policy(user_id)
             removed = True
             if ref:
                 try:
@@ -1761,6 +1943,146 @@ class BrowserContainerService:
 
     def _secret_path(self, user_id: str) -> Path:
         return self._state_dir() / f".{_user_path_key(user_id)}.selkies-password"
+
+    def _policy_root_dir(self) -> Path:
+        return self._state_dir() / BROWSER_POLICY_STATE_SUBDIR
+
+    def _policy_dir(self, user_id: str) -> Path:
+        return self._policy_root_dir() / _user_path_key(user_id)
+
+    def _prepare_browser_storage(
+        self, user_id: str, *, download_dir: Path, identity
+    ) -> Path:
+        """创建并校验业务用户下载目录，同时写入该用户的 Chromium 下载策略目录。"""
+        try:
+            prepare_browser_download_dir(
+                identity.home,
+                user_id,
+                uid=identity.uid,
+                gid=identity.gid,
+            )
+            return self._write_download_policy(
+                user_id, download_dir=download_dir, identity=identity
+            )
+        except ValidationError:
+            logger.warning(
+                "远程浏览器下载目录校验失败 user=%s linux_home=%s path=%s",
+                user_id,
+                identity.home,
+                download_dir,
+            )
+            raise
+        except OSError as exc:
+            logger.warning(
+                "远程浏览器下载策略准备失败 user=%s path=%s 原因=%s",
+                user_id,
+                download_dir,
+                sanitize_browser_text(str(exc), max_chars=200),
+            )
+            raise BackendUnavailable(
+                f"准备远程浏览器下载目录失败：{sanitize_browser_text(str(exc), max_chars=200)}"
+            ) from exc
+
+    def _write_download_policy(
+        self, user_id: str, *, download_dir: Path, identity
+    ) -> Path:
+        root = self._policy_root_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            root.chmod(0o700)
+            root_info = os.lstat(root)
+        except OSError as exc:
+            raise ValidationError(f"远程浏览器下载策略目录不可用：{root}（{exc}）") from exc
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise ValidationError(f"远程浏览器下载策略目录不合法：{root}")
+        policy_dir = root / _user_path_key(user_id)
+        try:
+            info = os.lstat(policy_dir)
+        except FileNotFoundError:
+            try:
+                os.mkdir(policy_dir, 0o700)
+            except FileExistsError:
+                pass
+            try:
+                info = os.lstat(policy_dir)
+            except OSError as exc:
+                raise ValidationError(f"创建远程浏览器下载策略目录失败：{policy_dir}（{exc}）") from exc
+        except OSError as exc:
+            raise ValidationError(f"读取远程浏览器下载策略目录失败：{policy_dir}（{exc}）") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ValidationError(f"远程浏览器下载策略目录不合法：{policy_dir}")
+        if os.geteuid() == 0:
+            os.chown(policy_dir, identity.uid, identity.gid)
+            os.chmod(policy_dir, 0o700)
+        else:
+            if info.st_uid != identity.uid or info.st_gid != identity.gid:
+                raise ValidationError(
+                    f"远程浏览器下载策略目录归属不一致：{policy_dir}（uid={info.st_uid} gid={info.st_gid}）"
+                )
+        payload = json.dumps(
+            browser_download_policy(download_dir), ensure_ascii=False, sort_keys=True
+        )
+        target = policy_dir / BROWSER_DOWNLOAD_POLICY_FILENAME
+        fd, temp_name = tempfile.mkstemp(
+            prefix=".download-policy-", suffix=".tmp", dir=str(policy_dir)
+        )
+        temp_path = Path(temp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            if os.geteuid() == 0:
+                os.chown(temp_path, identity.uid, identity.gid)
+            os.replace(temp_path, target)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return policy_dir
+
+    def _remove_download_policy(self, user_id: str) -> None:
+        directory = self._policy_dir(user_id)
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.debug("读取远程浏览器下载策略目录失败 user=%s 原因=%s", user_id, exc)
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            logger.warning("远程浏览器下载策略目录不合法，跳过清理 user=%s path=%s", user_id, directory)
+            return
+        try:
+            shutil.rmtree(directory)
+        except OSError as exc:
+            logger.debug("清理远程浏览器下载策略目录失败 user=%s 原因=%s", user_id, exc)
+
+    def _remove_policy_leftovers(self) -> None:
+        root = self._policy_root_dir()
+        try:
+            info = os.lstat(root)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.debug("读取远程浏览器下载策略根目录失败 path=%s 原因=%s", root, exc)
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            logger.warning("远程浏览器下载策略根目录不合法，跳过清理 path=%s", root)
+            return
+        for child in root.iterdir():
+            try:
+                child_info = os.lstat(child)
+                if stat.S_ISLNK(child_info.st_mode):
+                    child.unlink(missing_ok=True)
+                elif stat.S_ISDIR(child_info.st_mode):
+                    shutil.rmtree(child)
+                else:
+                    child.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("清理远程浏览器下载策略残留失败 path=%s", child)
+        try:
+            root.rmdir()
+        except OSError:
+            pass
 
     def _mark_managed(self) -> None:
         directory = self._state_dir()
@@ -1956,10 +2278,7 @@ class BrowserContainerService:
 
     @staticmethod
     def _require_user_id(user_id: str) -> str:
-        normalized = str(user_id or "").strip()
-        if not normalized or not _USER_ID_PATTERN.fullmatch(normalized) or normalized in {".", ".."}:
-            raise ValidationError(f"业务用户 ID 不合法：{user_id!r}")
-        return normalized
+        return _normalize_browser_user_id(user_id)
 
     # -- 生命周期：回收线程、启动恢复与关闭 --
 
@@ -2085,8 +2404,10 @@ class BrowserContainerService:
                 if user_id:
                     self._remove_state(user_id)
                     self._remove_secret_file(user_id)
+                    self._remove_download_policy(user_id)
                     cleaned += 1
         self._remove_secret_leftovers()
+        self._remove_policy_leftovers()
         stopped = self._remove_refs_parallel(refs)
         if marker.exists():
             # 兜底清理带本数据根标签的孤儿容器（状态文件可能已丢失）。
@@ -2124,7 +2445,9 @@ class BrowserContainerService:
                 if user_id:
                     self._remove_state(user_id)
                     self._remove_secret_file(user_id)
+                    self._remove_download_policy(user_id)
         self._remove_secret_leftovers()
+        self._remove_policy_leftovers()
         stopped = self._remove_refs_parallel(refs)
         if marker.exists():
             try:

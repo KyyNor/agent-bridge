@@ -248,9 +248,23 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   地址栏、标签栏和窗口标题栏/边框，页面占据 1600×900 整个 Selkies 画面。`HARDEN_DESKTOP=true`
   默认关闭 Selkies 文件传输与文件侧栏，因此启动参数显式设置
   `SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 恢复
-  文件侧栏与上传/下载；不开启应用侧栏、终端或 sudo，其他 HARDEN 限制保持不变。上传文件
-  默认落地容器内 `~/Desktop`（位于持久 `/config` 下）；本地浏览器与容器之间因此多了一条
-  文件传输通道，访问仍需通过平台登录与每容器随机 Selkies Basic Auth，容器端口不直接暴露。
+  文件侧栏与上传/下载；不开启应用侧栏、终端或 sudo，其他 HARDEN 限制保持不变。
+  远程浏览器默认下载目录、Selkies 侧栏文件区与侧栏上传/下载统一指向
+  `/home/<linux-user>/<业务用户ID>/Downloads`（宿主同路径，即组映射 Linux 用户 home 下的
+  业务用户目录，例如 `/home/ablinux1/alice/Downloads`）：启动参数设置
+  `SELKIES_FILE_MANAGER_PATH` 为该目录，并按业务用户 ID 严格校验（拒绝 `/`、`\`、空白与
+  控制字符、`.`/`..`、绝对路径等）后，从 home 目录 fd 逐段 `O_NOFOLLOW` 创建/校验
+  `<业务用户ID>/Downloads`，拒绝软链、非目录与越界路径，root 运行时也只通过已打开 fd 做
+  `fchown`/`fchmod`，确保目录位于 `identity.home` 内且归属映射 Linux 用户（PUID/PGID）并可写。
+  同时为该用户生成仅包含 `{"DownloadDirectory": "<下载目录>"}` 的 Chromium managed policy
+  （`run/browser-runtimes/policies/<safe-user-key>/agent-bridge-downloads.json`，文件 0600、
+  目录 0700、属主为映射 Linux 用户），只读挂载到容器 `/etc/chromium/policies/managed`，
+  固定容器内 Chromium 的默认下载目录。下载目录由业务用户与组映射决定，不随工作台目标变化；
+  下载目录、策略内容与受管浏览器规则版本纳入 `config_digest`，变化时重建容器；停止、回收或
+  启动失败会清理策略目录与状态，但保留用户下载目录及文件。Selkies 侧栏「文件」入口列出该目录，
+  上传落同一目录、下载经平台代理返回；Selkies 2.3.1 自身也会拒绝 `..` 越界与软链上传/下载
+  （实测分别返回 403/400）。本地浏览器与容器之间因此多了一条文件传输通道，访问仍需通过
+  平台登录与每容器随机 Selkies Basic Auth，容器端口不直接暴露。
   Podman 4.9 下对 Chromium/Selkies 直接 `rm -f` 的优雅停止可能超过 10 秒并让容器停在
   `Stopping`：停止路径先执行 `podman stop -t 2 <ref>`（超时自动 SIGKILL）再
   `podman rm -f <ref>`，Docker 保持 `rm -f` 原行为；停止浏览器会话期间工作台代理会跳过
@@ -338,8 +352,8 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   启动到新目标并在消费票据后完成切换；若 exec 启动失败、超时/异常、或票据在超时内未被
   消费（Chromium 崩溃/卡死、锁残留、显示异常等），服务会撤销未消费票据、不更新目标
   状态并回落到回收并重建容器。容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问
-  地址、小组归属/映射 Linux 用户或 https 证书 SPKI 变化、容器已停止或 Selkies 不健康、
-  正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。**旧应用窗口影响**：切换
+  地址、小组归属/映射 Linux 用户、下载目录/受管浏览器规则版本或 https 证书 SPKI 变化、
+  容器已停止或 Selkies 不健康、正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。**旧应用窗口影响**：切换
   目标不会关闭旧的无边框应用窗口，旧工作台页面仍在同一 Chromium 中运行，其后台请求可能继续刷新
   旧工作台 runtime 的活跃时间，甚至把已停止的旧 runtime 按需拉起；需要时请手动关闭旧
   应用窗口或停止对应 runtime。`browser/stop` 仍明确停止容器并保留停止期间的 runtime

@@ -518,11 +518,21 @@ LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 lo
 模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
 `--user-data-dir`；仅放行 `server.toml` 的 `ssl_certfile` 这一张服务器证书，禁止使用全局
 `--ignore-certificate-errors`，http 模式不追加）；并显式设置
+`SELKIES_FILE_MANAGER_PATH=/home/<linux-user>/<业务用户ID>/Downloads`、
 `SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 覆盖
 `HARDEN_DESKTOP=true` 的默认关闭，恢复文件侧栏与上传/下载（不要打开
-`SELKIES_UI_SIDEBAR_SHOW_APPS`、终端/sudo 或其他 HARDEN 限制）。上传默认落地容器内
-`~/Desktop`（位于持久 `/config` 下）；本地浏览器与容器之间因此多了一条文件传输通道，
-仍须平台登录 + 每容器随机 Selkies Basic Auth，不直接暴露容器端口。
+`SELKIES_UI_SIDEBAR_SHOW_APPS`、终端/sudo 或其他 HARDEN 限制）。下载目录、侧栏文件浏览与
+上传/下载统一为 `<identity.home>/<业务用户ID>/Downloads`（容器内同路径挂载）：业务用户 ID
+按单个路径段严格校验（拒绝 `/`、`\`、空白/控制字符、`.`/`..` 与绝对路径），启动前从 home
+目录 fd 逐段 `O_NOFOLLOW` 创建/校验 `<业务用户ID>/Downloads` 并拒绝软链、非目录与越界，
+root 也仅通过已打开 fd 做 `fchown`/`fchmod` 确保归属映射 Linux 用户且属主可读写；
+Chromium `DownloadDirectory` managed policy 按用户生成在
+`run/browser-runtimes/policies/<safe-user-key>/agent-bridge-downloads.json`（0600，目录 0700，
+属主为映射用户）并只读挂载到 `/etc/chromium/policies/managed`。下载目录、策略内容与受管
+浏览器规则版本纳入 `config_digest`：目标切换复用不变，下载目录或归属/配置变化时重建；
+停止/回收/启动失败清理策略目录但保留用户下载文件。Selkies 2.3.1 自身拒绝 `..` 越界与软链
+上传/下载（实测 403/400）；本地浏览器与容器之间因此多了一条文件传输通道，仍须平台登录 +
+每容器随机 Selkies Basic Auth，不直接暴露容器端口。
 挂载 `<linux home>` 同路径读写（按 Owner 需求）和
 `$AGENT_BRIDGE_ROOT/data/browser-profiles/<user-key>/` 到 `/config`；root 运行时创建
 目录后 chown 到目标 Linux uid/gid。容器配置项（开关、镜像、空闲阈值、最大容器数 1–50
@@ -530,7 +540,7 @@ LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 lo
 `dsh_runtime_config` 并与现有运行配置共用 edit_token 快照；`browser_internal_base_url`
 留空时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<svc port>`（http
 模式 `http`、https 模式 `https`；回环/通配监听替换主机名）。容器兼容性（`group_key` / `linux_user` / `config_digest`（镜像/内存/CPU/内部地址/证书
-SPKI）与容器存活、Selkies 健康、未处于 stopping）与工作台目标分开判断：同一业务用户在
+SPKI/下载目录与受管浏览器规则版本）与容器存活、Selkies 健康、未处于 stopping）与工作台目标分开判断：同一业务用户在
 容器兼容且目标（agent / scope / profile_key / runtime_started_at / target_path）变化时，
 必须复用现有容器与容器内 Chromium 进程，不停止/重建容器——服务签发新的一次性票据
 （`track_consumption=True`），经 `docker/podman exec -d` 以映射 Linux 用户 uid/gid 调用

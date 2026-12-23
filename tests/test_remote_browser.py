@@ -28,9 +28,13 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_BOOTSTRAP_TTL_SECONDS,
     BROWSER_CHROMIUM_LOCALE_FLAGS,
     BROWSER_CHROMIUM_APP_FLAG,
+    BROWSER_CHROMIUM_POLICY_MOUNT_DIR,
     BROWSER_CHROMIUM_STARTUP_FLAGS,
     BROWSER_CHROMIUM_WRAPPER,
     BROWSER_CONTAINER_ENV_WRAPPER,
+    BROWSER_DOWNLOAD_DIRNAME,
+    BROWSER_DOWNLOAD_POLICY_FILENAME,
+    BROWSER_FILE_MANAGER_ENV,
     BROWSER_LANGUAGE,
     BROWSER_LOCALE,
     BROWSER_PROXY_PREFIX,
@@ -44,7 +48,10 @@ from agent_bridge.agent_workspace.browser_service import (
     DockerCliBrowserRuntime,
     _basic_auth_header,
     _user_path_key,
+    browser_download_dir,
+    browser_download_policy,
     certificate_spki_sha256_base64,
+    prepare_browser_download_dir,
     sanitize_browser_text,
 )
 from agent_bridge.core.logging import redact_ticket_query
@@ -476,6 +483,24 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert env["SELKIES_FILE_TRANSFERS"] == "upload,download"
     assert env["SELKIES_UI_SIDEBAR_SHOW_FILES"] == "true"
     assert "SELKIES_UI_SIDEBAR_SHOW_APPS" not in env
+    # 下载目录与 Selkies 侧栏文件浏览器共用 <linux home>/<业务用户 ID>/Downloads。
+    expected_download_dir = linux_home / "user1" / "Downloads"
+    assert expected_download_dir == browser_download_dir(linux_home, "user1")
+    assert env[BROWSER_FILE_MANAGER_ENV] == str(expected_download_dir)
+    assert expected_download_dir.is_dir()
+    assert expected_download_dir.stat().st_uid == os.getuid()
+    assert expected_download_dir.stat().st_gid == os.getgid()
+    assert expected_download_dir.stat().st_mode & 0o700 == 0o700
+    policy_dir = service.browser._policy_dir("user1")
+    policy_file = policy_dir / BROWSER_DOWNLOAD_POLICY_FILENAME
+    assert policy_dir.is_dir()
+    assert policy_file.stat().st_mode & 0o777 == 0o600
+    assert json.loads(policy_file.read_text(encoding="utf-8")) == browser_download_policy(
+        expected_download_dir
+    )
+    assert (
+        f"type=bind,src={policy_dir},dst={BROWSER_CHROMIUM_POLICY_MOUNT_DIR},readonly" in args
+    )
     assert env["SUBFOLDER"] == BROWSER_PROXY_PREFIX
     state_path = service.browser._state_path("user1")
     assert state_path.exists()
@@ -487,6 +512,9 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert secret_path.read_text() == state["selkies_password"]
     assert f"type=bind,src={secret_path},dst=/run/agent-bridge-selkies-password,readonly" in args
     assert state["secret_file"] == str(secret_path)
+    assert state["download_dir"] == str(expected_download_dir)
+    assert state["download_policy_dir"] == str(policy_dir)
+    assert state["file_manager_path"] == str(expected_download_dir)
     assert state["container_id"] == docker.runs[0]["container_id"]
     assert state["target_key"].startswith("dsh:personal:")
     assert state["image"] == "lscr.io/linuxserver/chromium:version-4e17f678"
@@ -547,6 +575,193 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     runtime_rows = service.browser.list_runtimes("root")
     assert runtime_rows and "selkies_password" not in runtime_rows[0]
     assert runtime_rows[0]["selkies_auth_enabled"] is True
+
+
+def test_browser_download_dir_rejects_invalid_ids_symlinks_and_creates_owner_dirs(
+    tmp_path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    uid, gid = os.getuid(), os.getgid()
+    for bad in (
+        "",
+        "   ",
+        " alice ",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "/etc",
+        "alice bob",
+        "alice\nbob",
+        "bad\x00id",
+        "../x",
+    ):
+        with pytest.raises(ValidationError):
+            browser_download_dir(home, bad)
+        with pytest.raises(ValidationError):
+            prepare_browser_download_dir(home, bad, uid=uid, gid=gid)
+
+    # <user_id> 子目录是软链：拒绝创建/chown，且不触碰软链目标。
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (home / "user1").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValidationError):
+        prepare_browser_download_dir(home, "user1", uid=uid, gid=gid)
+    assert list(outside.iterdir()) == []
+
+    # Downloads 是软链：同样拒绝。
+    (home / "user1").unlink()
+    user_dir = home / "user1"
+    user_dir.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    (user_dir / "Downloads").symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValidationError):
+        prepare_browser_download_dir(home, "user1", uid=uid, gid=gid)
+    assert list(target.iterdir()) == []
+
+    # Downloads 是普通文件：拒绝。
+    (user_dir / "Downloads").unlink()
+    (user_dir / "Downloads").write_text("x", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        prepare_browser_download_dir(home, "user1", uid=uid, gid=gid)
+    (user_dir / "Downloads").unlink()
+
+    # home 本身为软链：拒绝。
+    home_link = tmp_path / "home-link"
+    home_link.symlink_to(home, target_is_directory=True)
+    with pytest.raises(ValidationError):
+        prepare_browser_download_dir(home_link, "user1", uid=uid, gid=gid)
+
+    # 缺失目录被安全创建，归属映射用户且属主可读写进入。
+    created = prepare_browser_download_dir(home, "user1", uid=uid, gid=gid)
+    assert created == home / "user1" / BROWSER_DOWNLOAD_DIRNAME
+    info = created.stat()
+    assert info.st_uid == uid and info.st_gid == gid
+    assert info.st_mode & 0o700 == 0o700
+
+    # 已存在目录缺少属主权限时补齐，不删除用户已有内容。
+    (created / "keep.txt").write_text("keep", encoding="utf-8")
+    created.chmod(0o555)
+    prepare_browser_download_dir(home, "user1", uid=uid, gid=gid)
+    assert created.stat().st_mode & 0o700 == 0o700
+    assert (created / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_ensure_session_rejects_unsafe_download_dir_and_rebuilds_on_home_change(
+    service, linux_home, tmp_path
+) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (linux_home / "user1").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValidationError, match="软链|不安全"):
+        service.browser.ensure_session(
+            "user1",
+            user_name="用户一",
+            agent="dsh",
+            scope="personal",
+            profile_key=None,
+            target_path="/agent-workspace/",
+        )
+    assert docker.runs == []
+    assert not (outside / "Downloads").exists()
+    assert service.browser._read_state("user1") is None
+    (linux_home / "user1").unlink()
+
+    # 正常启动后记录下载目录、策略文件与侧栏路径。
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+    state = service.browser._read_state("user1")
+    assert state["download_dir"] == str(linux_home / "user1" / "Downloads")
+    assert state["file_manager_path"] == state["download_dir"]
+    policy_dir = service.browser._policy_dir("user1")
+    policy_file = policy_dir / BROWSER_DOWNLOAD_POLICY_FILENAME
+    assert json.loads(policy_file.read_text(encoding="utf-8"))["DownloadDirectory"] == state[
+        "download_dir"
+    ]
+
+    # 同一目标与目标切换复用容器时不删除策略目录。
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="shared",
+        profile_key=None,
+        target_path="/agent-workspace-shared/",
+    )
+    assert len(docker.runs) == 1
+    assert policy_file.exists()
+
+    # Linux home 变化 → 下载目录变化 → config_digest 变化，必须重建容器并更新策略。
+    new_home = tmp_path / "new-home"
+    new_home.mkdir()
+    service.browser._passwd_lookup = _make_passwd_lookup(new_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="shared",
+        profile_key=None,
+        target_path="/agent-workspace-shared/",
+    )
+    assert len(docker.runs) == 2
+    new_state = service.browser._read_state("user1")
+    new_download = new_home / "user1" / "Downloads"
+    assert new_state["download_dir"] == str(new_download)
+    assert new_download.is_dir()
+    assert json.loads(policy_file.read_text(encoding="utf-8"))["DownloadDirectory"] == str(
+        new_download
+    )
+
+    # 停止会话清理策略目录与运行状态，但保留用户下载目录与文件。
+    (new_download / "downloaded.txt").write_text("payload", encoding="utf-8")
+    assert service.browser.stop_user_session("user1")["stopped"] is True
+    assert not policy_dir.exists()
+    assert (new_download / "downloaded.txt").read_text(encoding="utf-8") == "payload"
+    assert service.browser._read_state("user1") is None
+
+
+def test_recover_and_stop_all_remove_download_policy_leftovers(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    policy_dir = service.browser._policy_dir("user1")
+    assert policy_dir.is_dir()
+    service.browser.recover()
+    assert not policy_dir.exists()
+    assert not service.browser._policy_root_dir().exists()
+    assert (linux_home / "user1" / "Downloads").is_dir()
+    # 重建后 stop_all 同步清理。
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert policy_dir.is_dir()
+    service.browser.stop_all()
+    assert not policy_dir.exists()
+    assert not service.browser._policy_root_dir().exists()
+    assert linux_home.exists()
 
 
 def test_target_switch_reuses_container_across_agent_scope_profile_and_runtime(
