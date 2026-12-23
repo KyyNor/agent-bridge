@@ -1,4 +1,4 @@
-import type { WorkspaceAgent, WorkspaceAgentDescriptor } from '../api/types'
+import type { WorkspaceAgent, WorkspaceAgentDescriptor, WorkspaceScope } from '../api/types'
 import { workspaceAgentLabel, workspaceAgentSupportsTerminal } from './workspaceAgents'
 
 /** Web 工作台采用 Chrome 111 基线；未知内核保守检测必要特性。 */
@@ -115,6 +115,11 @@ export function workspaceNoAvailableModeReason(
     || '无法获取远程浏览器状态。'
   const webReason = options.webUnavailableReason || 'Web 工作台不可用。'
   return `当前没有可用的工作台界面：${browserReason}；${workspaceAgentLabel(agent)} 暂不支持网页终端；${webReason}`
+}
+
+/** 网页终端仅支持个人范围：终端模式下的有效范围统一收敛为 personal。 */
+export function workspaceScopeForMode(scope: WorkspaceScope, mode: WorkspaceMode): WorkspaceScope {
+  return mode === 'terminal' ? 'personal' : scope
 }
 
 export function parseWorkspaceMode(value: unknown): WorkspaceMode | null {

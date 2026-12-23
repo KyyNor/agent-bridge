@@ -12,6 +12,7 @@ import {
   defaultWorkspaceMode,
   defaultWorkspaceModeForAvailability,
   workspaceAgentModeAvailability,
+  workspaceScopeForMode,
   type WorkspaceMode,
   type WorkspaceModeAvailabilityOptions,
 } from './workspaceBrowser'
@@ -41,11 +42,13 @@ export function defaultWorkspaceModeForAgent(
   )
 }
 
-/** ``/workspace/live`` 的查询参数；进入页与侧栏快捷入口共用。 */
+/** ``/workspace/live`` 的查询参数；进入页与侧栏快捷入口共用。
+ *  已确定终端模式时范围收敛为 personal（网页终端仅支持个人范围）；未确定 mode
+ *  时保留记忆的 scope，由直达页按实际可用性解析模式后再收敛。 */
 export function workspaceLiveQuery(selection: WorkspaceEntrySelection): Record<string, string> {
   return {
     agent: selection.agent,
-    scope: selection.scope,
+    scope: selection.mode ? workspaceScopeForMode(selection.scope, selection.mode) : selection.scope,
     ...(selection.mode ? { mode: selection.mode } : {}),
     ...(selection.profileKey ? { profile: selection.profileKey } : {}),
   }

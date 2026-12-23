@@ -247,7 +247,8 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 快捷入口未显式指定 `mode` 时由 `/workspace/live` 读取 `/agents` 的
 `supports_browser`/`browser_available`/`supports_terminal` 与安全上下文决定默认/回退
 （远程浏览器不可用回退网页终端），全部不可用时展示错误与「返回工作台入口」，
-默认远程浏览器启动失败且终端可用时提供「改用网页终端」。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
+默认远程浏览器启动失败且终端可用时提供「改用网页终端」；回退网页终端或改用终端时
+将有效 scope 收敛为 `personal` 并同步路由 query（网页终端仅支持个人范围）。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
 在公共路由 `POST /api/v1/agent-workspace/workspace/authorize` 与 `/runtime/ensure`
 （含 `/api/v1/dsh/*` 别名）校验 `mode=web` 并抛出 `ValidationError`，不触碰/启动
 runtime。状态查询、停止、工作台反向代理与远程浏览器会话路由（内部直接调用 runtime

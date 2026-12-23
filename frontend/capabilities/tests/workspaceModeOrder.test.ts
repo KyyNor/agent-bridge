@@ -125,6 +125,8 @@ test('缺省 mode 的直达页读取 /agents 可用性后再决定默认/回退�
   assert.match(live, /normalizeWorkspaceMode\(route\.query\.mode, availability\)/)
   assert.match(live, /!hasAvailableWorkspaceMode\(availability\)/)
   assert.match(live, /workspaceNoAvailableModeReason\(agent\.value, descriptor, options\)/)
+  assert.match(live, /convergeScopeForMode\(mode\.value\)/)
+  assert.match(live, /workspaceScopeForMode\(scope\.value, nextMode\)/)
   assert.match(live, /返回工作台入口/)
   assert.match(live, /改用网页终端/)
   // 默认/回落必须同时考虑安全上下文、browser_available 与终端支持。

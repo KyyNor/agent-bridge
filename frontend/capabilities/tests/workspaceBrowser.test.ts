@@ -15,6 +15,7 @@ import {
   webWorkspaceUnavailableReason,
   workspaceAgentModeAvailability,
   workspaceNoAvailableModeReason,
+  workspaceScopeForMode,
 } from '../src/lib/workspaceBrowser'
 const features = { hasOwn: true, clone: true, colorMix: true }
 test('Chrome 90 即使有垫片也不能进入第三方 Web，111 才放行', () => {
@@ -167,6 +168,11 @@ test('Agent 目录可用性组合：安全上下文、browser_available、终端
   assert.match(reason, /Docker 不可用/)
   assert.match(reason, /Orca 暂不支持网页终端/)
   assert.match(reason, /Web 工作台已临时禁用/)
+  // 网页终端仅支持个人范围。
+  assert.equal(workspaceScopeForMode('shared', 'terminal'), 'personal')
+  assert.equal(workspaceScopeForMode('personal', 'terminal'), 'personal')
+  assert.equal(workspaceScopeForMode('shared', 'browser'), 'shared')
+  assert.equal(workspaceScopeForMode('shared', 'web'), 'shared')
 })
 
 test('远程浏览器要求安全上下文：HTTPS、localhost 与回环地址允许，外部 HTTP 禁用并说明原因', () => {

@@ -10,6 +10,7 @@ import {
   parseWorkspaceMode,
   workspaceAgentModeAvailability,
   workspaceNoAvailableModeReason,
+  workspaceScopeForMode,
   type WorkspaceMode,
   type WorkspaceModeAvailability,
 } from '../../lib/workspaceBrowser'
@@ -55,7 +56,7 @@ const mode = ref<WorkspaceMode>(
 )
 const resolvedAvailability = ref<WorkspaceModeAvailability | null>(null)
 const noAvailableMode = ref(false)
-const scope = computed(() => normalizeWorkspaceScope(route.query.scope))
+const scope = ref(normalizeWorkspaceScope(route.query.scope))
 const agentLabel = computed(() => workspaceAgentLabel(agent.value))
 const title = computed(() => workspaceTitle(agent.value, scope.value))
 const displayTitle = computed(() => mode.value === 'browser' ? `远程浏览器 · ${title.value}` : title.value)
@@ -72,10 +73,25 @@ onMounted(async () => {
     await resolveDefaultMode()
     if (noAvailableMode.value) return
   }
+  convergeScopeForMode(mode.value)
   if (mode.value === 'terminal') phase.value = 'choosing'
   else void enterWorkspace()
 })
 onUnmounted(stopKeepAlive)
+
+/** 网页终端仅支持个人范围：进入终端模式时收敛有效 scope 并同步 URL 查询串。 */
+function convergeScopeForMode(nextMode: WorkspaceMode) {
+  if (nextMode !== 'terminal') return
+  const converged = workspaceScopeForMode(scope.value, nextMode)
+  if (converged === scope.value) return
+  scope.value = converged
+  if (route.query.scope !== converged) {
+    void router.replace({
+      path: route.path,
+      query: { ...route.query, scope: converged },
+    })
+  }
+}
 
 /** 缺省 mode 时读取 `/agents` 的实际可用性，避免远程浏览器不可用时直接进入报错页。 */
 async function resolveDefaultMode() {
@@ -107,6 +123,7 @@ function backToWorkspace() {
 
 function switchToTerminal() {
   mode.value = 'terminal'
+  convergeScopeForMode(mode.value)
   errorMessage.value = ''
   phase.value = 'choosing'
 }

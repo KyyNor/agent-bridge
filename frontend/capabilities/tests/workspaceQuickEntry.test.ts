@@ -357,6 +357,52 @@ test('workspaceLiveQuery 在未确定 mode 时省略 mode 字段', () => {
   })
 })
 
+test('已确定终端模式时查询串把 scope 收敛为 personal，其他模式保留原范围', () => {
+  assert.deepEqual(workspaceLiveQuery({
+    agent: 'dsh',
+    scope: 'shared',
+    profileKey: '',
+    mode: 'terminal',
+  }), {
+    agent: 'dsh',
+    scope: 'personal',
+    mode: 'terminal',
+  })
+  assert.deepEqual(workspaceLiveQuery({
+    agent: 'dsh',
+    scope: 'shared',
+    profileKey: '',
+    mode: 'browser',
+  }), {
+    agent: 'dsh',
+    scope: 'shared',
+    mode: 'browser',
+  })
+  // 未确定 mode 时保留记忆的 shared，由 /workspace/live 按可用性决定是否回退并收敛。
+  assert.deepEqual(workspaceLiveQuery({
+    agent: 'dsh',
+    scope: 'shared',
+    profileKey: '',
+  }), {
+    agent: 'dsh',
+    scope: 'shared',
+  })
+})
+
+test('快捷入口显式终端模式时把记忆的 shared 收敛为 personal', () => {
+  const stub = installWindowStub()
+  try {
+    writePreferredSelection({ agent: 'dsh', scope: 'shared', profileKey: '' })
+    const { router, calls } = installRouterStub()
+    const { open } = recordOpener()
+    assert.equal(openLastWorkspace(router, { mode: 'terminal', open }), true)
+    assert.equal(calls[0].query.mode, 'terminal')
+    assert.equal(calls[0].query.scope, 'personal')
+  } finally {
+    stub.restore()
+  }
+})
+
 test('显式打开工作台复用同一套参数拼接', () => {
   const { router, calls } = installRouterStub()
   const { opened, open } = recordOpener()

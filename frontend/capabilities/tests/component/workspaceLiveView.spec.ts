@@ -6,6 +6,13 @@ import { api } from '../../src/api/client'
 import type { WorkspaceAgent, WorkspaceAgentDescriptor } from '../../src/api/types'
 import WorkspaceLiveView from '../../src/views/workspace/WorkspaceLiveView.vue'
 
+vi.mock('../../src/components/dsh/WorkspaceTerminal.vue', () => ({
+  default: { template: '<div data-testid="terminal" />' },
+}))
+vi.mock('../../src/components/dsh/WorkspaceFiles.vue', () => ({
+  default: { template: '<div />' },
+}))
+
 function descriptor(agent: WorkspaceAgent, overrides: Partial<WorkspaceAgentDescriptor> = {}): WorkspaceAgentDescriptor {
   return {
     agent,
@@ -47,6 +54,14 @@ async function mountLive(query: string) {
   return { wrapper, router }
 }
 
+async function startChosenDirectory(wrapper: Awaited<ReturnType<typeof mountLive>>['wrapper']) {
+  const start = wrapper.findAll('button').find(item => item.text() === '在此目录启动')
+  expect(start).toBeDefined()
+  expect(start!.attributes('disabled')).toBeUndefined()
+  await start!.trigger('click')
+  await flushPromises()
+}
+
 describe('WorkspaceLiveView 缺省模式解析', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -78,6 +93,43 @@ describe('WorkspaceLiveView 缺省模式解析', () => {
     expect(api.startBrowserSession).not.toHaveBeenCalled()
     expect(api.browseTerminalDirectories).toHaveBeenCalledWith('dsh', undefined)
     expect(wrapper.text()).toContain('选择终端启动目录')
+  })
+
+  it('记忆 scope=shared 回退网页终端时收敛为个人范围并同步 URL，选完目录可正常启动', async () => {
+    const { wrapper, router } = await mountLive('agent=dsh&scope=shared')
+    expect(router.currentRoute.value.query.scope).toBe('personal')
+    expect(api.browseTerminalDirectories).toHaveBeenCalledWith('dsh', undefined)
+    expect(wrapper.text()).toContain('选择终端启动目录')
+    await startChosenDirectory(wrapper)
+    expect(api.startTerminal).toHaveBeenCalledWith('dsh', '/home/demo', null)
+    expect(wrapper.text()).not.toContain('网页终端目前仅支持个人范围')
+    expect(wrapper.find('[data-testid="terminal"]').exists()).toBe(true)
+  })
+
+  it('浏览器启动失败后改用网页终端时也把 shared 收敛为 personal 并同步 URL', async () => {
+    vi.mocked(api.listWorkspaceAgents).mockResolvedValue([descriptor('dsh')])
+    vi.mocked(api.startBrowserSession).mockRejectedValue(new Error('容器启动失败'))
+    const { wrapper, router } = await mountLive('agent=dsh&scope=shared')
+    expect(api.startBrowserSession).toHaveBeenCalledWith('dsh', 'shared', null)
+    expect(wrapper.text()).toContain('改用网页终端')
+    const fallback = wrapper.findAll('button').find(item => item.text() === '改用网页终端')
+    expect(fallback).toBeDefined()
+    await fallback!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.scope).toBe('personal')
+    expect(wrapper.text()).toContain('选择终端启动目录')
+    await startChosenDirectory(wrapper)
+    expect(api.startTerminal).toHaveBeenCalledWith('dsh', '/home/demo', null)
+    expect(wrapper.text()).not.toContain('网页终端目前仅支持个人范围')
+  })
+
+  it('显式 mode=terminal 且 scope=shared 也收敛为 personal', async () => {
+    const { wrapper, router } = await mountLive('agent=dsh&scope=shared&mode=terminal')
+    expect(router.currentRoute.value.query.scope).toBe('personal')
+    expect(wrapper.text()).toContain('选择终端启动目录')
+    await startChosenDirectory(wrapper)
+    expect(api.startTerminal).toHaveBeenCalledWith('dsh', '/home/demo', null)
+    expect(wrapper.text()).not.toContain('网页终端目前仅支持个人范围')
   })
 
   it('缺省 mode 且远程浏览器与网页终端均不可用时展示明确错误与返回入口', async () => {
