@@ -327,6 +327,13 @@ def test_orca_authorize_starts_with_isolated_profile_and_captures_pairing(
     assert env["DSH_HOME"] == settings["agentDefaultEnv"]["dsh"]["DSH_HOME"]
     assert "agentCmdOverrides" not in settings
     assert capability.token not in json.dumps(settings)
+    # 托管默认：Chat 交互面 + 仅启用 dsh/pi/opencode2（不依赖是否选择 Profile）
+    from agent_bridge.agent_workspace import orca_injection
+
+    assert settings["agentDefaultSurface"] == "chat"
+    assert settings["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
     # 公开状态不暴露配对秘密或进程内部细节
     public = service.orca.runtime_status("user1")
     assert "auth_secret" not in public and "pairing_url" not in public
@@ -464,7 +471,13 @@ def test_orca_startup_fails_when_web_client_is_missing(
     # 启动失败也要恢复能力平面设置并清理托管文件
     config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
     assert not (config_dir / ".agent-bridge" / "capability").exists()
-    assert "agentDefaultEnv" not in _read_orca_settings(config_dir)
+    settings = _read_orca_settings(config_dir)
+    assert "agentDefaultEnv" not in settings
+    assert "agentDefaultSurface" not in settings
+    assert "disabledTuiAgents" not in settings
+    assert not (
+        config_dir / ".agent-bridge" / "orca-defaults-state.json"
+    ).exists()
 
 
 # -- 代理路由与引导页 --
@@ -505,6 +518,29 @@ def test_bootstrap_html_rewrites_endpoint_to_proxy_ws() -> None:
     assert "endpoint" not in offer
     assert offer["deviceToken"] == "device-token-1"
     assert offer["v"] == 2
+
+
+def test_bootstrap_html_seeds_orca_web_defaults_in_local_storage() -> None:
+    from agent_bridge.agent_workspace import orca_injection
+
+    html = build_browser_bootstrap_html(
+        pairing_url=_pairing_url(49000), prefix=ORCA_PERSONAL_PROXY_PREFIX
+    )
+    assert "__MANAGED_DEFAULTS_JSON__" not in html
+    assert "__SETTINGS_STORAGE_KEY_JSON__" not in html
+    assert "__DEFAULTS_MARKER_KEY_JSON__" not in html
+    assert f'var settingsStorageKey = "{orca_injection.ORCA_WEB_SETTINGS_STORAGE_KEY}";' in html
+    assert f'var defaultsMarkerKey = "{orca_injection.ORCA_WEB_DEFAULTS_MARKER_KEY}";' in html
+    assert "seedManagedDefaults();" in html
+    match = re.search(r"var managedDefaults = (\{.*?\});", html, re.S)
+    assert match is not None
+    managed = json.loads(match.group(1))
+    assert managed == orca_injection.managed_orca_defaults()
+    assert managed["agentDefaultSurface"] == "chat"
+    assert len(managed["disabledTuiAgents"]) == 44
+    assert "claude" in managed["disabledTuiAgents"]
+    for enabled in ("dsh", "pi", "opencode2"):
+        assert enabled not in managed["disabledTuiAgents"]
 
 
 class _FakeRuntime:
@@ -1131,6 +1167,69 @@ def test_orca_lifecycle_stop_and_idle_reap(
     assert reaped == ["user1"]
     assert second_pid in launcher.terminated
     assert not state_path.exists()
+
+
+def test_orca_defaults_apply_without_profile_and_restore_on_stop(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    from agent_bridge.agent_workspace import orca_injection
+
+    configure_runtime(service)
+    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+
+    started = service.orca.authorize_workspace("user1", profile_key=None)
+    assert started["status"] == "running"
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "user1"
+    settings = _read_orca_settings(config_dir)
+    assert settings["agentDefaultSurface"] == "chat"
+    assert settings["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    assert "agentDefaultEnv" not in settings
+    assert (config_dir / ".agent-bridge" / "orca-defaults-state.json").is_file()
+
+    stopped = service.orca.stop_runtime("user1")
+    assert stopped["stopped"] is True
+    restored = _read_orca_settings(config_dir)
+    assert "agentDefaultSurface" not in restored
+    assert "disabledTuiAgents" not in restored
+    assert not (
+        config_dir / ".agent-bridge" / "orca-defaults-state.json"
+    ).exists()
+
+    # 重启后重新注入托管默认，停止时依旧按原值恢复
+    service.orca.authorize_workspace("user1", profile_key=None)
+    restarted = _read_orca_settings(config_dir)
+    assert restarted["agentDefaultSurface"] == "chat"
+    assert restarted["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    service.orca.stop_runtime("user1")
+    assert "agentDefaultSurface" not in _read_orca_settings(config_dir)
+
+
+def test_orca_shared_scope_applies_defaults_and_restores(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    from agent_bridge.agent_workspace import orca_injection
+
+    configure_runtime(service)
+    install_fakes(service, home, passwd_lookup, monkeypatch)
+
+    service.orca.authorize_workspace("user1", profile_key="safe", scope="shared")
+    config_dir = home / "groupa" / ".config" / "agent-bridge" / "orca" / "groupa"
+    settings = _read_orca_settings(config_dir)
+    assert settings["agentDefaultSurface"] == "chat"
+    assert settings["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    assert "agentDefaultEnv" in settings
+
+    service.orca.stop_runtime("user1", scope="shared")
+    restored = _read_orca_settings(config_dir)
+    assert "agentDefaultSurface" not in restored
+    assert "disabledTuiAgents" not in restored
+    assert "agentDefaultEnv" not in restored
 
 
 def test_orca_stop_runtime_restores_injected_settings(

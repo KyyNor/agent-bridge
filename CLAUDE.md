@@ -344,6 +344,23 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   使用），不注册 `TERMINAL_ADAPTERS`；远程浏览器会话 schema 与 `ALLOWED_NEXT_PREFIXES`
   必须覆盖 `orca` 与 `/agent-workspace-orca/`、`/agent-workspace-orca-shared/`，进入时先按
   所选 Profile/范围授权并启动/复用 Orca runtime。
+- **托管默认设置**：Orca 启动前无论是否选择 Profile、个人/共享范围，都要把当前
+  Profile 的 `settings` 文档托管为 `agentDefaultSurface: "chat"` 与
+  `disabledTuiAgents` = Orca v1.4.318 全部 47 个 TuiAgent 除去 `dsh`、`pi`、
+  `opencode2` 的 44 个（使新建会话/Agent 默认 Chat 且仅启用这三个 Agent）；
+  `defaultTuiAgent` 与其他用户设置不覆盖。状态写入独立
+  `<config_dir>/.agent-bridge/orca-defaults-state.json`（0600，记录 `profile_id`/
+  `store_kind` 与原值），与能力平面 `capability/state.json` 分开；停止、回收、
+  启动失败、Profile 切换时统一调用 `restore_orca_workspace_injections`，只恢复
+  仍等于注入值的键，运行期间用户显式修改的值保留。每次启动都会重新注入托管默认，
+  恢复不清除用户修改但下次启动仍回到托管默认；文档必须如实说明这一行为。
+  Orca Web 客户端 v1.4.318 从浏览器 `localStorage["orca.web.settings.v1"]` 读取
+  界面默认交互面与 Agent 启用列表（Host Profile 字段只影响 Host 自启会话），
+  因此根导航 `browser_bootstrap_html` 必须在跳转 `web-index.html` 前合并写入
+  `agentDefaultSurface: "chat"` 与 `disabledTuiAgents`，并用
+  `localStorage["agent-bridge.orca.defaults.v1"]` marker 记录上次托管注入值：
+  首次进入及当前值仍等于上次注入值时更新，保留用户在浏览器里显式改过的单个键；
+  个人与共享前缀都必须生效，禁止只改 Host Profile 而声称 Web UI 默认已切换。
 - **能力平面注入**：Orca 与 DSH/Pi 一样选择/切换 Profile 并签发 capability；
   `agent_workspace/orca_injection.py`（编排与状态恢复）、
   `agent_workspace/orca_profile_store.py`（Orca Profile 存储安全读写）与

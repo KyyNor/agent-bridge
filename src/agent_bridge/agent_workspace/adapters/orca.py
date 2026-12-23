@@ -239,7 +239,86 @@ _BOOTSTRAP_TEMPLATE = """<!doctype html>
         var prefix = __PREFIX_JSON__;
         var offer = __OFFER_JSON__;
         var bootstrapError = __ERROR_JSON__;
+        var managedDefaults = __MANAGED_DEFAULTS_JSON__;
+        var settingsStorageKey = __SETTINGS_STORAGE_KEY_JSON__;
+        var defaultsMarkerKey = __DEFAULTS_MARKER_KEY_JSON__;
         var statusNode = document.getElementById("orca-bootstrap-status");
+        function readJsonValue(raw) {
+          try {
+            return JSON.parse(raw);
+          } catch (error) {
+            return null;
+          }
+        }
+        function sameStringSet(left, right) {
+          if (!Array.isArray(left) || !Array.isArray(right)) return false;
+          var leftSet = {};
+          var rightSet = {};
+          for (var i = 0; i < left.length; i += 1) leftSet[String(left[i])] = true;
+          for (var j = 0; j < right.length; j += 1) rightSet[String(right[j])] = true;
+          var leftKeys = Object.keys(leftSet);
+          if (leftKeys.length !== Object.keys(rightSet).length) return false;
+          for (var k = 0; k < leftKeys.length; k += 1) {
+            if (!rightSet[leftKeys[k]]) return false;
+          }
+          return true;
+        }
+        function seedManagedDefaults() {
+          try {
+            var rawSettings = window.localStorage.getItem(settingsStorageKey);
+            var parsedSettings = rawSettings ? readJsonValue(rawSettings) : {};
+            var settings =
+              parsedSettings && typeof parsedSettings === "object" && !Array.isArray(parsedSettings)
+                ? parsedSettings
+                : {};
+            var marker = readJsonValue(window.localStorage.getItem(defaultsMarkerKey));
+            var injected =
+              marker &&
+              typeof marker === "object" &&
+              marker.injected &&
+              typeof marker.injected === "object" &&
+              !Array.isArray(marker.injected)
+                ? marker.injected
+                : null;
+            var nextInjected = {};
+            var surfaceKey = "agentDefaultSurface";
+            var currentSurface = settings[surfaceKey];
+            // 首次进入直接写入托管默认；之后只在当前值仍等于上次托管注入值时更新，
+            // 保留用户在浏览器里显式改过的取值。
+            if (
+              !injected ||
+              currentSurface === undefined ||
+              currentSurface === injected[surfaceKey]
+            ) {
+              settings[surfaceKey] = managedDefaults[surfaceKey];
+              nextInjected[surfaceKey] = managedDefaults[surfaceKey];
+            } else if (injected[surfaceKey] !== undefined) {
+              nextInjected[surfaceKey] = injected[surfaceKey];
+            }
+            var disabledKey = "disabledTuiAgents";
+            var currentDisabled = settings[disabledKey];
+            var previousDisabled = injected ? injected[disabledKey] : undefined;
+            if (
+              !injected ||
+              currentDisabled === undefined ||
+              currentDisabled === null ||
+              (previousDisabled !== undefined &&
+                sameStringSet(currentDisabled, previousDisabled))
+            ) {
+              settings[disabledKey] = managedDefaults[disabledKey].slice();
+              nextInjected[disabledKey] = managedDefaults[disabledKey].slice();
+            } else if (previousDisabled !== undefined) {
+              nextInjected[disabledKey] = previousDisabled;
+            }
+            window.localStorage.setItem(settingsStorageKey, JSON.stringify(settings));
+            window.localStorage.setItem(
+              defaultsMarkerKey,
+              JSON.stringify({ version: 1, injected: nextInjected })
+            );
+          } catch (error) {
+            // 浏览器禁用 localStorage 时忽略，不能阻塞 Orca 工作台加载。
+          }
+        }
         function showError(message) {
           if (statusNode) statusNode.textContent = message;
         }
@@ -269,6 +348,7 @@ _BOOTSTRAP_TEMPLATE = """<!doctype html>
             location.host +
             prefix +
             "/ws";
+          seedManagedDefaults();
           var pairingCode = "orca://pair?code=" + encodeBase64Url(JSON.stringify(rewritten));
           location.replace(
             prefix + "/web-index.html#pairing=" + encodeURIComponent(pairingCode)
@@ -289,6 +369,15 @@ def build_browser_bootstrap_html(*, pairing_url: str, prefix: str) -> str:
     if normalized_prefix == "/":
         raise ValidationError("Orca 代理前缀不能为空")
     prefix_json = json.dumps(normalized_prefix)
+    managed_defaults_json = json.dumps(
+        orca_injection.managed_orca_defaults(), ensure_ascii=False
+    ).replace("</", "<\\/")
+    settings_storage_key_json = json.dumps(
+        orca_injection.ORCA_WEB_SETTINGS_STORAGE_KEY
+    )
+    defaults_marker_key_json = json.dumps(
+        orca_injection.ORCA_WEB_DEFAULTS_MARKER_KEY
+    )
     sanitized_offer = _sanitize_pairing_offer(pairing_url)
     if sanitized_offer is None:
         offer_json = "null"
@@ -300,6 +389,9 @@ def build_browser_bootstrap_html(*, pairing_url: str, prefix: str) -> str:
         _BOOTSTRAP_TEMPLATE.replace("__PREFIX_JSON__", prefix_json)
         .replace("__OFFER_JSON__", offer_json)
         .replace("__ERROR_JSON__", error_json)
+        .replace("__MANAGED_DEFAULTS_JSON__", managed_defaults_json)
+        .replace("__SETTINGS_STORAGE_KEY_JSON__", settings_storage_key_json)
+        .replace("__DEFAULTS_MARKER_KEY_JSON__", defaults_marker_key_json)
     )
 
 
@@ -360,6 +452,7 @@ class OrcaWorkspaceAdapter:
         )
         capability = workspace.capability if workspace is not None else None
         profile_key = str(workspace.profile_key or "") if workspace is not None else ""
+        capability_applied = False
         if capability is not None and profile_key:
             injected = orca_injection.apply_orca_capability_injection(
                 config_dir=config_dir,
@@ -368,6 +461,7 @@ class OrcaWorkspaceAdapter:
                 mcp_url=self.mcp_url,
                 capability_token=capability.token,
             )
+            capability_applied = True
             # cap 只经 Orca 进程环境传给由其启动的 pi/dsh/opencode，不写进设置库。
             env[orca_injection.ORCA_CAPABILITY_ENV] = capability.token
             # Orca 的 DSH hook 服务读取 process.env.DSH_HOME；与设置里的
@@ -382,6 +476,24 @@ class OrcaWorkspaceAdapter:
             orca_injection.restore_orca_capability_injection(
                 config_dir, uid=identity.uid, gid=identity.gid
             )
+        try:
+            # 无论是否选择能力平面，都托管 Orca 的默认交互面（Chat）与 Agent 启用范围。
+            orca_injection.apply_orca_workspace_defaults(
+                config_dir=config_dir, identity=identity
+            )
+        except Exception:
+            if capability_applied:
+                try:
+                    orca_injection.restore_orca_capability_injection(
+                        config_dir, uid=identity.uid, gid=identity.gid
+                    )
+                except Exception:
+                    logger.warning(
+                        "Orca 默认设置注入失败后恢复能力平面注入失败 runtime=%s",
+                        runtime_key,
+                        exc_info=True,
+                    )
+            raise
         logger.info(
             "Orca 工作台启动准备完成 runtime=%s config_dir=%s command=%s profile=%s",
             runtime_key,
@@ -462,7 +574,7 @@ class OrcaWorkspaceAdapter:
             )
             return False
         try:
-            orca_injection.restore_orca_capability_injection(Path(config_dir))
+            orca_injection.restore_orca_workspace_injections(Path(config_dir))
             return True
         except Exception:
             logger.warning(

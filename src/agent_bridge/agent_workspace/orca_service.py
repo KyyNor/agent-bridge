@@ -114,7 +114,7 @@ class OrcaRuntimeService(WorkspaceRuntimeService):
                 identity = resolve_linux_identity(linux_user, self._passwd_lookup)
                 runtime_owner = linux_user if scope == "shared" else user_id
                 config_dir = self.adapter.config_dir(identity, runtime_owner)
-                orca_injection.restore_orca_capability_injection(
+                orca_injection.restore_orca_workspace_injections(
                     config_dir, uid=identity.uid, gid=identity.gid
                 )
             except Exception:

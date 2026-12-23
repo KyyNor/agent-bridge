@@ -844,3 +844,309 @@ def test_pi_shell_persists_auth_sessions_and_non_mirrored_files_after_restore(
     assert "user-server" in mcp["mcpServers"]
     restored, _ = _read_settings_db(config_dir)
     assert restored == original
+
+
+# -- Orca 工作台托管默认：Chat 交互面与仅启用 dsh/pi/opencode2 --
+
+
+def _read_defaults_state(config_dir: Path) -> dict:
+    return json.loads(
+        (config_dir / ".agent-bridge" / "orca-defaults-state.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+
+def test_defaults_agent_inventory_disables_all_except_dsh_pi_opencode2() -> None:
+    agents = orca_injection.ORCA_TUI_AGENTS
+    enabled = set(orca_injection.ORCA_ENABLED_TUI_AGENTS)
+    disabled = orca_injection.ORCA_DISABLED_TUI_AGENTS
+    assert enabled == {"dsh", "pi", "opencode2"}
+    assert len(agents) == 47 and len(set(agents)) == 47
+    assert len(disabled) == 44 and len(set(disabled)) == 44
+    assert set(disabled) == set(agents) - enabled
+    for excluded in ("claude", "codex", "opencode", "antigravity", "cursor", "gemini"):
+        assert excluded in disabled
+    for included in enabled:
+        assert included in agents and included not in disabled
+
+
+def test_defaults_apply_without_profile_creates_db_and_restores(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    identity = _identity(home)
+
+    result = orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+
+    settings, revision = _read_settings_db(config_dir)
+    assert result["profile_id"] == "local-default"
+    assert result["store_kind"] == "db"
+    assert revision == 1
+    assert settings["agentDefaultSurface"] == "chat"
+    assert settings["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    assert "agentDefaultEnv" not in settings
+    state_path = config_dir / ".agent-bridge" / "orca-defaults-state.json"
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    state = _read_defaults_state(config_dir)
+    assert state["profile_id"] == "local-default"
+    assert state["store_kind"] == "db"
+    assert state["previous"]["agentDefaultSurface"]["present"] is False
+    assert state["previous"]["disabledTuiAgents"]["present"] is False
+
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+
+    restored, revision = _read_settings_db(config_dir)
+    assert revision == 2
+    assert restored == {}
+    assert not state_path.exists()
+    # 幂等：无状态时再次恢复不写库
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+    again, revision_again = _read_settings_db(config_dir)
+    assert again == {} and revision_again == 2
+
+
+def test_defaults_preserve_user_settings_and_restore_original_values(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = {
+        "telemetry": {"disabled": True},
+        "agentDefaultSurface": "terminal",
+        "disabledTuiAgents": ["claude", "codex"],
+        "agentDefaultEnv": {"claude": {"ANTHROPIC_MODEL": "claude-x"}},
+    }
+    _write_settings_db(config_dir, original, revision=4)
+    identity = _identity(home)
+
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+
+    injected, revision = _read_settings_db(config_dir)
+    assert revision == 5
+    assert injected["telemetry"] == {"disabled": True}
+    assert injected["agentDefaultEnv"] == original["agentDefaultEnv"]
+    assert injected["agentDefaultSurface"] == "chat"
+    assert injected["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    state = _read_defaults_state(config_dir)
+    assert state["previous"]["agentDefaultSurface"] == {
+        "present": True,
+        "value": "terminal",
+    }
+    assert state["previous"]["disabledTuiAgents"] == {
+        "present": True,
+        "value": ["claude", "codex"],
+    }
+
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+
+    restored, revision = _read_settings_db(config_dir)
+    assert revision == 6
+    assert restored == original
+
+
+def test_defaults_reapply_is_idempotent_and_keeps_original_previous(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = {"agentDefaultSurface": "terminal", "other": 7}
+    _write_settings_db(config_dir, original, revision=2)
+    identity = _identity(home)
+
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+
+    injected, _ = _read_settings_db(config_dir)
+    assert injected["agentDefaultSurface"] == "chat"
+    assert injected["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    state = _read_defaults_state(config_dir)
+    assert state["previous"]["agentDefaultSurface"] == {
+        "present": True,
+        "value": "terminal",
+    }
+    assert state["previous"]["disabledTuiAgents"]["present"] is False
+
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+    restored, _ = _read_settings_db(config_dir)
+    assert restored == original
+
+
+def test_defaults_restore_does_not_overwrite_user_changes_made_while_running(
+    tmp_path,
+) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = {"agentDefaultSurface": "terminal", "disabledTuiAgents": ["claude"]}
+    _write_settings_db(config_dir, original, revision=2)
+    identity = _identity(home)
+
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+    # 运行期间用户只改了交互面；禁用列表保持注入值。
+    settings, revision = _read_settings_db(config_dir)
+    settings["agentDefaultSurface"] = "terminal"
+    _write_settings_db(config_dir, settings, revision=revision + 1)
+
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+
+    restored, _ = _read_settings_db(config_dir)
+    assert restored["agentDefaultSurface"] == "terminal"
+    assert restored["disabledTuiAgents"] == ["claude"]
+    assert not (config_dir / ".agent-bridge" / "orca-defaults-state.json").exists()
+
+    # 用户改了禁用列表，停止时同样保留用户值。
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+    settings, revision = _read_settings_db(config_dir)
+    settings["disabledTuiAgents"] = ["claude", "codex"]
+    _write_settings_db(config_dir, settings, revision=revision + 1)
+
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+
+    restored, _ = _read_settings_db(config_dir)
+    assert restored["agentDefaultSurface"] == "terminal"
+    assert restored["disabledTuiAgents"] == ["claude", "codex"]
+
+
+def test_defaults_restore_uses_recorded_profile_after_switch(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = {"agentDefaultSurface": "terminal"}
+    _write_settings_db(config_dir, original, revision=3)
+    _write_profile_index(config_dir, "local-default")
+    identity = _identity(home)
+
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+    (config_dir / "profiles" / "work").mkdir(parents=True)
+    _write_profile_index(config_dir, "work")
+
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+
+    restored, _ = _read_settings_db(config_dir, "local-default")
+    assert restored == original
+    assert not (config_dir / "profiles" / "work" / "profile-state.db").exists()
+    assert not (config_dir / ".agent-bridge" / "orca-defaults-state.json").exists()
+
+
+def test_defaults_legacy_json_profile_apply_and_restore(tmp_path) -> None:
+    config_dir = tmp_path / "orca"
+    profile_dir = config_dir / "profiles" / "local-default"
+    profile_dir.mkdir(parents=True)
+    legacy_path = profile_dir / "orca-data.json"
+    original = {
+        "settings": {
+            "agentDefaultSurface": "terminal",
+            "agentDefaultEnv": {"claude": {"X": "1"}},
+        },
+        "ui": {"theme": "dark"},
+    }
+    legacy_path.write_text(json.dumps(original), encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=_identity(home)
+    )
+
+    assert not _db_path(config_dir).exists()
+    injected = json.loads(legacy_path.read_text(encoding="utf-8"))
+    assert injected["ui"] == {"theme": "dark"}
+    assert injected["settings"]["agentDefaultSurface"] == "chat"
+    assert injected["settings"]["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    state = _read_defaults_state(config_dir)
+    assert state["store_kind"] == "json"
+
+    orca_injection.restore_orca_workspace_defaults(config_dir)
+    assert json.loads(legacy_path.read_text(encoding="utf-8")) == original
+
+
+def test_defaults_and_capability_injection_coexist_and_restore_together(
+    tmp_path,
+) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = {
+        "telemetry": {"disabled": True},
+        "agentDefaultSurface": "terminal",
+        "disabledTuiAgents": ["cursor"],
+        "agentDefaultEnv": {"claude": {"X": "1"}},
+    }
+    _write_settings_db(config_dir, original, revision=2)
+    identity = _identity(home)
+
+    orca_injection.apply_orca_capability_injection(
+        config_dir=config_dir,
+        identity=identity,
+        profile_key="safe",
+        mcp_url=MCP_URL,
+        capability_token=TOKEN,
+    )
+    orca_injection.apply_orca_workspace_defaults(
+        config_dir=config_dir, identity=identity
+    )
+
+    injected, _ = _read_settings_db(config_dir)
+    assert injected["telemetry"] == {"disabled": True}
+    assert injected["agentDefaultSurface"] == "chat"
+    assert injected["disabledTuiAgents"] == list(
+        orca_injection.ORCA_DISABLED_TUI_AGENTS
+    )
+    assert injected["agentDefaultEnv"]["dsh"]["DSH_HOME"].endswith("/.agent-bridge/dsh-home")
+    assert (config_dir / ".agent-bridge" / "capability" / "state.json").is_file()
+    assert (config_dir / ".agent-bridge" / "orca-defaults-state.json").is_file()
+
+    orca_injection.restore_orca_workspace_injections(config_dir)
+
+    restored, _ = _read_settings_db(config_dir)
+    assert restored == original
+    assert not (config_dir / ".agent-bridge" / "capability").exists()
+    assert not (config_dir / ".agent-bridge" / "orca-defaults-state.json").exists()
+
+
+def test_defaults_apply_failure_cleans_state_and_preserves_settings(tmp_path, monkeypatch) -> None:
+    config_dir = tmp_path / "orca"
+    config_dir.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    original = {"agentDefaultSurface": "terminal"}
+    _write_settings_db(config_dir, original, revision=2)
+    identity = _identity(home)
+
+    def boom(*args, **kwargs):
+        raise ValidationError("write failed")
+
+    monkeypatch.setattr(orca_injection, "write_storage", boom)
+    with pytest.raises(ValidationError, match="write failed"):
+        orca_injection.apply_orca_workspace_defaults(
+            config_dir=config_dir, identity=identity
+        )
+    assert not (config_dir / ".agent-bridge" / "orca-defaults-state.json").exists()
+    assert _read_settings_db(config_dir)[0] == original
