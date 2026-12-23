@@ -64,9 +64,18 @@ BROWSER_PORT_POOL_SIZE = 50
 MAX_BROWSER_CONTAINERS = BROWSER_PORT_POOL_SIZE
 BROWSER_STARTUP_TIMEOUT_SECONDS = 120.0
 BROWSER_REAP_INTERVAL_SECONDS = 60.0
+# 远程浏览器默认中文语言环境：LinuxServer 入口在设置 LC_ALL 时派生 LANGUAGE/LANG，
+# 并在系统缺少对应 locale 时执行 localedef 生成 zh_CN.UTF-8；固定镜像已含中文字体。
+BROWSER_LOCALE = "zh_CN.UTF-8"
+BROWSER_LANGUAGE = "zh_CN:zh"
+# Chromium 界面语言与页面语言偏好；仅作用于远程浏览器容器内的 Chromium。
+BROWSER_CHROMIUM_LOCALE_FLAGS = "--lang=zh-CN --accept-lang=zh-CN,zh"
 # 容器内 Chromium 启动参数：避免 `/config` 持久化后上次未优雅退出弹出 crash restore
-# 气泡挡住工作台页面。
-BROWSER_CHROMIUM_STARTUP_FLAGS = "--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run"
+# 气泡挡住工作台页面，并默认使用中文界面。
+BROWSER_CHROMIUM_STARTUP_FLAGS = (
+    "--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run "
+    f"{BROWSER_CHROMIUM_LOCALE_FLAGS}"
+)
 # 停止清理失败后的按需启动抑制窗口，避免残留容器继续请求工作台时拉起 runtime。
 BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS = 30.0
 # Podman 4.9 下对 LinuxServer Chromium 直接 `rm -f` 的优雅停止可能超过 10 秒并停留在
@@ -1309,6 +1318,9 @@ class BrowserContainerService:
             "--mount", f"type=bind,src={secret_file},dst={SELKIES_AUTH_PASSWORD_FILE},readonly",
             "--env", f"PUID={identity.uid}",
             "--env", f"PGID={identity.gid}",
+            "--env", f"LANG={BROWSER_LOCALE}",
+            "--env", f"LC_ALL={BROWSER_LOCALE}",
+            "--env", f"LANGUAGE={BROWSER_LANGUAGE}",
             "--env", "TITLE=Agent Bridge",
             "--env", "HARDEN_DESKTOP=true",
             "--env", "START_DOCKER=false",

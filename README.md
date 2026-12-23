@@ -245,6 +245,15 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   每次启动生成
   随机 Selkies Basic Auth 密钥（仅在当前启动期间保存于 0600 状态文件、0600 密钥文件与内存中），启用 `SELKIES_ENABLE_BASIC_AUTH=true` 且只允许目标回环 origin；平台代理在 HTTP
   与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。
+- 容器内默认使用中文语言环境：启动参数注入 `LANG=zh_CN.UTF-8`、`LC_ALL=zh_CN.UTF-8`、
+  `LANGUAGE=zh_CN:zh`，并通过 `CHROME_CLI` 向 Chromium 传 `--lang=zh-CN` 与
+  `--accept-lang=zh-CN,zh`（位于 crash restore 抑制参数之后、https 模式 SPKI 参数与引导 URL
+  之前，引导 URL 始终最后）。固定镜像的 LinuxServer 入口在检测到 `LC_ALL` 时会派生
+  `LANG`/`LANGUAGE`，若系统缺少对应 locale 则用 `localedef` 生成；镜像已预装 Noto Sans CJK
+  中文字体与 Chromium `zh-CN` 语言包，中文界面与页面字体可正常显示。该设置只影响远程浏览器
+  容器，不改变宿主机、工作台后端或网页终端；目前不提供管理界面配置项，如需更换默认语言，
+  修改 `agent_workspace/browser_service.py` 中的 `BROWSER_LOCALE`、`BROWSER_LANGUAGE` 与
+  `BROWSER_CHROMIUM_LOCALE_FLAGS` 常量即可。
 - 容器加入按 `$AGENT_BRIDGE_ROOT` 隔离的独立 bridge 网络。Docker 下创建网络时强制
   `com.docker.network.bridge.enable_icc=false`，已存在同名网络但未关闭 ICC 时明确失败，
   禁止容器间直接通信。Podman 不支持该 bridge 选项，因此只在需要时执行

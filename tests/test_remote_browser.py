@@ -26,7 +26,10 @@ from agent_bridge.agent_workspace.browser_service import (
     ALLOWED_NEXT_PREFIXES,
     BROWSER_BOOTSTRAP_PATH,
     BROWSER_BOOTSTRAP_TTL_SECONDS,
+    BROWSER_CHROMIUM_LOCALE_FLAGS,
     BROWSER_CHROMIUM_STARTUP_FLAGS,
+    BROWSER_LANGUAGE,
+    BROWSER_LOCALE,
     BROWSER_PROXY_PREFIX,
     BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS,
     CHROME_SPKI_FLAG,
@@ -282,6 +285,10 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert env["HARDEN_DESKTOP"] == "true"
     assert env["START_DOCKER"] == "false"
     assert env["SELKIES_MODE"] == "websockets"
+    # 远程浏览器容器默认中文语言环境（LinuxServer 入口按 LC_ALL 生成/派生 locale）。
+    assert env["LANG"] == BROWSER_LOCALE == "zh_CN.UTF-8"
+    assert env["LC_ALL"] == BROWSER_LOCALE
+    assert env["LANGUAGE"] == BROWSER_LANGUAGE == "zh_CN:zh"
     # P1: Selkies 必须启用每次启动随机密码的 Basic Auth，密钥只经 0600 文件挂载。
     assert env["SELKIES_ENABLE_BASIC_AUTH"] == "true"
     assert env["CUSTOM_USER"] == "agent-bridge"
@@ -308,8 +315,11 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert state["image"] == "lscr.io/linuxserver/chromium:version-4e17f678"
     assert state["memory_mb"] == 2048 and state["cpus"] == 2.0
     chrome_cli = env["CHROME_CLI"]
-    # 启动参数固定带 crash restore 抑制；http 模式不追加证书公钥指纹放行参数。
+    # 启动参数固定带 crash restore 抑制与中文界面语言；http 模式不追加证书公钥指纹放行参数。
     assert chrome_cli.startswith(BROWSER_CHROMIUM_STARTUP_FLAGS + " ")
+    assert BROWSER_CHROMIUM_LOCALE_FLAGS in chrome_cli
+    assert "--lang=zh-CN" in chrome_cli.split(" ")
+    assert "--accept-lang=zh-CN,zh" in chrome_cli.split(" ")
     assert CHROME_SPKI_FLAG not in chrome_cli
     bootstrap_url = chrome_cli.split(" ")[-1]
     assert bootstrap_url.startswith("http://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH)
@@ -1864,9 +1874,15 @@ def test_https_mode_chrome_cli_scopes_spki_and_rebuilds_on_cert_rotation(
     parts = chrome_cli.split(" ")
     startup_flags = BROWSER_CHROMIUM_STARTUP_FLAGS.split(" ")
     assert parts[:len(startup_flags)] == startup_flags
+    assert "--lang=zh-CN" in parts[:len(startup_flags)]
+    assert "--accept-lang=zh-CN,zh" in parts[:len(startup_flags)]
     assert parts[len(startup_flags)] == f"{CHROME_SPKI_FLAG}={expected}"
     assert len(parts) == len(startup_flags) + 2
     assert parts[-1].startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
+    # 中文 locale 环境变量在 https 模式下同样注入。
+    assert _env_value(args, "LANG") == BROWSER_LOCALE
+    assert _env_value(args, "LC_ALL") == BROWSER_LOCALE
+    assert _env_value(args, "LANGUAGE") == BROWSER_LANGUAGE
     # 只放行该证书公钥指纹，不使用全局忽略证书错误的参数。
     assert all("--ignore-certificate-errors" != token for token in args)
     assert all(not token.startswith("--ignore-certificate-errors=") for token in args)
@@ -1885,7 +1901,9 @@ def test_https_mode_chrome_cli_scopes_spki_and_rebuilds_on_cert_rotation(
     assert rotated_expected != expected
     rotated_cli = _env_value(docker.runs[1]["args"], "CHROME_CLI")
     rotated_parts = rotated_cli.split(" ")
+    assert rotated_parts[:len(startup_flags)] == startup_flags
     assert rotated_parts[len(startup_flags)] == f"{CHROME_SPKI_FLAG}={rotated_expected}"
+    assert rotated_parts[-1].startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
     assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
 
 
@@ -1912,6 +1930,8 @@ def test_https_mode_spki_failure_keeps_plain_bootstrap_url(
     assert session["status"] == "running"
     chrome_cli = _env_value(docker.runs[0]["args"], "CHROME_CLI")
     assert CHROME_SPKI_FLAG not in chrome_cli
+    assert "--lang=zh-CN" in chrome_cli.split(" ")
+    assert "--accept-lang=zh-CN,zh" in chrome_cli.split(" ")
     assert chrome_cli.startswith(
         BROWSER_CHROMIUM_STARTUP_FLAGS + " https://host.docker.internal:8765"
         + BROWSER_BOOTSTRAP_PATH + "?ticket="
