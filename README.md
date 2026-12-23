@@ -242,7 +242,10 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带
-  `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签。`HARDEN_DESKTOP=true`
+  `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签；设置
+  `NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`）去掉窗口管理器
+  标题栏与边框。容器内 Chromium 以 `--app=<引导 URL>` 启动 chromeless 应用窗口，没有
+  地址栏、标签栏和窗口标题栏/边框，页面占据 1600×900 整个 Selkies 画面。`HARDEN_DESKTOP=true`
   默认关闭 Selkies 文件传输与文件侧栏，因此启动参数显式设置
   `SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 恢复
   文件侧栏与上传/下载；不开启应用侧栏、终端或 sudo，其他 HARDEN 限制保持不变。上传文件
@@ -257,8 +260,8 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。
 - 容器内默认使用中文语言环境：启动参数注入 `LANG=zh_CN.UTF-8`、`LC_ALL=zh_CN.UTF-8`、
   `LANGUAGE=zh_CN:zh`，并通过 `CHROME_CLI` 向 Chromium 传 `--lang=zh-CN` 与
-  `--accept-lang=zh-CN,zh`（位于 crash restore 抑制参数之后、https 模式 SPKI 参数与引导 URL
-  之前，引导 URL 始终最后）。固定镜像的 LinuxServer 入口在检测到 `LC_ALL` 时会派生
+  `--accept-lang=zh-CN,zh`（位于 crash restore 抑制参数之后、https 模式 SPKI 参数与
+  `--app=<引导 URL>` 之前，引导 URL 始终作为最后的 `--app=` 参数）。固定镜像的 LinuxServer 入口在检测到 `LC_ALL` 时会派生
   `LANG`/`LANGUAGE`，若系统缺少对应 locale 则用 `localedef` 生成；镜像已预装 Noto Sans CJK
   中文字体与 Chromium `zh-CN` 语言包，中文界面与页面字体可正常显示。该设置只影响远程浏览器
   容器，不改变宿主机、工作台后端或网页终端；目前不提供管理界面配置项，如需更换默认语言，
@@ -268,13 +271,19 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `BROWSER_STREAM_ENV`）：`SELKIES_VIDEO_CRF=40-40`、`SELKIES_FRAMERATE=20-20`、
   `SELKIES_MANUAL_WIDTH=1600`、`SELKIES_MANUAL_HEIGHT=900`、
   `SELKIES_MANUAL_RESOLUTION=true`（按 Selkies 2.3.1 范围语法 `min-max` 锁定上限与取值，
-  保证帧率上限 20、CRF 40；也不设置 `SELKIES_ENCODER`，保留镜像默认编码器菜单）。同时关闭音频、麦克风、摄像头、
-  游戏手柄与分享：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
+  保证帧率上限 20、CRF 40；也不设置 `SELKIES_ENCODER`，保留镜像默认编码器菜单）。同时关闭音频、麦克风、摄像头与
+  游戏手柄：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
   `NO_WEBCAM=true`、`SELKIES_WEBCAM_ENABLED=false|locked`、`NO_GAMEPAD=true`、
-  `SELKIES_GAMEPAD_ENABLED=false|locked`、`SELKIES_ENABLE_SHARING=false|locked`，并隐藏对应侧栏
-  `SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS` / `SELKIES_UI_SIDEBAR_SHOW_SHARING` /
-  `SELKIES_UI_SIDEBAR_SHOW_WEBCAM` / `SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=false`（音频/麦克风
-  控件不显示）。`HARDEN_DESKTOP=true` 关闭的打印/应用/终端保持关闭；已显式开启的文件
+  `SELKIES_GAMEPAD_ENABLED=false|locked`。**同用户多页面共享**：保留
+  `SELKIES_ENABLE_SHARING=true|locked`，同一用户的多个本地浏览器/多个页面可同时加入同一
+  Selkies 会话，作为控制器并行观看与操作同一远端 Chromium 画面，后连接的页面不会把先连接
+  页面顶下线；同时用 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`
+  与 `SELKIES_ENABLE_COLLAB=false|locked` 关闭所有分享链接与只读/多人角色，并隐藏
+  `SELKIES_UI_SIDEBAR_SHOW_SHARING=false`（不生成分享链接，直接访问 `#shared` 等角色会被
+  Selkies 拒绝）。同时隐藏音频/摄像头/游戏侧栏
+  `SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS` / `SELKIES_UI_SIDEBAR_SHOW_WEBCAM` /
+  `SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=false`（音频/麦克风控件不显示）。`HARDEN_DESKTOP=true`
+  关闭的打印/应用/终端保持关闭；已显式开启的文件
   上传/下载（`SELKIES_FILE_TRANSFERS=upload,download`、`SELKIES_UI_SIDEBAR_SHOW_FILES=true`）
   与默认剪贴板能力保持不变。需要调整默认画质或帧率时修改 `BROWSER_STREAM_ENV`（去掉
   `min-max` 锁定写法如 `SELKIES_VIDEO_CRF=40`、`SELKIES_FRAMERATE=20` 即只设初始值，允许用户
@@ -304,19 +313,21 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `/usr/bin/with-contenv /usr/bin/wrapped-chromium`，由 `with-contenv` 读取 s6 容器环境
   （`DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`XAUTHORITY`/`PIXELFLUX_WAYLAND`/`PATH`
   等，与镜像初始化脚本一致，兼容 Wayland/X11 切换；该路径依赖固定镜像中的这两个入口，
-  升级镜像时必须重新验证），由 Chromium 单实例机制在现有进程内打开新的一次性引导 URL，
-  新票据写入 SSO Cookie 并跳转到新工作台页面；原有标签页保留，Selkies 端口与随机
-  Basic Auth 密钥不变。`exec -d` 的 CLI 返回 0 不代表容器内导航成功，因此服务会等待
+  升级镜像时必须重新验证），由 Chromium 单实例机制在现有进程内以 `--app=<新引导 URL>`
+  打开新的无边框应用窗口，新票据写入 SSO Cookie 并跳转到新工作台页面；原有应用窗口保留，
+  Selkies 端口与随机 Basic Auth 密钥不变。由于 `--app` 模式没有标签栏，切换目标会新开一个
+  无地址栏/无标题栏窗口而不是在原窗口内新增标签页（同一 Chromium 主进程复用、不重启容器；
+  旧窗口仍保留，行为与旧标签页一致）。`exec -d` 的 CLI 返回 0 不代表容器内导航成功，因此服务会等待
   **新票据被 `/agent-browser/bootstrap` 消费（最长 10 秒）** 作为导航成功确认；确认后才
   更新状态文件中的目标字段与 `last_access_at`。若旧 Chromium 已退出，wrapper 会直接把它
   启动到新目标并在消费票据后完成切换；若 exec 启动失败、超时/异常、或票据在超时内未被
   消费（Chromium 崩溃/卡死、锁残留、显示异常等），服务会撤销未消费票据、不更新目标
   状态并回落到回收并重建容器。容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问
   地址、小组归属/映射 Linux 用户或 https 证书 SPKI 变化、容器已停止或 Selkies 不健康、
-  正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。**旧标签页影响**：切换
-  目标不会关闭旧标签页，旧工作台页面仍在同一 Chromium 中运行，其后台请求可能继续刷新
+  正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。**旧应用窗口影响**：切换
+  目标不会关闭旧的无边框应用窗口，旧工作台页面仍在同一 Chromium 中运行，其后台请求可能继续刷新
   旧工作台 runtime 的活跃时间，甚至把已停止的旧 runtime 按需拉起；需要时请手动关闭旧
-  标签页或停止对应 runtime。`browser/stop` 仍明确停止容器并保留停止期间的 runtime
+  应用窗口或停止对应 runtime。`browser/stop` 仍明确停止容器并保留停止期间的 runtime
   自动启动抑制（PR #70 保护不受影响）。关闭远程浏览器开关后，已有容器会在下次代理访问
   或空闲回收扫描时被停止，新会话启动被拒绝。
 - 容器内 Chromium 访问 Agent Bridge 的地址由 `browser_internal_base_url` 配置，留空
@@ -327,7 +338,7 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   **https 模式自动放行服务器证书**：启动远程浏览器容器时，服务读取 `server.toml` 的
   `ssl_certfile`（链式证书取第一张叶子/服务器证书），计算公钥 SPKI 的 SHA-256 指纹
   （Base64，RFC 7469），把 `--ignore-certificate-errors-spki-list=<指纹>` 与引导 URL
-  一起经 `CHROME_CLI` 传入容器内 Chromium；镜像的 LinuxServer 入口以未加引号的
+  一起经 `CHROME_CLI` 传入容器内 Chromium（`--app=<引导 URL>` 同样带该 SPKI 参数）；镜像的 LinuxServer 入口以未加引号的
   `${CHROME_CLI}` 展开为多个参数，且其 wrapper 已带 `--user-data-dir`，因此 flag 生效。
   该参数只放行这一张服务器证书，**不安装 CA，也不使用全局 `--ignore-certificate-errors`**；
   本机用户浏览器对自签证书仍可能需要手动确认（除非已信任该 CA/证书）。http 模式不追加

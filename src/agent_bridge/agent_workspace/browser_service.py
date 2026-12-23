@@ -73,9 +73,13 @@ BROWSER_CHROMIUM_LOCALE_FLAGS = "--lang=zh-CN --accept-lang=zh-CN,zh"
 # 远程浏览器默认低带宽视频流参数：固定 1600x900、20 帧、CRF 40（按 Selkies 2.3.1 取值
 # 语法用 `min-max` 锁定帧率与 CRF 范围，确保始终使用这套低画质参数）。不设置
 # SELKIES_ENCODER，保持镜像默认的编码器菜单。
-# 同时用 Selkies 布尔锁定语法 `false|locked` 关闭音频/麦克风/摄像头/游戏手柄/分享，
+# 同时用 Selkies 布尔锁定语法 `false|locked` 关闭音频/麦克风/摄像头/游戏手柄，
 # 仅保留视频流与已启用的文件传输、剪贴板；NO_WEBCAM/NO_GAMEPAD 由 LinuxServer 入口跳过
 # 虚拟设备，侧栏 UI 与顶部音频/麦克风开关同步隐藏。
+# 分享主开关 `SELKIES_ENABLE_SHARING=true|locked` 必须保留开启：同一用户的多个本地页面
+# 才能同时加入同一 Selkies 会话（作为控制器并行观看与操作），而不是后连页面顶掉前一个；
+# 同时用 `SELKIES_ENABLE_SHARED`/`SELKIES_ENABLE_PLAYER2..4`/`SELKIES_ENABLE_COLLAB`
+# 关闭所有分享链接与只读/多人角色，并隐藏分享侧栏，避免生成或暴露 view-only/share 链接。
 BROWSER_STREAM_ENV: tuple[tuple[str, str], ...] = (
     ("SELKIES_VIDEO_CRF", "40-40"),
     ("SELKIES_FRAMERATE", "20-20"),
@@ -88,7 +92,12 @@ BROWSER_STREAM_ENV: tuple[tuple[str, str], ...] = (
     ("SELKIES_WEBCAM_ENABLED", "false|locked"),
     ("NO_GAMEPAD", "true"),
     ("SELKIES_GAMEPAD_ENABLED", "false|locked"),
-    ("SELKIES_ENABLE_SHARING", "false|locked"),
+    ("SELKIES_ENABLE_SHARING", "true|locked"),
+    ("SELKIES_ENABLE_SHARED", "false|locked"),
+    ("SELKIES_ENABLE_PLAYER2", "false|locked"),
+    ("SELKIES_ENABLE_PLAYER3", "false|locked"),
+    ("SELKIES_ENABLE_PLAYER4", "false|locked"),
+    ("SELKIES_ENABLE_COLLAB", "false|locked"),
     ("SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS", "false"),
     ("SELKIES_UI_SIDEBAR_SHOW_SHARING", "false"),
     ("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false"),
@@ -100,6 +109,10 @@ BROWSER_CHROMIUM_STARTUP_FLAGS = (
     "--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run "
     f"{BROWSER_CHROMIUM_LOCALE_FLAGS}"
 )
+# Chromeless 启动：用 `--app=<URL>` 打开无地址栏、无标签栏的独立应用窗口，配合容器
+# `NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`）去掉窗口标题栏与边框，
+# 页面占据 1600x900 整个 Selkies 画面。目标切换时同一 Chromium 进程为新目标新开无边框应用窗口。
+BROWSER_CHROMIUM_APP_FLAG = "--app="
 # 停止清理失败后的按需启动抑制窗口，避免残留容器继续请求工作台时拉起 runtime。
 BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS = 30.0
 # Podman 4.9 下对 LinuxServer Chromium 直接 `rm -f` 的优雅停止可能超过 10 秒并停留在
@@ -148,6 +161,17 @@ _USER_ID_PATTERN = re.compile(r"^[^/\\\s]+$")
 _TICKET_QUERY_PATTERN = re.compile(r"(ticket=)[^&\s'\"]+", re.IGNORECASE)
 # Chromium 仅放行指定公钥指纹（SPKI SHA-256 Base64）对应的证书；禁止全局忽略证书错误。
 CHROME_SPKI_FLAG = "--ignore-certificate-errors-spki-list"
+
+
+def chromium_launch_args(url: str, *, chrome_spki: str | None = None) -> list[str]:
+    """构造容器内 Chromium 的启动参数（含 chromeless `--app=` 与可选证书 SPKI 放行）。"""
+    args = BROWSER_CHROMIUM_STARTUP_FLAGS.split()
+    if chrome_spki:
+        args.append(f"{CHROME_SPKI_FLAG}={chrome_spki}")
+    args.append(f"{BROWSER_CHROMIUM_APP_FLAG}{url}")
+    return args
+
+
 _SPKI_CACHE_LOCK = threading.Lock()
 _SPKI_CACHE: dict[tuple[str, int, int], str] = {}
 
@@ -634,15 +658,13 @@ class DockerCliBrowserRuntime:
         通过镜像自带的 ``with-contenv`` 读取 s6 容器环境（DISPLAY、WAYLAND_DISPLAY、
         XDG_RUNTIME_DIR、XAUTHORITY、PIXELFLUX_WAYLAND、PATH 等，与镜像初始化脚本
         一致，兼容 Wayland/X11 切换），再调用 ``wrapped-chromium``：Chromium 已运行时
-        由单实例 IPC 在现有进程内打开新标签（不产生第二个主进程），未运行时 wrapper
+        由单实例 IPC 在现有进程内以 ``--app=<URL>`` 打开新的无边框应用窗口（不产生第二个主进程），未运行时 wrapper
         会清理陈旧 Singleton 锁并启动 Chromium（同时带上启动抑制参数与 https 证书
         SPKI 放行）。命令以 detached exec 执行，避免未运行时阻塞调用方；CLI 启动失败
         只记录已脱敏日志并返回 ``False``，但 detached 进程实际导航是否成功由调用方
         通过新票据消费确认，不能仅凭此返回值判断。
         """
-        extra_args = BROWSER_CHROMIUM_STARTUP_FLAGS.split()
-        if chrome_spki:
-            extra_args.append(f"{CHROME_SPKI_FLAG}={chrome_spki}")
+        extra_args = chromium_launch_args(url, chrome_spki=chrome_spki)
         args = [
             "exec", "-d",
             "-u", f"{uid}:{gid}",
@@ -650,7 +672,6 @@ class DockerCliBrowserRuntime:
             BROWSER_CONTAINER_ENV_WRAPPER,
             BROWSER_CHROMIUM_WRAPPER,
             *extra_args,
-            url,
         ]
         try:
             result = self._run(args, timeout=BROWSER_EXEC_TIMEOUT_SECONDS)
@@ -1583,10 +1604,9 @@ class BrowserContainerService:
         cpus = float(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         root_label = self._root_label()
         # LinuxServer Chromium 的 autostart 以未加引号的 ``wrapped-chromium ${CHROME_CLI}``
-        # 展开多个参数，且 wrapper 自带 ``--user-data-dir``，因此可同时传入 flag 与 URL。
-        chrome_cli = f"{BROWSER_CHROMIUM_STARTUP_FLAGS} {bootstrap_url}"
-        if chrome_spki:
-            chrome_cli = f"{BROWSER_CHROMIUM_STARTUP_FLAGS} {CHROME_SPKI_FLAG}={chrome_spki} {bootstrap_url}"
+        # 展开多个参数，且 wrapper 自带 ``--user-data-dir``；以 ``--app=<URL>`` 打开
+        # 无地址栏/标签栏的 chromeless 应用窗口。
+        chrome_cli = " ".join(chromium_launch_args(bootstrap_url, chrome_spki=chrome_spki))
         return [
             "--name", container_name,
             "--label", "com.agent-bridge.managed=true",
@@ -1613,6 +1633,9 @@ class BrowserContainerService:
             "--env", "TITLE=Agent Bridge",
             "--env", "HARDEN_DESKTOP=true",
             "--env", "START_DOCKER=false",
+            # LinuxServer 入口把 NO_DECOR 转为 SELKIES_WM_DECORATIONS=false，
+            # 去掉窗口管理器标题栏与边框，配合 Chromium `--app=` 实现 chromeless。
+            "--env", "NO_DECOR=true",
             "--env", "SELKIES_MODE=websockets",
             "--env", "SELKIES_ENABLE_BASIC_AUTH=true",
             "--env", f"CUSTOM_USER={SELKIES_AUTH_USER}",

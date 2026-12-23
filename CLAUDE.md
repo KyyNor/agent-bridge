@@ -512,9 +512,9 @@ Chromium 超过 10 秒停留在 Stopping），Docker 保持 `rm -f` 原行为，
 映射 Linux 用户）、默认中文语言环境 `LANG=zh_CN.UTF-8` / `LC_ALL=zh_CN.UTF-8` /
 `LANGUAGE=zh_CN:zh`（定义于 `browser_service.py` 的 `BROWSER_LOCALE`/`BROWSER_LANGUAGE`；
 LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 locale 执行 `localedef`，
-固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40-40`、`SELKIES_FRAMERATE=20-20`、`SELKIES_MANUAL_WIDTH=1600`、`SELKIES_MANUAL_HEIGHT=900`、`SELKIES_MANUAL_RESOLUTION=true`，按 Selkies 2.3.1 范围语法 `min-max` 锁定帧率上限 20 与 CRF 40，不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED`/`SELKIES_ENABLE_SHARING` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
-`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<启动参数> <引导 URL>`
-（固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run --lang=zh-CN --accept-lang=zh-CN,zh`，https
+固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40-40`、`SELKIES_FRAMERATE=20-20`、`SELKIES_MANUAL_WIDTH=1600`、`SELKIES_MANUAL_HEIGHT=900`、`SELKIES_MANUAL_RESOLUTION=true`，按 Selkies 2.3.1 范围语法 `min-max` 锁定帧率上限 20 与 CRF 40，不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
+`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`，去掉窗口标题栏与边框）、`CHROME_CLI=<启动参数> --app=<引导 URL>`
+（chromeless 应用窗口：无地址栏/标签栏/标题栏，页面占满 1600×900；固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run --lang=zh-CN --accept-lang=zh-CN,zh`，https
 模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
 `--user-data-dir`；仅放行 `server.toml` 的 `ssl_certfile` 这一张服务器证书，禁止使用全局
 `--ignore-certificate-errors`，http 模式不追加）；并显式设置
@@ -538,16 +538,16 @@ SPKI）与容器存活、Selkies 健康、未处于 stopping）与工作台目�
 同一证书 SPKI 放行参数）：`with-contenv` 从 s6 容器环境读取实际 `DISPLAY`/
 `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`XAUTHORITY`/`PIXELFLUX_WAYLAND`/`PATH` 等变量，与
 镜像初始化脚本一致并兼容 Wayland/X11 切换；该路径依赖固定镜像中的 `with-contenv` 与
-`wrapped-chromium`，升级镜像时必须重新验证。Chromium 单实例机制在现有进程内打开新标签
-（不产生第二个主进程；旧 Chromium 已退出时 wrapper 清理 Singleton 锁并直接启动到新目标），
+`wrapped-chromium`，升级镜像时必须重新验证。Chromium 单实例机制在现有进程内以 `--app=<新引导 URL>` 打开新的无边框应用窗口
+（不产生第二个主进程；旧 Chromium 已退出时 wrapper 清理 Singleton 锁并直接启动到新目标；`--app` 模式无标签栏，切换目标新开应用窗口而非在原窗口新增标签，旧窗口保留），
 不暴露调试端口、不改安全边界。`exec -d` 的 CLI 返回 0 不代表容器内导航成功，因此必须
 有界等待（`BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS`，默认 10 秒）新票据被
 `/agent-browser/bootstrap` 消费作为成功确认：只有消费确认后才更新状态文件中的目标字段
 （agent/scope/profile_key/runtime_started_at/target_path/target_key）与 `last_access_at`，
 Selkies 端口/密码/容器不变；exec 启动失败/异常或票据未在超时内消费（Chromium 崩溃/卡死、
-锁残留、显示异常等）时必须撤销未消费票据、不更新目标状态并回落回收重建容器。旧标签页
+锁残留、显示异常等）时必须撤销未消费票据、不更新目标状态并回落回收重建容器。旧应用窗口
 保留，旧工作台页面的后台请求可能继续刷新或按需拉起旧 runtime，文档必须如实说明，需要
-时由用户关闭旧标签页或停止旧 runtime；`browser/stop` 仍真停容器且 stopping 冷却保护不变。
+时由用户关闭旧应用窗口或停止旧 runtime；`browser/stop` 仍真停容器且 stopping 冷却保护不变。
 容器不可用/不健康、正在停止（`ensure_session` 等待进行中的 `stop_user_session` 完成，
 不复用停止窗口内的容器）、组归属/映射 Linux 用户/配置指纹变化、开关关闭时仍走原停止重建
 或拒绝逻辑。仅空闲阈值变化不重建
