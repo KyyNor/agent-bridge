@@ -483,9 +483,12 @@ Chromium 超过 10 秒停留在 Stopping），Docker 保持 `rm -f` 原行为，
 （`no such container`/`no container with name or ID` 等）视为已清理；`stop_user_session`
 在执行期间标记用户为 stopping 且清理失败时保留短时冷却，工作台代理 `_resolve_target`
 在目标未运行时检测该标记并跳过按需启动，避免残留容器把刚停止的 runtime 拉起。环境另固定 `PUID`/`PGID`（组
-映射 Linux 用户）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
+映射 Linux 用户）、默认中文语言环境 `LANG=zh_CN.UTF-8` / `LC_ALL=zh_CN.UTF-8` /
+`LANGUAGE=zh_CN:zh`（定义于 `browser_service.py` 的 `BROWSER_LOCALE`/`BROWSER_LANGUAGE`；
+LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 locale 执行 `localedef`，
+固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40-40`、`SELKIES_FRAMERATE=20-20`、`SELKIES_MANUAL_WIDTH=1600`、`SELKIES_MANUAL_HEIGHT=900`、`SELKIES_MANUAL_RESOLUTION=true`，按 Selkies 2.3.1 范围语法 `min-max` 锁定帧率上限 20 与 CRF 40，不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED`/`SELKIES_ENABLE_SHARING` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
 `SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`CHROME_CLI=<启动参数> <引导 URL>`
-（固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run`，https
+（固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run --lang=zh-CN --accept-lang=zh-CN,zh`，https
 模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
 `--user-data-dir`；仅放行 `server.toml` 的 `ssl_certfile` 这一张服务器证书，禁止使用全局
 `--ignore-certificate-errors`，http 模式不追加）；并显式设置
