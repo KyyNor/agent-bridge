@@ -147,7 +147,28 @@ BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
 BROWSER_POLICY_STATE_SUBDIR = "policies"
 # 受管容器环境/挂载规则的配置版本；下载目录策略、侧栏路径或挂载变更时递增，
 # 使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
-BROWSER_MANAGED_CONFIG_REVISION = 1
+BROWSER_MANAGED_CONFIG_REVISION = 2
+# 窗口切换：Selkies 2.3.1 自带窗口管理器与桌面壳（selkies-desktop）。以桌面壳模式启动
+# 后在画面底部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
+# 不提供最小化/关闭按钮；rc.xml 挂载到镜像读取的 XDG 配置路径，保持窗口最大化、
+# 保留 Alt+Tab 切换并吞掉关闭/退出类快捷键（不新增端口或特权）。
+BROWSER_WM_RC_FILENAME = "wm-rc.xml"
+BROWSER_WM_RC_MOUNTS = (
+    "/etc/xdg/labwc/rc.xml",
+    "/etc/xdg/openbox/rc.xml",
+)
+# 桌面壳只保留窗口按钮区域：隐藏时钟、音量和显示桌面按钮，面板固定底部且不自动隐藏。
+BROWSER_DESKTOP_ENV: tuple[tuple[str, str], ...] = (
+    ("SELKIES_DESKTOP_PANEL_HEIGHT", "26"),
+    ("SELKIES_DESKTOP_PANEL_POSITION", "bottom"),
+    ("SELKIES_DESKTOP_PANEL_AUTOHIDE", "false"),
+    ("SELKIES_DESKTOP_SHOW_CLOCK", "false"),
+    ("SELKIES_DESKTOP_SHOW_VOLUME", "false"),
+    ("SELKIES_DESKTOP_SHOW_DESKTOP_BUTTON", "false"),
+    ("SELKIES_DESKTOP_SHOW_TRAY", "false"),
+    ("SELKIES_DESKTOP_SHOW_PAGER", "false"),
+    ("SELKIES_DESKTOP_TASKS_ALL_DESKTOPS", "true"),
+)
 # 容器内 Chromium 由镜像的 LinuxServer wrapper 启动（Wayland/X11 会话 + /config profile）。
 # 复用同一容器切换目标时以同一 uid/gid 调用镜像的 with-contenv + wrapped-chromium，
 # 从 s6 容器环境读取实际 DISPLAY/WAYLAND/XDG/PATH 等变量（与镜像初始化脚本一致，兼容
@@ -189,6 +210,50 @@ def chromium_launch_args(url: str, *, chrome_spki: str | None = None) -> list[st
         args.append(f"{CHROME_SPKI_FLAG}={chrome_spki}")
     args.append(f"{BROWSER_CHROMIUM_APP_FLAG}{url}")
     return args
+
+
+def browser_wm_rc_xml() -> str:
+    """Selkies 窗口管理器的 openbox 格式 rc.xml：最大化窗口、保留切换、禁关闭快捷键。
+
+    该文件以只读 bind mount 覆盖镜像中的 ``/etc/xdg/labwc/rc.xml`` 与
+    ``/etc/xdg/openbox/rc.xml``（Selkies WM 读取系统配置目录，不读取 ``/config`` 下的
+    用户 rc.xml）。键盘段必须完整列出所需键位：rc.xml 的 ``<keyboard>`` 会替换内建
+    键位表，因此这里显式保留 Alt+Tab / Alt+Shift+Tab 切换，并将关闭/退出类快捷键绑定到
+    ``/usr/bin/true`` 由窗口管理器吞掉，避免 Ctrl+W、Ctrl+Shift+W、Alt+F4 等关闭
+    chromeless 应用窗口；服务端 ``stop_user_session`` 仍通过容器 CLI 清理容器。
+    """
+    blocked_keys = (
+        "C-w",
+        "C-S-w",
+        "C-F4",
+        "A-F4",
+        "C-S-q",
+        "C-t",
+        "C-S-t",
+        "C-S-n",
+    )
+    keybinds = [
+        '    <keybind key="A-Tab"><action name="NextWindow"/></keybind>',
+        '    <keybind key="A-S-Tab"><action name="PreviousWindow"/></keybind>',
+    ]
+    for key in blocked_keys:
+        keybinds.append(
+            f'    <keybind key="{key}"><action name="Execute">'
+            "<command>/usr/bin/true</command></action></keybind>"
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<openbox_config xmlns="http://openbox.org/3.4/rc">\n'
+        "  <applications>\n"
+        '    <application class="*">\n'
+        "      <maximized>yes</maximized>\n"
+        "    </application>\n"
+        "  </applications>\n"
+        "  <keyboard>\n"
+        + "\n".join(keybinds)
+        + "\n  </keyboard>\n"
+        "</openbox_config>\n"
+    )
 
 
 _SPKI_CACHE_LOCK = threading.Lock()
@@ -1465,6 +1530,7 @@ class BrowserContainerService:
             "download_dir": str(download_dir),
             "download_policy": browser_download_policy(download_dir),
             "file_manager_path": str(download_dir),
+            "wm_rc_xml": browser_wm_rc_xml(),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -1788,6 +1854,7 @@ class BrowserContainerService:
         # 展开多个参数，且 wrapper 自带 ``--user-data-dir``；以 ``--app=<URL>`` 打开
         # 无地址栏/标签栏的 chromeless 应用窗口。
         chrome_cli = " ".join(chromium_launch_args(bootstrap_url, chrome_spki=chrome_spki))
+        wm_rc_path = self._write_wm_rc_file()
         return [
             "--name", container_name,
             "--label", "com.agent-bridge.managed=true",
@@ -1808,6 +1875,12 @@ class BrowserContainerService:
             "--mount", f"type=bind,src={secret_file},dst={SELKIES_AUTH_PASSWORD_FILE},readonly",
             # Chromium managed policy（DownloadDirectory）按业务用户生成并只读挂载。
             "--mount", f"type=bind,src={policy_dir},dst={BROWSER_CHROMIUM_POLICY_MOUNT_DIR},readonly",
+            # 窗口管理器的 rc.xml 由服务持有，只读挂载到镜像读取的系统 XDG 配置路径。
+            *[
+                token
+                for target in BROWSER_WM_RC_MOUNTS
+                for token in ("--mount", f"type=bind,src={wm_rc_path},dst={target},readonly")
+            ],
             "--env", f"PUID={identity.uid}",
             "--env", f"PGID={identity.gid}",
             "--env", f"LANG={BROWSER_LOCALE}",
@@ -1820,6 +1893,19 @@ class BrowserContainerService:
             # 去掉窗口管理器标题栏与边框，配合 Chromium `--app=` 实现 chromeless。
             "--env", "NO_DECOR=true",
             "--env", "SELKIES_MODE=websockets",
+            # Selkies 内建窗口管理器 + 桌面壳提供底部目标切换任务栏；关闭会话模式切换，
+            # 隐藏窗口装饰按钮并禁止窗口管理器菜单，键位由挂载的 rc.xml 提供。
+            "--env", "SELKIES_WM=true",
+            "--env", "SELKIES_DESKTOP=true",
+            "--env", "SELKIES_SESSION_SWITCH=false|locked",
+            "--env", "SELKIES_WM_BUTTONS=none",
+            "--env", "SELKIES_WM_MENUS=false",
+            "--env", "SELKIES_WM_KEYBINDS=true",
+            *[
+                token
+                for name, value in BROWSER_DESKTOP_ENV
+                for token in ("--env", f"{name}={value}")
+            ],
             "--env", "SELKIES_ENABLE_BASIC_AUTH=true",
             "--env", f"CUSTOM_USER={SELKIES_AUTH_USER}",
             "--env", f"SELKIES_BASIC_AUTH_PASSWORD_FILE={SELKIES_AUTH_PASSWORD_FILE}",
@@ -2118,6 +2204,41 @@ class BrowserContainerService:
                     identity.uid,
                     exc,
                 )
+
+    def _wm_rc_path(self) -> Path:
+        return self._state_dir() / BROWSER_WM_RC_FILENAME
+
+    def _write_wm_rc_file(self) -> Path:
+        """以原子方式写入当前受管窗口管理器 rc.xml。
+
+        文件位于 root 控制的状态目录（目录 0700），但容器内 Selkies 进程以映射 Linux 用户
+        身份读取挂载文件，因此文件本身必须 0644 可读；内容不含密钥。
+        """
+        path = self._wm_rc_path()
+        directory = path.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            directory.chmod(0o700)
+        except OSError:
+            pass
+        payload = browser_wm_rc_xml().encode("utf-8")
+        try:
+            if path.read_bytes() == payload:
+                path.chmod(0o644)
+                return path
+        except OSError:
+            pass
+        fd, temp_name = tempfile.mkstemp(prefix=".wm-rc-", suffix=".tmp", dir=str(directory))
+        temp_path = Path(temp_name)
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+            os.replace(temp_path, path)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return path
 
     def _write_secret_file(self, user_id: str, password: str, identity) -> Path:
         path = self._secret_path(user_id)

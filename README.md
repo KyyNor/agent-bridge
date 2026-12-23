@@ -245,7 +245,19 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `com.agent-bridge.managed=true`、`com.agent-bridge.browser=true` 等标签；设置
   `NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`）去掉窗口管理器
   标题栏与边框。容器内 Chromium 以 `--app=<引导 URL>` 启动 chromeless 应用窗口，没有
-  地址栏、标签栏和窗口标题栏/边框，页面占据 1600×900 整个 Selkies 画面。`HARDEN_DESKTOP=true`
+  地址栏、标签栏和窗口标题栏/边框。画面底部保留一条 26px 高的 Selkies 桌面壳任务栏
+  （`SELKIES_DESKTOP=true`、`SELKIES_WM=true`、`SELKIES_SESSION_SWITCH=false|locked`，
+  隐藏时钟/音量/显示桌面按钮和托盘区域），只显示已打开目标窗口的标题按钮，左键点击即可
+  在多个目标窗口之间切换；任务栏按钮本身不提供最小化/关闭按钮，窗口无标题栏与装饰按钮。
+  服务把受管 rc.xml 只读挂载到容器 `/etc/xdg/labwc/rc.xml` 与 `/etc/xdg/openbox/rc.xml`，
+  让所有应用窗口默认最大化，保留 `Alt+Tab` / `Alt+Shift+Tab` 切换，并把
+  `Ctrl+W`、`Ctrl+Shift+W`、`Ctrl+F4`、`Alt+F4`、`Ctrl+Shift+Q` 等关闭/退出快捷键绑定为
+  无操作，防止误关 chromeless 应用窗口（也因此在容器内会拦截页面的同名快捷键）；窗口
+  管理器菜单通过 `SELKIES_WM_MENUS=false` 关闭，按钮通过 `SELKIES_WM_BUTTONS=none` 关闭。
+  已知限制：右键点击任务栏窗口按钮仍会弹出桌面壳自带的窗口菜单（含最小化/最大化/关闭），
+  任务栏左端保留桌面壳开始菜单（内建「文件」与「设置」应用），且浏览器/操作系统若拦截
+  `Alt+Tab`，该快捷键到不了远端，此时使用任务栏按钮切换；服务端 `browser/stop` 与空闲
+  回收仍通过容器 CLI 停删容器。`HARDEN_DESKTOP=true`
   默认关闭 Selkies 文件传输与文件侧栏，因此启动参数显式设置
   `SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 恢复
   文件侧栏与上传/下载；不开启应用侧栏、终端或 sudo，其他 HARDEN 限制保持不变。
@@ -346,7 +358,7 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   打开新的无边框应用窗口，新票据写入 SSO Cookie 并跳转到新工作台页面；原有应用窗口保留，
   Selkies 端口与随机 Basic Auth 密钥不变。由于 `--app` 模式没有标签栏，切换目标会新开一个
   无地址栏/无标题栏窗口而不是在原窗口内新增标签页（同一 Chromium 主进程复用、不重启容器；
-  旧窗口仍保留，行为与旧标签页一致）。`exec -d` 的 CLI 返回 0 不代表容器内导航成功，因此服务会等待
+  旧窗口仍保留，并在底部任务栏出现对应按钮，可随时点回旧目标）。`exec -d` 的 CLI 返回 0 不代表容器内导航成功，因此服务会等待
   **新票据被 `/agent-browser/bootstrap` 消费（最长 10 秒）** 作为导航成功确认；确认后才
   更新状态文件中的目标字段与 `last_access_at`。若旧 Chromium 已退出，wrapper 会直接把它
   启动到新目标并在消费票据后完成切换；若 exec 启动失败、超时/异常、或票据在超时内未被

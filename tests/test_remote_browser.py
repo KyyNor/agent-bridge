@@ -33,6 +33,7 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_CHROMIUM_WRAPPER,
     BROWSER_CONTAINER_ENV_WRAPPER,
     BROWSER_DOWNLOAD_DIRNAME,
+    BROWSER_DESKTOP_ENV,
     BROWSER_DOWNLOAD_POLICY_FILENAME,
     BROWSER_FILE_MANAGER_ENV,
     BROWSER_LANGUAGE,
@@ -41,6 +42,8 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_STREAM_ENV,
     BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS,
     BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS,
+    BROWSER_WM_RC_FILENAME,
+    BROWSER_WM_RC_MOUNTS,
     CHROME_SPKI_FLAG,
     PODMAN_STOP_GRACE_SECONDS,
     BrowserBootstrapTicketRegistry,
@@ -50,6 +53,7 @@ from agent_bridge.agent_workspace.browser_service import (
     _user_path_key,
     browser_download_dir,
     browser_download_policy,
+    browser_wm_rc_xml,
     certificate_spki_sha256_base64,
     prepare_browser_download_dir,
     sanitize_browser_text,
@@ -483,6 +487,22 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert env["SELKIES_FILE_TRANSFERS"] == "upload,download"
     assert env["SELKIES_UI_SIDEBAR_SHOW_FILES"] == "true"
     assert "SELKIES_UI_SIDEBAR_SHOW_APPS" not in env
+    # 窗口切换：Selkies 内建 WM + 桌面壳底部任务栏，关闭装饰/菜单并挂载受管 rc.xml。
+    assert env["SELKIES_WM"] == "true"
+    assert env["SELKIES_DESKTOP"] == "true"
+    assert env["SELKIES_SESSION_SWITCH"] == "false|locked"
+    assert env["SELKIES_WM_BUTTONS"] == "none"
+    assert env["SELKIES_WM_MENUS"] == "false"
+    assert env["SELKIES_WM_KEYBINDS"] == "true"
+    assert BROWSER_DESKTOP_ENV
+    for name, value in BROWSER_DESKTOP_ENV:
+        assert env[name] == value, name
+    wm_rc_path = service.browser._state_dir() / BROWSER_WM_RC_FILENAME
+    assert wm_rc_path.is_file()
+    assert wm_rc_path.stat().st_mode & 0o777 == 0o644
+    assert wm_rc_path.read_text(encoding="utf-8") == browser_wm_rc_xml()
+    for target in BROWSER_WM_RC_MOUNTS:
+        assert f"type=bind,src={wm_rc_path},dst={target},readonly" in args
     # 下载目录与 Selkies 侧栏文件浏览器共用 <linux home>/<业务用户 ID>/Downloads。
     expected_download_dir = linux_home / "user1" / "Downloads"
     assert expected_download_dir == browser_download_dir(linux_home, "user1")
@@ -2903,3 +2923,43 @@ def test_https_mode_spki_failure_keeps_plain_bootstrap_url(
         + BROWSER_BOOTSTRAP_PATH + "?ticket="
     )
     assert any("SPKI" in record.getMessage() for record in caplog.records)
+
+
+def test_wm_rc_xml_maximizes_windows_keeps_switching_and_blocks_close_shortcuts() -> None:
+    import xml.etree.ElementTree as ET
+
+    xml_text = browser_wm_rc_xml()
+    root = ET.fromstring(xml_text)
+    ns = {"o": "http://openbox.org/3.4/rc"}
+    applications = root.findall("o:applications/o:application", ns)
+    assert any(
+        app.attrib.get("class") == "*"
+        and app.findtext("o:maximized", namespaces=ns) == "yes"
+        for app in applications
+    )
+    keybinds = {
+        node.attrib["key"]: node.find("o:action", ns)
+        for node in root.findall("o:keyboard/o:keybind", ns)
+    }
+    assert keybinds["A-Tab"].attrib["name"] == "NextWindow"
+    assert keybinds["A-S-Tab"].attrib["name"] == "PreviousWindow"
+    for key in ("C-w", "C-S-w", "C-F4", "A-F4", "C-S-q", "C-t", "C-S-t", "C-S-n"):
+        action = keybinds[key]
+        assert action.attrib["name"] == "Execute"
+        assert action.findtext("o:command", namespaces=ns) == "/usr/bin/true"
+    assert "Close" not in xml_text
+    assert "Kill" not in xml_text
+
+
+def test_wm_rc_file_is_written_atomically_and_reused(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    _install_fakes(service, home=linux_home)
+    path = service.browser._write_wm_rc_file()
+    assert path == service.browser._state_dir() / BROWSER_WM_RC_FILENAME
+    assert path.stat().st_mode & 0o777 == 0o644
+    assert service.browser._state_dir().stat().st_mode & 0o777 == 0o700
+    first_inode = path.stat().st_ino
+    # 内容一致时不重写文件
+    assert service.browser._write_wm_rc_file() == path
+    assert path.stat().st_ino == first_inode
+    assert path.read_text(encoding="utf-8") == browser_wm_rc_xml()
