@@ -583,7 +583,20 @@ def test_browser_download_dir_rejects_invalid_ids_symlinks_and_creates_owner_dir
     home = tmp_path / "home"
     home.mkdir()
     uid, gid = os.getuid(), os.getgid()
-    for bad in ("", "   ", ".", "..", "a/b", "a\\b", "alice bob", "alice\nbob", "bad\x00id", "../x"):
+    for bad in (
+        "",
+        "   ",
+        " alice ",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "/etc",
+        "alice bob",
+        "alice\nbob",
+        "bad\x00id",
+        "../x",
+    ):
         with pytest.raises(ValidationError):
             browser_download_dir(home, bad)
         with pytest.raises(ValidationError):

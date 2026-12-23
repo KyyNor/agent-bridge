@@ -275,8 +275,8 @@ def _validate_next_path(value: str) -> str:
 
 
 def _normalize_browser_user_id(user_id: str) -> str:
-    """业务用户 ID 作为单个路径段校验：拒绝分隔符、控制字符、空白、. 与 ..。"""
-    normalized = str(user_id or "").strip()
+    """业务用户 ID 作为单个路径段校验：拒绝分隔符、空白、控制字符、. 与 ..。"""
+    normalized = str(user_id or "")
     if (
         not normalized
         or not _USER_ID_PATTERN.fullmatch(normalized)
@@ -1195,25 +1195,29 @@ class BrowserContainerService:
                     download_dir=download_dir,
                     identity=identity,
                 )
-                state = self._start_container(
-                    normalized_user,
-                    user_name=user_name,
-                    group_key=group_key,
-                    linux_user=linux_user,
-                    identity=identity,
-                    agent=agent,
-                    scope=scope,
-                    profile_key=profile_key,
-                    target_path=target_path,
-                    target_key=target_key,
-                    runtime_started_at=runtime_started_at,
-                    config=config,
-                    download_dir=download_dir,
-                    policy_dir=policy_dir,
-                    internal_base=internal_base,
-                    config_digest=config_digest,
-                    chrome_spki=chrome_spki,
-                )
+                try:
+                    state = self._start_container(
+                        normalized_user,
+                        user_name=user_name,
+                        group_key=group_key,
+                        linux_user=linux_user,
+                        identity=identity,
+                        agent=agent,
+                        scope=scope,
+                        profile_key=profile_key,
+                        target_path=target_path,
+                        target_key=target_key,
+                        runtime_started_at=runtime_started_at,
+                        config=config,
+                        download_dir=download_dir,
+                        policy_dir=policy_dir,
+                        internal_base=internal_base,
+                        config_digest=config_digest,
+                        chrome_spki=chrome_spki,
+                    )
+                except Exception:
+                    self._remove_download_policy(normalized_user)
+                    raise
                 return self._session_payload(state)
 
     def require_proxy_target(self, user_id: str) -> dict[str, str] | None:
