@@ -268,10 +268,17 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   修改 `agent_workspace/browser_service.py` 中的 `BROWSER_LOCALE`、`BROWSER_LANGUAGE` 与
   `BROWSER_CHROMIUM_LOCALE_FLAGS` 常量即可。
 - 容器默认使用低画质、仅视频流的参数（集中定义在 `browser_service.py` 的
-  `BROWSER_STREAM_ENV`）：`SELKIES_VIDEO_CRF=40-40`、`SELKIES_FRAMERATE=20-20`、
+  `BROWSER_STREAM_ENV`）：`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`
+  （Selkies 2.3.1 的 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，允许用户在
+  侧栏「视频设置」中调整并立即生效，设置按浏览器 localStorage 持久化；不设置
+  `SELKIES_ENCODER`，保留镜像默认编码器菜单）。分辨率通过
   `SELKIES_MANUAL_WIDTH=1600`、`SELKIES_MANUAL_HEIGHT=900`、
-  `SELKIES_MANUAL_RESOLUTION=true`（按 Selkies 2.3.1 范围语法 `min-max` 锁定上限与取值，
-  保证帧率上限 20、CRF 40；也不设置 `SELKIES_ENCODER`，保留镜像默认编码器菜单）。同时关闭音频、麦克风、摄像头与
+  `SELKIES_MANUAL_RESOLUTION=true` 固定为 1600×900；Selkies 2.3.1 的手动分辨率配置会
+  将 `manual_resolution` 标记为 `locked=true` 并隐藏/忽略侧栏分辨率调整（服务端日志会
+  忽略客户端改回动态分辨率的请求），因此**侧栏屏幕设置无法调整分辨率**。若去掉手动
+  分辨率参数，Selkies 会按浏览器窗口动态调整分辨率并开放侧栏分辨率控件，但默认不再是
+  固定 1600×900（服务端默认 1920×1080，随后跟随客户端窗口大小）；当前选择保留固定的
+  1600×900 默认画面。同时关闭音频、麦克风、摄像头与
   游戏手柄：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
   `NO_WEBCAM=true`、`SELKIES_WEBCAM_ENABLED=false|locked`、`NO_GAMEPAD=true`、
   `SELKIES_GAMEPAD_ENABLED=false|locked`。**同用户多页面共享**：保留
@@ -282,12 +289,20 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `SELKIES_UI_SIDEBAR_SHOW_SHARING=false`（不生成分享链接，直接访问 `#shared` 等角色会被
   Selkies 拒绝）。同时隐藏音频/摄像头/游戏侧栏
   `SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS` / `SELKIES_UI_SIDEBAR_SHOW_WEBCAM` /
-  `SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=false`（音频/麦克风控件不显示）。`HARDEN_DESKTOP=true`
+  `SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=false`（音频/麦克风控件不显示）。**固定左侧布局（Chrome 90
+  兼容）**：设置 `SELKIES_UI_LAYOUT=default`（Selkies 2.3.1 对枚举设置单值即锁定并隐藏布局
+  切换按钮；注意不是 `default|locked`，后者不会锁定，`allowed` 仍为全部三种布局），固定
+  左侧默认侧栏、不再提供顶部 `wish` / 右上角 `edge` 布局切换。原因：Selkies 2.3.1 dashboard
+  使用 Tailwind v4 的 `@layer utilities`，Chrome 90 不支持 CSS cascade layers 会丢弃整个
+  utilities 层，而顶部/右上角布局的 `fixed` 定位依赖这些工具类，切换后会消失且无法恢复；
+  默认左侧栏的 `position: fixed` 在非分层 `sidebar.css` 中，Chrome 90 仍可显示。已保存过
+  `ui_layout=wish`/`edge` 的浏览器刷新后因 `allowed` 仅含 `default` 自动回退左侧布局，
+  无需手工清理 localStorage。`HARDEN_DESKTOP=true`
   关闭的打印/应用/终端保持关闭；已显式开启的文件
   上传/下载（`SELKIES_FILE_TRANSFERS=upload,download`、`SELKIES_UI_SIDEBAR_SHOW_FILES=true`）
-  与默认剪贴板能力保持不变。需要调整默认画质或帧率时修改 `BROWSER_STREAM_ENV`（去掉
-  `min-max` 锁定写法如 `SELKIES_VIDEO_CRF=40`、`SELKIES_FRAMERATE=20` 即只设初始值，允许用户
-  在视频设置中调整）；暂不提供管理界面配置项，且只影响远程浏览器容器。
+  与默认剪贴板能力保持不变。需要调整默认画质、帧率或范围时修改 `BROWSER_STREAM_ENV`
+  （`<初始值>,<最小>-<最大>` 写法；`min-max` 或 `<值>-<值>` 会锁定范围）；暂不提供管理界面
+  配置项，且只影响远程浏览器容器。
 - 容器加入按 `$AGENT_BRIDGE_ROOT` 隔离的独立 bridge 网络。Docker 下创建网络时强制
   `com.docker.network.bridge.enable_icc=false`，已存在同名网络但未关闭 ICC 时明确失败，
   禁止容器间直接通信。Podman 不支持该 bridge 选项，因此只在需要时执行

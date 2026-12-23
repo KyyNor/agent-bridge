@@ -239,8 +239,8 @@ def _env_value(args: list[str], name: str) -> str | None:
 
 # 远程浏览器默认低画质 / 仅视频流的环境变量契约。
 _EXPECTED_BROWSER_STREAM_ENV = {
-    "SELKIES_VIDEO_CRF": "40-40",
-    "SELKIES_FRAMERATE": "20-20",
+    "SELKIES_VIDEO_CRF": "40,5-50",
+    "SELKIES_FRAMERATE": "20,8-240",
     "SELKIES_MANUAL_WIDTH": "1600",
     "SELKIES_MANUAL_HEIGHT": "900",
     "SELKIES_MANUAL_RESOLUTION": "true",
@@ -256,6 +256,7 @@ _EXPECTED_BROWSER_STREAM_ENV = {
     "SELKIES_ENABLE_PLAYER3": "false|locked",
     "SELKIES_ENABLE_PLAYER4": "false|locked",
     "SELKIES_ENABLE_COLLAB": "false|locked",
+    "SELKIES_UI_LAYOUT": "default",
     "SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS": "false",
     "SELKIES_UI_SIDEBAR_SHOW_SHARING": "false",
     "SELKIES_UI_SIDEBAR_SHOW_WEBCAM": "false",

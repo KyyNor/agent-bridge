@@ -70,9 +70,9 @@ BROWSER_LOCALE = "zh_CN.UTF-8"
 BROWSER_LANGUAGE = "zh_CN:zh"
 # Chromium 界面语言与页面语言偏好；仅作用于远程浏览器容器内的 Chromium。
 BROWSER_CHROMIUM_LOCALE_FLAGS = "--lang=zh-CN --accept-lang=zh-CN,zh"
-# 远程浏览器默认低带宽视频流参数：固定 1600x900、20 帧、CRF 40（按 Selkies 2.3.1 取值
-# 语法用 `min-max` 锁定帧率与 CRF 范围，确保始终使用这套低画质参数）。不设置
-# SELKIES_ENCODER，保持镜像默认的编码器菜单。
+# 远程浏览器默认低带宽视频流参数：默认初始 1600x900、20 帧、CRF 40，并开放 Selkies
+# 范围语法（`<初始值>,<最小>-<最大>`）让用户在侧栏视频设置中调整画质/帧率并立即生效：
+# CRF 允许 5-50、帧率允许 8-240；不设置 SELKIES_ENCODER，保持镜像默认的编码器菜单。
 # 同时用 Selkies 布尔锁定语法 `false|locked` 关闭音频/麦克风/摄像头/游戏手柄，
 # 仅保留视频流与已启用的文件传输、剪贴板；NO_WEBCAM/NO_GAMEPAD 由 LinuxServer 入口跳过
 # 虚拟设备，侧栏 UI 与顶部音频/麦克风开关同步隐藏。
@@ -80,9 +80,13 @@ BROWSER_CHROMIUM_LOCALE_FLAGS = "--lang=zh-CN --accept-lang=zh-CN,zh"
 # 才能同时加入同一 Selkies 会话（作为控制器并行观看与操作），而不是后连页面顶掉前一个；
 # 同时用 `SELKIES_ENABLE_SHARED`/`SELKIES_ENABLE_PLAYER2..4`/`SELKIES_ENABLE_COLLAB`
 # 关闭所有分享链接与只读/多人角色，并隐藏分享侧栏，避免生成或暴露 view-only/share 链接。
+# UI 布局锁定为单值 `default`（Selkies 2.3.1 对枚举设置单值即锁定并隐藏切换按钮；
+# 不是 `default|locked`）：固定左侧默认侧栏，避免 Chrome 90 丢弃 @layer utilities 后
+# 切到顶部 wish / 右上角 edge 布局导致侧栏不可见且无法恢复；已保存的 wish/edge
+# localStorage 值会被 allowed 列表拒绝并自动回退到 default。
 BROWSER_STREAM_ENV: tuple[tuple[str, str], ...] = (
-    ("SELKIES_VIDEO_CRF", "40-40"),
-    ("SELKIES_FRAMERATE", "20-20"),
+    ("SELKIES_VIDEO_CRF", "40,5-50"),
+    ("SELKIES_FRAMERATE", "20,8-240"),
     ("SELKIES_MANUAL_WIDTH", "1600"),
     ("SELKIES_MANUAL_HEIGHT", "900"),
     ("SELKIES_MANUAL_RESOLUTION", "true"),
@@ -98,6 +102,7 @@ BROWSER_STREAM_ENV: tuple[tuple[str, str], ...] = (
     ("SELKIES_ENABLE_PLAYER3", "false|locked"),
     ("SELKIES_ENABLE_PLAYER4", "false|locked"),
     ("SELKIES_ENABLE_COLLAB", "false|locked"),
+    ("SELKIES_UI_LAYOUT", "default"),
     ("SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS", "false"),
     ("SELKIES_UI_SIDEBAR_SHOW_SHARING", "false"),
     ("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false"),
