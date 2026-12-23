@@ -61,7 +61,7 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.23.0,<5" },
     { name = "litellm", specifier = ">=1.89.0" },
     { name = "loguru", specifier = ">=0.7.2" },
-    { name = "mcp", specifier = ">=1.27.2" },
+    { name = "mcp", specifier = ">=1.27.2,<2" },
     { name = "openpyxl", specifier = ">=3.1.0,<4" },
     { name = "pandas", specifier = ">=3.0.0,<4" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10.0,<3" },
