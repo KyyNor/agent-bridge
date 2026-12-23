@@ -520,6 +520,20 @@ dshbot 仅提供 Web 工作台（当前入口临时停用，经远程浏览器�
   0600 runtime 状态文件与浏览器本地存储，不出现在用户态 API 响应、公开状态或失败
   日志摘要中。静态资源与 WebSocket 均复用站内代理，浏览器地址栏不暴露 Orca 动态
   端口；所有工作台 WebSocket（含 Orca 前缀路由）强制同源 Origin 校验。
+- **默认 Chat 与 Agent 范围**：Orca 默认把新会话/Agent 的交互面设为 Terminal，
+  且默认启用全部 TuiAgent。Agent Bridge 在每次启动 Orca 前（无论是否选择 Profile、
+  个人或共享范围）都会向当前 Profile 的 `settings` 文档写入
+  `agentDefaultSurface: "chat"` 和 `disabledTuiAgents`（Orca v1.4.318 全部 47 个
+  TuiAgent 中除 `dsh`、`pi`、`opencode2` 外的 44 个），因此默认进入 Chat 模式，
+  Agent 选择器只启用 `dsh`、`pi`、`opencode2`；`defaultTuiAgent` 与其他 Orca 设置
+  保持原样（若它指向被禁用 Agent，由 Orca 自动回退到已安装且启用的 Agent）。
+  托管默认使用独立状态文件 `<ORCA_DATA>/.agent-bridge/orca-defaults-state.json`
+  （0600，记录注入时 `profile_id`/`store_kind` 与原值），与能力平面 `state.json`
+  互不冲突；停止、空闲回收、启动失败与切换 Profile 时只恢复仍等于注入值的原值，
+  运行期间用户在 Orca 设置里做的显式修改会被保留。每次启动都会重新应用托管默认，
+  因此运行期间把交互面改回 Terminal 或启用其它 Agent 只在该次运行（以及停止后的
+  用户设置）中保留，下次从 Agent Bridge 进入会再次回到默认 Chat 与仅启用
+  `dsh`/`pi`/`opencode2`；需要永久变更默认时应修改部署端托管常量。
 - **能力平面注入**：Orca 与 DSH/Pi 一样在入口页选择能力平面，进入或切换 Profile
   会按需重启 Orca。Agent Bridge 在 Orca 停止时按修订号/哈希语义写入
   `profile-state.db`（遗留 `orca-data.json` 写 JSON；保留用户已有 Orca 设置），

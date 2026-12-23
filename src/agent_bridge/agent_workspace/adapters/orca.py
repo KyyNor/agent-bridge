@@ -360,6 +360,7 @@ class OrcaWorkspaceAdapter:
         )
         capability = workspace.capability if workspace is not None else None
         profile_key = str(workspace.profile_key or "") if workspace is not None else ""
+        capability_applied = False
         if capability is not None and profile_key:
             injected = orca_injection.apply_orca_capability_injection(
                 config_dir=config_dir,
@@ -368,6 +369,7 @@ class OrcaWorkspaceAdapter:
                 mcp_url=self.mcp_url,
                 capability_token=capability.token,
             )
+            capability_applied = True
             # cap 只经 Orca 进程环境传给由其启动的 pi/dsh/opencode，不写进设置库。
             env[orca_injection.ORCA_CAPABILITY_ENV] = capability.token
             # Orca 的 DSH hook 服务读取 process.env.DSH_HOME；与设置里的
@@ -382,6 +384,24 @@ class OrcaWorkspaceAdapter:
             orca_injection.restore_orca_capability_injection(
                 config_dir, uid=identity.uid, gid=identity.gid
             )
+        try:
+            # 无论是否选择能力平面，都托管 Orca 的默认交互面（Chat）与 Agent 启用范围。
+            orca_injection.apply_orca_workspace_defaults(
+                config_dir=config_dir, identity=identity
+            )
+        except Exception:
+            if capability_applied:
+                try:
+                    orca_injection.restore_orca_capability_injection(
+                        config_dir, uid=identity.uid, gid=identity.gid
+                    )
+                except Exception:
+                    logger.warning(
+                        "Orca 默认设置注入失败后恢复能力平面注入失败 runtime=%s",
+                        runtime_key,
+                        exc_info=True,
+                    )
+            raise
         logger.info(
             "Orca 工作台启动准备完成 runtime=%s config_dir=%s command=%s profile=%s",
             runtime_key,
@@ -462,7 +482,7 @@ class OrcaWorkspaceAdapter:
             )
             return False
         try:
-            orca_injection.restore_orca_capability_injection(Path(config_dir))
+            orca_injection.restore_orca_workspace_injections(Path(config_dir))
             return True
         except Exception:
             logger.warning(

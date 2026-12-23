@@ -52,11 +52,14 @@ from agent_bridge.agent_workspace.orca_harness import (
 )
 from agent_bridge.agent_workspace.orca_profile_store import (
     SettingsStore,
+    assert_safe_managed_path,
     capability_dir,
     copy_settings,
     ensure_safe_managed_dir,
+    managed_root,
     read_storage,
     remove_capability_tree,
+    remove_tree,
     tighten_file_nofollow,
     write_storage,
 )
@@ -68,15 +71,80 @@ __all__ = [
     "CAPABILITY_HEADER",
     "MCP_TIMEOUT_SECONDS",
     "ORCA_CAPABILITY_ENV",
+    "ORCA_TUI_AGENTS",
+    "ORCA_ENABLED_TUI_AGENTS",
+    "ORCA_DISABLED_TUI_AGENTS",
     "PI_SERVER_KEY",
     "PROFILE_HEADER",
     "apply_orca_capability_injection",
+    "apply_orca_workspace_defaults",
     "restore_orca_capability_injection",
+    "restore_orca_workspace_defaults",
+    "restore_orca_workspace_injections",
 ]
 
 _STATE_VERSION = 2
 _STATE_FILENAME = "state.json"
+_DEFAULTS_STATE_VERSION = 1
+_DEFAULTS_STATE_FILENAME = "orca-defaults-state.json"
 _MISSING = object()
+
+# Orca v1.4.318 的全部 TuiAgent（见 ``TUI_AGENT_AUTO_PICK_ORDER`` / ``TUI_AGENT_CONFIG``）。
+# 工作台默认只启用 dsh / pi / opencode2，其余都写入全局 ``disabledTuiAgents``。
+ORCA_ENABLED_TUI_AGENTS: tuple[str, ...] = ("dsh", "pi", "opencode2")
+ORCA_TUI_AGENTS: tuple[str, ...] = (
+    "claude",
+    "claude-agent-teams",
+    "codebuddy",
+    "openclaude",
+    "codex",
+    "autohand",
+    "ante",
+    "trae",
+    "opencode",
+    "opencode2",
+    "mimo-code",
+    "minimax-code",
+    "pi",
+    "omp",
+    "prime-agent",
+    "qoder",
+    "qoder-cn",
+    "gemini",
+    "antigravity",
+    "aider",
+    "goose",
+    "amp",
+    "kilo",
+    "kiro",
+    "crush",
+    "aug",
+    "cline",
+    "freebuff",
+    "codebuff",
+    "command-code",
+    "continue",
+    "cursor",
+    "droid",
+    "kimi",
+    "mistral-vibe",
+    "qwen-code",
+    "rovo",
+    "hermes",
+    "openclaw",
+    "copilot",
+    "grok",
+    "muse",
+    "dsh",
+    "zcode",
+    "devin",
+    "jcode",
+    "reasonix",
+)
+ORCA_DISABLED_TUI_AGENTS: tuple[str, ...] = tuple(
+    agent for agent in ORCA_TUI_AGENTS if agent not in ORCA_ENABLED_TUI_AGENTS
+)
+ORCA_DEFAULT_SURFACE = "chat"
 
 
 def _state_path(config_dir: Path) -> Path:
@@ -290,6 +358,229 @@ def restore_orca_capability_injection(
         store.profile_id,
         store.kind,
     )
+
+
+def _defaults_state_path(config_dir: Path) -> Path:
+    return managed_root(config_dir) / _DEFAULTS_STATE_FILENAME
+
+
+def _defaults_desired() -> dict[str, Any]:
+    return {
+        "agentDefaultSurface": ORCA_DEFAULT_SURFACE,
+        "disabledTuiAgents": list(ORCA_DISABLED_TUI_AGENTS),
+    }
+
+
+def _defaults_state_payload(
+    *,
+    original: dict[str, Any],
+    desired: dict[str, Any],
+    profile_id: str,
+    store_kind: str,
+) -> dict[str, Any]:
+    previous: dict[str, dict[str, Any]] = {}
+    for key in desired:
+        current = _get_path(original, (key,), _MISSING)
+        previous[key] = {
+            "present": current is not _MISSING,
+            "value": None if current is _MISSING else copy_settings({"v": current})["v"],
+        }
+    return {
+        "version": _DEFAULTS_STATE_VERSION,
+        "profile_id": profile_id,
+        "store_kind": store_kind,
+        "injected": copy_settings(desired),
+        "previous": previous,
+    }
+
+
+def _load_defaults_state(config_dir: Path) -> dict[str, Any] | None:
+    state_path = _defaults_state_path(config_dir)
+    try:
+        if not state_path.exists() and not state_path.is_symlink():
+            return None
+        assert_safe_managed_path(config_dir, state_path)
+    except ValidationError:
+        logger.warning("拒绝读取软链/越界形式的 Orca 工作台默认设置状态 path=%s", state_path)
+        return None
+    payload = safe_files.read_managed_json(state_path, label="Orca 工作台默认设置状态")
+    if not isinstance(payload, dict) or payload.get("version") != _DEFAULTS_STATE_VERSION:
+        logger.warning("Orca 工作台默认设置状态无效 path=%s", state_path)
+        return None
+    if not isinstance(payload.get("injected"), dict) or not isinstance(
+        payload.get("previous"), dict
+    ):
+        logger.warning("Orca 工作台默认设置状态字段缺失 path=%s", state_path)
+        return None
+    return payload
+
+
+def _remove_defaults_state(config_dir: Path) -> None:
+    state_path = _defaults_state_path(config_dir)
+    try:
+        assert_safe_managed_path(config_dir, state_path)
+    except ValidationError:
+        logger.warning("拒绝清理软链/越界形式的 Orca 默认设置状态 path=%s", state_path)
+        return
+    remove_tree(state_path)
+    try:
+        managed_root(config_dir).rmdir()
+    except OSError:
+        pass
+
+
+def restore_orca_workspace_defaults(
+    config_dir: Path,
+    *,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
+    """恢复 Orca 默认交互面与 Agent 启用状态；保留运行期间被用户改过的键。"""
+    config_dir = Path(config_dir)
+    if not config_dir.exists():
+        return
+    resolved_uid, resolved_gid = _resolve_owner(config_dir, uid, gid)
+    state = _load_defaults_state(config_dir)
+    if not state:
+        return
+    profile_id = state.get("profile_id")
+    store_kind = state.get("store_kind")
+    try:
+        if isinstance(profile_id, str) and profile_id and isinstance(store_kind, str) and store_kind:
+            store = read_storage(config_dir, profile_id=profile_id, store_kind=store_kind)
+        else:
+            store = read_storage(config_dir)
+    except ValidationError as exc:
+        logger.warning(
+            "无法定位 Orca 默认设置记录的 Profile 存储，清理托管状态 "
+            "config_dir=%s profile_id=%s store_kind=%s 原因=%s",
+            config_dir,
+            profile_id,
+            store_kind,
+            exc,
+        )
+        _remove_defaults_state(config_dir)
+        return
+    injected = state["injected"]
+    previous = state["previous"]
+    current = copy_settings(store.settings)
+    restored = copy_settings(current)
+    changed = False
+    for key, value in injected.items():
+        path = _path_from_key(key)
+        if len(path) != 1:
+            continue
+        current_value = _get_path(current, path, _MISSING)
+        if current_value != value:
+            logger.warning("Orca 默认设置 %s 已被修改，保留当前值并跳过恢复", key)
+            continue
+        entry = previous.get(key)
+        if isinstance(entry, dict) and entry.get("present"):
+            _set_path(restored, path, entry.get("value"))
+        else:
+            _delete_path(restored, path)
+        changed = True
+    if changed and restored != current:
+        write_storage(config_dir, store, restored, uid=resolved_uid, gid=resolved_gid)
+    _remove_defaults_state(config_dir)
+    logger.info(
+        "Orca 默认设置注入已清理 config_dir=%s profile_id=%s store_kind=%s",
+        config_dir,
+        store.profile_id,
+        store.kind,
+    )
+
+
+def apply_orca_workspace_defaults(
+    *,
+    config_dir: Path,
+    identity: LinuxIdentity,
+) -> dict[str, Any]:
+    """把 Orca 托管默认（Chat 模式、仅启用 dsh/pi/opencode2）写入当前 Profile。
+
+    无论是否选择能力平面都必须执行；先撤销上一次托管状态，再记录当前原值。
+    """
+    config_dir = Path(config_dir)
+    restore_orca_workspace_defaults(
+        config_dir, uid=identity.uid, gid=identity.gid
+    )
+    store = read_storage(config_dir)
+    original = copy_settings(store.settings)
+    desired = _defaults_desired()
+    new_settings = copy_settings(original)
+    for key, value in desired.items():
+        new_settings[key] = copy_settings({"v": value})["v"]
+    state = _defaults_state_payload(
+        original=original,
+        desired=desired,
+        profile_id=store.profile_id,
+        store_kind="json" if store.kind == "json" else "db",
+    )
+    state_path = _defaults_state_path(config_dir)
+    try:
+        ensure_safe_managed_dir(
+            config_dir,
+            managed_root(config_dir),
+            uid=identity.uid,
+            gid=identity.gid,
+            mode=0o700,
+        )
+        assert_safe_managed_path(config_dir, state_path)
+        safe_files.write_managed_json_atomic(
+            state_path,
+            state,
+            uid=identity.uid,
+            gid=identity.gid,
+            label="Orca 工作台默认设置状态",
+        )
+        tighten_file_nofollow(state_path, identity.uid, identity.gid)
+        write_storage(
+            config_dir,
+            store,
+            new_settings,
+            uid=identity.uid,
+            gid=identity.gid,
+        )
+    except Exception:
+        _remove_defaults_state(config_dir)
+        raise
+    logger.info(
+        "Orca 工作台默认设置已注入 config_dir=%s profile_id=%s surface=%s disabled=%s",
+        config_dir,
+        store.profile_id,
+        ORCA_DEFAULT_SURFACE,
+        len(ORCA_DISABLED_TUI_AGENTS),
+    )
+    return {
+        "profile_id": store.profile_id,
+        "store_kind": "json" if store.kind == "json" else "db",
+        "agent_default_surface": ORCA_DEFAULT_SURFACE,
+        "disabled_tui_agents": list(ORCA_DISABLED_TUI_AGENTS),
+    }
+
+
+def restore_orca_workspace_injections(
+    config_dir: Path,
+    *,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
+    """统一恢复能力平面注入与工作台默认设置；两项都尝试后再抛出首个错误。"""
+    first_error: Exception | None = None
+    for label, action in (
+        ("能力平面注入", restore_orca_capability_injection),
+        ("工作台默认设置", restore_orca_workspace_defaults),
+    ):
+        try:
+            action(config_dir, uid=uid, gid=gid)
+        except Exception as exc:
+            logger.warning(
+                "恢复 Orca %s 失败 config_dir=%s", label, config_dir, exc_info=True
+            )
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def apply_orca_capability_injection(
