@@ -487,7 +487,7 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert env["SELKIES_FILE_TRANSFERS"] == "upload,download"
     assert env["SELKIES_UI_SIDEBAR_SHOW_FILES"] == "true"
     assert "SELKIES_UI_SIDEBAR_SHOW_APPS" not in env
-    # 窗口切换：Selkies 内建 WM + 桌面壳底部任务栏，关闭装饰/菜单并挂载受管 rc.xml。
+    # 窗口切换：Selkies 内建 WM + 桌面壳顶部任务栏，关闭装饰/菜单并挂载受管 rc.xml。
     assert env["SELKIES_WM"] == "true"
     assert env["SELKIES_DESKTOP"] == "true"
     assert env["SELKIES_SESSION_SWITCH"] == "false|locked"
@@ -495,8 +495,10 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert env["SELKIES_WM_MENUS"] == "false"
     assert env["SELKIES_WM_KEYBINDS"] == "true"
     assert BROWSER_DESKTOP_ENV
+    assert dict(BROWSER_DESKTOP_ENV)["SELKIES_DESKTOP_PANEL_POSITION"] == "top"
     for name, value in BROWSER_DESKTOP_ENV:
         assert env[name] == value, name
+    assert env["SELKIES_DESKTOP_PANEL_HEIGHT"] == "26"
     wm_rc_path = service.browser._state_dir() / BROWSER_WM_RC_FILENAME
     assert wm_rc_path.is_file()
     assert wm_rc_path.stat().st_mode & 0o777 == 0o644
@@ -2963,3 +2965,26 @@ def test_wm_rc_file_is_written_atomically_and_reused(service, linux_home) -> Non
     assert service.browser._write_wm_rc_file() == path
     assert path.stat().st_ino == first_inode
     assert path.read_text(encoding="utf-8") == browser_wm_rc_xml()
+
+
+def test_config_digest_tracks_desktop_panel_env(service, linux_home, monkeypatch) -> None:
+    from agent_bridge.agent_workspace import browser_service as browser_module
+
+    _configure(service, home=linux_home)
+    config = service.browser._config()
+    download = browser_download_dir(linux_home, "user1")
+    original = service.browser._config_digest(
+        config, "http://host.docker.internal:8765", None, download_dir=download
+    )
+    monkeypatch.setattr(
+        browser_module,
+        "BROWSER_DESKTOP_ENV",
+        tuple(
+            (name, "bottom" if name == "SELKIES_DESKTOP_PANEL_POSITION" else value)
+            for name, value in browser_module.BROWSER_DESKTOP_ENV
+        ),
+    )
+    changed = service.browser._config_digest(
+        config, "http://host.docker.internal:8765", None, download_dir=download
+    )
+    assert changed != original

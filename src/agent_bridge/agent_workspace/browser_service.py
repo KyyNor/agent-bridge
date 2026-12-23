@@ -145,11 +145,11 @@ BROWSER_FILE_MANAGER_ENV = "SELKIES_FILE_MANAGER_PATH"
 BROWSER_CHROMIUM_POLICY_MOUNT_DIR = "/etc/chromium/policies/managed"
 BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
 BROWSER_POLICY_STATE_SUBDIR = "policies"
-# 受管容器环境/挂载规则的配置版本；下载目录策略、侧栏路径或挂载变更时递增，
+# 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径或挂载变更时递增，
 # 使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
-BROWSER_MANAGED_CONFIG_REVISION = 2
+BROWSER_MANAGED_CONFIG_REVISION = 3
 # 窗口切换：Selkies 2.3.1 自带窗口管理器与桌面壳（selkies-desktop）。以桌面壳模式启动
-# 后在画面底部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
+# 后在画面顶部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
 # 不提供最小化/关闭按钮；rc.xml 挂载到镜像读取的 XDG 配置路径，保持窗口最大化、
 # 保留 Alt+Tab 切换并吞掉关闭/退出类快捷键（不新增端口或特权）。
 BROWSER_WM_RC_FILENAME = "wm-rc.xml"
@@ -157,10 +157,12 @@ BROWSER_WM_RC_MOUNTS = (
     "/etc/xdg/labwc/rc.xml",
     "/etc/xdg/openbox/rc.xml",
 )
-# 桌面壳只保留窗口按钮区域：隐藏时钟、音量和显示桌面按钮，面板固定底部且不自动隐藏。
+# 桌面壳只保留窗口按钮区域：隐藏时钟、音量和显示桌面按钮，面板固定顶部且不自动隐藏。
+# Selkies 2.3.1 的 panel_position 只支持 bottom/top；顶部 26px 任务栏下窗口最大化后
+# 自动让出 26px 工作区，不遮挡页面。
 BROWSER_DESKTOP_ENV: tuple[tuple[str, str], ...] = (
     ("SELKIES_DESKTOP_PANEL_HEIGHT", "26"),
-    ("SELKIES_DESKTOP_PANEL_POSITION", "bottom"),
+    ("SELKIES_DESKTOP_PANEL_POSITION", "top"),
     ("SELKIES_DESKTOP_PANEL_AUTOHIDE", "false"),
     ("SELKIES_DESKTOP_SHOW_CLOCK", "false"),
     ("SELKIES_DESKTOP_SHOW_VOLUME", "false"),
@@ -1530,6 +1532,7 @@ class BrowserContainerService:
             "download_dir": str(download_dir),
             "download_policy": browser_download_policy(download_dir),
             "file_manager_path": str(download_dir),
+            "desktop_env": dict(BROWSER_DESKTOP_ENV),
             "wm_rc_xml": browser_wm_rc_xml(),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -1893,7 +1896,7 @@ class BrowserContainerService:
             # 去掉窗口管理器标题栏与边框，配合 Chromium `--app=` 实现 chromeless。
             "--env", "NO_DECOR=true",
             "--env", "SELKIES_MODE=websockets",
-            # Selkies 内建窗口管理器 + 桌面壳提供底部目标切换任务栏；关闭会话模式切换，
+            # Selkies 内建窗口管理器 + 桌面壳提供顶部目标切换任务栏；关闭会话模式切换，
             # 隐藏窗口装饰按钮并禁止窗口管理器菜单，键位由挂载的 rc.xml 提供。
             "--env", "SELKIES_WM=true",
             "--env", "SELKIES_DESKTOP=true",
