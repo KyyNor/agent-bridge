@@ -50,6 +50,21 @@ from agent_bridge.core.logging import redact_ticket_query
 from agent_bridge.core.domain import BackendUnavailable, ValidationError
 
 
+_THREAD_WAIT_TIMEOUT = 10.0
+
+
+def _start_daemon_thread(target, *, name: str | None = None) -> threading.Thread:
+    thread = threading.Thread(target=target, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def _join_daemon_threads(threads: list[threading.Thread | None], *, timeout: float = _THREAD_WAIT_TIMEOUT) -> None:
+    for thread in threads:
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+
 class FakeDocker:
     """内存 Docker CLI 替身：记录 run 参数并按容器 ID/名称模拟 inspect/remove。"""
 
@@ -108,10 +123,10 @@ class FakeDocker:
 
     def run_detached(self, args: list[str], *, timeout: float = 60.0) -> str:
         if self.run_barrier is not None:
-            self.run_barrier.wait(timeout=5)
+            self.run_barrier.wait(timeout=_THREAD_WAIT_TIMEOUT)
         if self.block_run:
             self.run_started.set()
-            assert self.run_release.wait(5), "测试未释放 docker run"
+            assert self.run_release.wait(_THREAD_WAIT_TIMEOUT), "测试未释放 docker run"
         with self.lock:
             container_id = f"cid-{self.next_id}"
             self.next_id += 1
@@ -143,7 +158,7 @@ class FakeDocker:
     ) -> bool:
         if self.block_open_url:
             self.open_url_started.set()
-            assert self.open_url_release.wait(5), "测试未释放 open_url"
+            assert self.open_url_release.wait(_THREAD_WAIT_TIMEOUT), "测试未释放 open_url"
         with self.lock:
             self.open_url_calls.append({
                 "ref": ref,
@@ -168,7 +183,7 @@ class FakeDocker:
     def inspect_running(self, ref: str) -> bool:
         if self.inspect_block_ref and ref == self.inspect_block_ref:
             self.inspect_started.set()
-            assert self.inspect_release.wait(5), "测试未释放 inspect"
+            assert self.inspect_release.wait(_THREAD_WAIT_TIMEOUT), "测试未释放 inspect"
         with self.lock:
             for container_id, info in self.containers.items():
                 name = _arg_after(info["args"], "--name")
@@ -740,21 +755,18 @@ def test_target_switch_rebuilds_when_container_dead_unhealthy_or_stopping(
 
     def blocking_remove(ref: str) -> bool:
         entered.set()
-        assert release.wait(5), "测试未释放 remove"
+        assert release.wait(_THREAD_WAIT_TIMEOUT), "测试未释放 remove"
         return original_remove(ref)
 
     docker.remove = blocking_remove
     stop_result: dict = {}
+    session_result: dict = {}
+    session_errors: list[BaseException] = []
+    stop_thread: threading.Thread | None = None
+    session_thread: threading.Thread | None = None
 
     def run_stop() -> None:
         stop_result["payload"] = service.browser.stop_user_session("user1")
-
-    stop_thread = threading.Thread(target=run_stop)
-    stop_thread.start()
-    assert entered.wait(5)
-    assert service.browser.is_stopping("user1") is True
-    session_result: dict = {}
-    session_errors: list[BaseException] = []
 
     def run_session() -> None:
         try:
@@ -769,13 +781,17 @@ def test_target_switch_rebuilds_when_container_dead_unhealthy_or_stopping(
         except BaseException as exc:  # noqa: BLE001 - 测试收集线程异常
             session_errors.append(exc)
 
-    session_thread = threading.Thread(target=run_session)
-    session_thread.start()
-    time.sleep(0.2)
-    assert session_thread.is_alive(), "停止进行中不应复用或重建容器"
-    release.set()
-    stop_thread.join(timeout=5)
-    session_thread.join(timeout=5)
+    try:
+        stop_thread = _start_daemon_thread(run_stop, name="browser-stop")
+        assert entered.wait(_THREAD_WAIT_TIMEOUT)
+        assert service.browser.is_stopping("user1") is True
+        session_thread = _start_daemon_thread(run_session, name="browser-session")
+        time.sleep(0.2)
+        assert session_thread.is_alive(), "停止进行中不应复用或重建容器"
+    finally:
+        release.set()
+        _join_daemon_threads([stop_thread, session_thread])
+        docker.remove = original_remove
     assert not session_errors
     assert stop_result["payload"] == {"user_id": "user1", "stopped": True}
     assert session_result["payload"]["status"] == "running"
@@ -983,16 +999,17 @@ def test_concurrent_target_switch_same_user_is_serialized(service, linux_home) -
         except BaseException as exc:  # noqa: BLE001 - 测试收集线程异常
             errors.append(exc)
 
-    first = threading.Thread(target=call)
-    first.start()
-    assert docker.open_url_started.wait(5)
-    second = threading.Thread(target=call)
-    second.start()
-    time.sleep(0.2)
-    assert second.is_alive(), "同一用户的并发目标切换必须被用户锁串行化"
-    docker.open_url_release.set()
-    first.join(timeout=5)
-    second.join(timeout=5)
+    first: threading.Thread | None = None
+    second: threading.Thread | None = None
+    try:
+        first = _start_daemon_thread(call, name="browser-switch-first")
+        assert docker.open_url_started.wait(_THREAD_WAIT_TIMEOUT)
+        second = _start_daemon_thread(call, name="browser-switch-second")
+        time.sleep(0.2)
+        assert second.is_alive(), "同一用户的并发目标切换必须被用户锁串行化"
+    finally:
+        docker.open_url_release.set()
+        _join_daemon_threads([first, second])
     assert not errors
     assert len(results) == 2
     assert all(item["target_path"] == "/agent-workspace/" for item in results)
@@ -1021,15 +1038,16 @@ def test_concurrent_same_user_session_only_starts_one_container(service, linux_h
         except BaseException as exc:  # noqa: BLE001 - 测试收集线程异常
             errors.append(exc)
 
-    first = threading.Thread(target=call)
-    first.start()
-    assert docker.run_started.wait(5)
-    second = threading.Thread(target=call)
-    second.start()
-    time.sleep(0.1)
-    docker.run_release.set()
-    first.join(timeout=5)
-    second.join(timeout=5)
+    first: threading.Thread | None = None
+    second: threading.Thread | None = None
+    try:
+        first = _start_daemon_thread(call, name="browser-start-first")
+        assert docker.run_started.wait(_THREAD_WAIT_TIMEOUT)
+        second = _start_daemon_thread(call, name="browser-start-second")
+        time.sleep(0.1)
+    finally:
+        docker.run_release.set()
+        _join_daemon_threads([first, second])
     assert not errors
     assert len(results) == 2
     assert all(item["status"] == "running" for item in results)
@@ -1056,11 +1074,18 @@ def test_concurrent_different_users_get_distinct_ports(service, linux_home) -> N
         except BaseException as exc:  # noqa: BLE001 - 测试收集线程异常
             errors.append(exc)
 
-    threads = [threading.Thread(target=call, args=(uid,)) for uid in ("user1", "user2")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10)
+    threads: list[threading.Thread] = []
+    try:
+        for uid in ("user1", "user2"):
+            threads.append(
+                _start_daemon_thread(lambda uid=uid: call(uid), name=f"browser-port-{uid}")
+            )
+    finally:
+        for thread in threads:
+            thread.join(timeout=_THREAD_WAIT_TIMEOUT)
+        if any(thread.is_alive() for thread in threads) and docker.run_barrier is not None:
+            docker.run_barrier.abort()
+            _join_daemon_threads(list(threads))
     assert not errors
     assert set(results) == {"user1", "user2"}
     assert len(docker.runs) == 2
@@ -1087,18 +1112,21 @@ def test_slow_inspect_for_one_user_does_not_block_another(service, linux_home) -
     def call_user1() -> None:
         user1_result.append(service.browser.require_target("user1"))
 
-    first = threading.Thread(target=call_user1)
-    first.start()
-    assert docker.inspect_started.wait(5)
-    second = threading.Thread(target=lambda: user2_result.append(service.browser.require_target("user2")))
-    second.start()
-    second.join(timeout=2)
+    first: threading.Thread | None = None
+    second: threading.Thread | None = None
     try:
+        first = _start_daemon_thread(call_user1, name="browser-inspect-user1")
+        assert docker.inspect_started.wait(_THREAD_WAIT_TIMEOUT)
+        second = _start_daemon_thread(
+            lambda: user2_result.append(service.browser.require_target("user2")),
+            name="browser-inspect-user2",
+        )
+        second.join(timeout=_THREAD_WAIT_TIMEOUT)
         assert not second.is_alive(), "user1 的慢 inspect 阻塞了 user2 的代理目标解析"
         assert user2_result and user2_result[0] is not None
     finally:
         docker.inspect_release.set()
-        first.join(timeout=5)
+        _join_daemon_threads([first, second])
     assert user1_result and user1_result[0] is not None
 
 
@@ -1621,12 +1649,12 @@ class _EchoWebSocketServer:
 
         self._thread = threading.Thread(target=asyncio.run, args=(_run(),), daemon=True)
         self._thread.start()
-        assert self._ready.wait(5), "echo websocket server did not start"
+        assert self._ready.wait(_THREAD_WAIT_TIMEOUT), "echo websocket server did not start"
 
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=_THREAD_WAIT_TIMEOUT)
 
 
 def test_browser_websocket_proxy_relays_large_binary_frames_and_checks_origin(browser_app) -> None:
@@ -1983,7 +2011,7 @@ def test_stop_user_session_marks_stopping_and_suppresses_runtime_autostart(
 
         def blocking_remove(ref: str) -> bool:
             entered.set()
-            assert release.wait(5), "测试未释放 remove"
+            assert release.wait(_THREAD_WAIT_TIMEOUT), "测试未释放 remove"
             return original_remove(ref)
 
         monkeypatch.setattr(docker, "remove", blocking_remove)
@@ -1992,57 +2020,57 @@ def test_stop_user_session_marks_stopping_and_suppresses_runtime_autostart(
         def run_stop():
             result["payload"] = service.browser.stop_user_session("user1")
 
-        thread = threading.Thread(target=run_stop)
-        thread.start()
-        assert entered.wait(5)
-        assert service.browser.is_stopping("user1") is True
+        thread = _start_daemon_thread(run_stop, name="browser-stop-session")
+        try:
+            assert entered.wait(_THREAD_WAIT_TIMEOUT)
+            assert service.browser.is_stopping("user1") is True
 
-        # 工作台代理在远程浏览器停止窗口内不得按需启动 runtime。
-        from agent_bridge.api.workspace_proxy import AgentWorkspaceProxyMiddleware
-        from agent_bridge.access_control.identity import IdentityConfig, RequestIdentityResolver
+            # 工作台代理在远程浏览器停止窗口内不得按需启动 runtime。
+            from agent_bridge.api.workspace_proxy import AgentWorkspaceProxyMiddleware
+            from agent_bridge.access_control.identity import IdentityConfig, RequestIdentityResolver
 
-        ensure_calls: list[str] = []
+            ensure_calls: list[str] = []
 
-        class FakeRuntime:
-            def require_runtime_target(self, user_id: str, *, scope: str = "personal"):
-                return None
+            class FakeRuntime:
+                def require_runtime_target(self, user_id: str, *, scope: str = "personal"):
+                    return None
 
-            def ensure_running(self, user_id: str, **kwargs):
-                ensure_calls.append(user_id)
-                return {"status": "running"}
+                def ensure_running(self, user_id: str, **kwargs):
+                    ensure_calls.append(user_id)
+                    return {"status": "running"}
 
-        class FakeService:
-            browser = service.browser
+            class FakeService:
+                browser = service.browser
 
-            def workspace_runtime(self, agent: str, *, mode: str = "web"):
-                return FakeRuntime()
+                def workspace_runtime(self, agent: str, *, mode: str = "web"):
+                    return FakeRuntime()
 
-        middleware = AgentWorkspaceProxyMiddleware(
-            app=lambda *args: None,
-            service=FakeService(),
-            identity_resolver=RequestIdentityResolver(IdentityConfig()),
-        )
-        scope = {
-            "type": "http",
-            "method": "GET",
-            "path": "/agent-workspace/",
-            "query_string": b"",
-            "headers": [(b"x-agent-bridge-user", b"user1")],
-        }
-        sent: list[dict] = []
+            middleware = AgentWorkspaceProxyMiddleware(
+                app=lambda *args: None,
+                service=FakeService(),
+                identity_resolver=RequestIdentityResolver(IdentityConfig()),
+            )
+            scope = {
+                "type": "http",
+                "method": "GET",
+                "path": "/agent-workspace/",
+                "query_string": b"",
+                "headers": [(b"x-agent-bridge-user", b"user1")],
+            }
+            sent: list[dict] = []
 
-        async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
 
-        async def send(message):
-            sent.append(message)
+            async def send(message):
+                sent.append(message)
 
-        asyncio.run(middleware(scope, receive, send))
-        assert ensure_calls == []
-        assert any(msg.get("status") == 404 for msg in sent if msg["type"] == "http.response.start")
-
-        release.set()
-        thread.join(timeout=5)
+            asyncio.run(middleware(scope, receive, send))
+            assert ensure_calls == []
+            assert any(msg.get("status") == 404 for msg in sent if msg["type"] == "http.response.start")
+        finally:
+            release.set()
+            _join_daemon_threads([thread])
         assert result["payload"] == {"user_id": "user1", "stopped": True}
         assert service.browser.is_stopping("user1") is False
         assert docker.runs
