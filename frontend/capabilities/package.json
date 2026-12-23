@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "tsx --test tests/*.test.ts",
+    "test": "tsx --test tests/*.test.ts && vitest run --config vitest.config.ts",
     "check": "npm run test && npm run typecheck && npm run build",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
@@ -52,13 +52,16 @@
   "devDependencies": {
     "@vitejs/plugin-legacy": "^8.2.1",
     "@vitejs/plugin-vue": "^6.0.8",
+    "@vue/test-utils": "^2.6.0",
     "autoprefixer": "^10.4.21",
+    "happy-dom": "^21.0.4",
     "postcss": "^8.5.6",
     "tailwindcss": "^3.4.17",
     "terser": "^5.49.0",
     "tsx": "^4.23.1",
     "typescript": "^6.0.3",
     "vite": "^8.1.5",
+    "vitest": "^5.1.2",
     "vue-tsc": "^3.3.7"
   }
 }

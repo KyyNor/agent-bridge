@@ -81,7 +81,7 @@ test('workspace nav item exposes a square quick-entry button driven by the remem
   assert.match(appShell, /class="sr-only"/)
   // 选择页与快捷入口共用同一套 live 参数拼接，页面不再自己解析 query。
   assert.match(workspaceView, /openWorkspaceLive/)
-  assert.match(workspaceView, /defaultWorkspaceMode\(webUnavailableReason\)/)
+  assert.match(workspaceView, /defaultWorkspaceMode\(browserSecurityReason\.value\)/)
   assert.doesNotMatch(workspaceView, /name: 'workspace-live'/)
   assert.match(workspaceQuickEntry, /name: 'workspace-live'/)
   assert.match(workspaceQuickEntry, /'_blank', 'noopener'/)

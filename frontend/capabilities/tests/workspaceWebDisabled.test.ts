@@ -9,7 +9,7 @@ function readSrc(rel: string): string {
   return readFileSync(resolve(root, rel), 'utf-8')
 }
 
-test('Web 工作台模式入口停用但保留终端与远程浏览器', () => {
+test('Web 工作台模式入口停用但保留终端与远程浏览器，按钮置末并默认远程浏览器', () => {
   const view = readSrc('src/views/workspace/WorkspaceView.vue')
   const browser = readSrc('src/lib/workspaceBrowser.ts')
   const quick = readSrc('src/lib/workspaceQuickEntry.ts')
@@ -19,16 +19,19 @@ test('Web 工作台模式入口停用但保留终端与远程浏览器', () => {
   assert.match(view, /Web 工作台/)
   assert.match(view, /网页终端/)
   assert.match(view, /远程浏览器/)
-  assert.match(view, /:disabled="!!webUnavailableReason"/)
+  assert.match(view, /disabled: !!webUnavailableReason/)
   assert.match(view, /workspace-web-unavailable/)
-  assert.match(view, /defaultWorkspaceMode\(webUnavailableReason\)/)
+  assert.match(view, /WORKSPACE_MODE_ORDER/)
+  assert.match(view, /defaultWorkspaceMode\(browserSecurityReason\.value\)/)
+  assert.match(view, /defaultWorkspaceModeForAvailability/)
   assert.match(quick, /defaultWorkspaceModeForAgent/)
-  assert.match(quick, /'browser'/)
+  assert.match(quick, /workspaceAgentModeAvailability/)
+  assert.match(browser, /defaultWorkspaceModeForAvailability/)
 })
 
 test('Web 直达页在请求授权前明确拒绝 mode=web', () => {
   const live = readSrc('src/views/workspace/WorkspaceLiveView.vue')
-  assert.match(live, /mode === 'web' && !WEB_WORKSPACE_ENABLED/)
+  assert.match(live, /mode\.value === 'web' && !WEB_WORKSPACE_ENABLED/)
   assert.match(live, /throw new Error\(WEB_WORKSPACE_DISABLED_REASON\)/)
   const disabledCheck = live.indexOf('WEB_WORKSPACE_DISABLED_REASON')
   const authorizeCall = live.indexOf('authorizeDshWorkspace')
