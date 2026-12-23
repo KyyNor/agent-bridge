@@ -150,15 +150,18 @@ Orca 个人：/agent-workspace-orca/    Orca 小组：/agent-workspace-orca-shar
 
 
 进入「Agent 工作台」后，先选择 Coding Agent 和界面，再选择工作空间范围与能力平面。
-**Web 工作台当前临时停用**：入口默认选择网页终端，Web 模式按钮禁用并在按钮旁显示
+界面按钮依次为「远程浏览器」「网页终端」「Web 工作台」，进入页面默认选中远程浏览器
+（需处于 HTTPS 或 localhost 安全上下文且后端报告远程浏览器可用）；远程浏览器不可用时
+回退网页终端，终端不可用的 Agent 再保留现有降级。Web 工作台禁用不参与默认选择。
+**Web 工作台当前临时停用**：Web 模式按钮位于末尾、禁用并在按钮旁显示
 「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；直接打开 `/workspace/live?mode=web`
 也会在请求授权前明确拒绝。后端公开的 `mode=web` 授权/启动接口（含 `/api/v1/dsh/*` 别名）
 返回校验错误，不启动 Web 工作台进程；状态查询、停止、既有代理与远程浏览器内部使用的
 Web 页面路径保留。前端开关位于 `frontend/capabilities/src/lib/workspaceBrowser.ts` 的
 `WEB_WORKSPACE_ENABLED`，后端开关位于 `agent_bridge/agent_workspace/web_mode.py` 的
 `WEB_WORKSPACE_ENABLED`，恢复时两处同时改为 `true` 即可。Web 界面原有 Chrome 111+ 或同等
-浏览器能力要求仍保留；恢复后浏览器不满足要求时仍默认选择网页终端，模式按钮右侧显示原因。
-DSH Bots 与 Orca 不提供网页终端，默认改用远程浏览器（不可用时按钮禁用并说明原因）。
+浏览器能力要求仍保留；恢复后仅影响 Web 按钮是否可用，不改变默认选中远程浏览器。
+DSH Bots 与 Orca 不提供网页终端，只能使用远程浏览器（不可用时按钮禁用并说明原因）。
 终端仅开放
 个人范围，每种 Agent 每人一个会话，同时只允许一个页面连接；关闭或断线后保留
 120 秒，期间刷新可连接原进程并重放最近最多 512 KiB 输出。Agent 退出后终端不会
@@ -202,7 +205,8 @@ dsh --profile tui
 
 ### 远程浏览器（Docker / Podman）
 
-「Agent 工作台」选择页在 Web 工作台与网页终端之外提供第三个界面模式「远程浏览器」：
+「Agent 工作台」选择页提供三种界面模式，按「远程浏览器」「网页终端」「Web 工作台」
+排列并默认选中远程浏览器：
 进入时在**新标签页**打开 `/workspace/live?mode=browser`，后端为当前业务用户授权所选
 Agent/范围/能力平面，启动其 LinuxServer Chromium 容器，随后跳转到
 `/agent-browser/`（Selkies 流页面）。容器内 Chromium 通过一次性引导票据自动登录
@@ -314,7 +318,7 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   **访问协议前提（必须）**：当前镜像的 Selkies 2.3.1 客户端要求浏览器处于安全上下文，
   视频流只能通过 **HTTPS** 或本机 `localhost` / `127.0.0.1` / `::1` 使用。通过非本机
   HTTP 地址（例如 `http://10.0.0.222:18080/`）访问时，`/workspace` 会禁用远程浏览器按钮并
-  显示中文原因，`POST /api/v1/agent-workspace/browser/session` 返回明确 400 提示；HTTPS
+  显示中文原因，默认界面回退网页终端，`POST /api/v1/agent-workspace/browser/session` 返回明确 400 提示；HTTPS
   反向代理（浏览器看到 HTTPS）不受影响，需按上文保留 `Host` 与 `X-Forwarded-Proto: https`
   并让 uvicorn 信任代理来源。HTTP 下 Selkies 侧栏文件上传/下载仍可工作，但同样建议使用
   HTTPS。

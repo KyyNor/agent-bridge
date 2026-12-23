@@ -16,8 +16,8 @@ test('远程浏览器是独立的工作台界面模式并从路由参数恢复',
   assert.equal(normalizeWorkspaceMode('browser'), 'browser')
   assert.equal(normalizeWorkspaceMode('terminal'), 'terminal')
   assert.equal(normalizeWorkspaceMode('web'), 'web')
-  // Web 入口停用后未知值默认回落到网页终端。
-  assert.equal(normalizeWorkspaceMode('unknown'), 'terminal')
+  // 缺省或未知值默认远程浏览器（非安全上下文时回退网页终端）。
+  assert.equal(normalizeWorkspaceMode('unknown'), 'browser')
   assert.deepEqual(workspaceLiveQuery({
     agent: 'dshbot',
     scope: 'shared',
@@ -78,7 +78,7 @@ test('非安全上下文下 /workspace 禁用远程浏览器模式，直达页�
   assert.match(browser, /isSecureContext/)
   assert.match(view, /currentRemoteBrowserUnavailableReason/)
   assert.match(view, /browserSecurityReason\.value/)
-  assert.match(view, /:disabled="!browserAvailable"/)
+  assert.match(view, /disabled: !browserAvailable\.value/)
   assert.match(view, /workspace-browser-unavailable/)
   assert.match(live, /mode === 'browser'[\s\S]*?currentRemoteBrowserUnavailableReason\(\)/)
   const securityCheck = live.indexOf('currentRemoteBrowserUnavailableReason()', live.indexOf("mode === 'browser'"))

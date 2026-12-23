@@ -15,12 +15,21 @@ import {
   workspaceLiveQuery,
   type WorkspaceTabOpener,
 } from '../src/lib/workspaceQuickEntry.ts'
+import { REMOTE_BROWSER_INSECURE_CONTEXT_REASON } from '../src/lib/workspaceBrowser.ts'
 
 const SELECTION_KEY = 'agent-bridge:dsh-workspace:selection'
 const LEGACY_KEY = 'agent-bridge:dsh-workspace:profile'
 
 /** 带事件总线的 window 桩：覆盖 localStorage 与同标签页变更事件。 */
-function installWindowStub(initial: Record<string, string> = {}, options: { throws?: boolean } = {}) {
+function installWindowStub(
+  initial: Record<string, string> = {},
+  options: {
+    throws?: boolean
+    isSecureContext?: boolean
+    protocol?: string
+    hostname?: string
+  } = {},
+) {
   const data = new Map(Object.entries(initial))
   const listeners = new Map<string, Set<() => void>>()
   const store: Storage = {
@@ -33,6 +42,11 @@ function installWindowStub(initial: Record<string, string> = {}, options: { thro
   } as Storage
   const win = {
     localStorage: store,
+    isSecureContext: options.isSecureContext ?? true,
+    location: {
+      protocol: options.protocol ?? 'https:',
+      hostname: options.hostname ?? 'bridge.example',
+    },
     addEventListener(type: string, listener: () => void) {
       if (!listeners.has(type)) listeners.set(type, new Set())
       listeners.get(type)!.add(listener)
@@ -66,19 +80,6 @@ function installRouterStub() {
     },
   } as unknown as Router
   return { router, calls }
-}
-
-function installBrowserStub(userAgent: string, colorMix: boolean) {
-  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
-  const previousCss = Object.getOwnPropertyDescriptor(globalThis, 'CSS')
-  Object.defineProperty(globalThis, 'navigator', { value: { userAgent }, configurable: true })
-  Object.defineProperty(globalThis, 'CSS', { value: { supports: () => colorMix }, configurable: true })
-  return () => {
-    if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator)
-    else delete (globalThis as any).navigator
-    if (previousCss) Object.defineProperty(globalThis, 'CSS', previousCss)
-    else delete (globalThis as any).CSS
-  }
 }
 
 function recordOpener() {
@@ -223,36 +224,52 @@ test('同一标签页写入记忆会通知订阅者，取消订阅后不再通�
   }
 })
 
-test('默认界面复用同一个映射，调用方可传入已计算的不可用原因', () => {
-  assert.equal(defaultWorkspaceMode(null), 'web')
-  assert.equal(defaultWorkspaceMode('浏览器内核版本低于 Chrome 111，无法使用 Web 模式。'), 'terminal')
-  // 当前 Web 工作台已临时停用：默认模式回落到网页终端。
-  assert.equal(defaultWorkspaceMode(), 'terminal')
+test('默认界面优先远程浏览器，远程浏览器不可用时回退网页终端', () => {
+  assert.equal(defaultWorkspaceMode(null), 'browser')
+  assert.equal(defaultWorkspaceMode(REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
+  // 无 window（Node/SSR）时无法判定为非安全上下文，默认远程浏览器。
+  assert.equal(defaultWorkspaceMode(), 'browser')
 })
 
-test('Web 工作台停用后快捷入口默认网页终端，终端不可用的 Agent 改用远程浏览器', () => {
-  assert.equal(defaultWorkspaceModeForAgent('dsh', null), 'web')
-  assert.equal(defaultWorkspaceModeForAgent('dsh'), 'terminal')
-  assert.equal(defaultWorkspaceModeForAgent('pi'), 'terminal')
-  assert.equal(defaultWorkspaceModeForAgent('dshbot'), 'browser')
-  assert.equal(defaultWorkspaceModeForAgent('orca'), 'browser')
-})
-
-test('浏览器不满足 Web 基线或 Web 被停用时快捷入口回落到终端', () => {
-  const stub = installWindowStub()
-  const restoreBrowser = installBrowserStub('Chrome/120.0.0.0', true)
+test('默认界面按浏览器安全上下文选择远程浏览器或网页终端', () => {
+  const secure = installWindowStub()
+  try {
+    assert.equal(defaultWorkspaceMode(), 'browser')
+  } finally {
+    secure.restore()
+  }
+  const insecure = installWindowStub({}, {
+    isSecureContext: false,
+    protocol: 'http:',
+    hostname: '10.0.0.222',
+  })
   try {
     assert.equal(defaultWorkspaceMode(), 'terminal')
   } finally {
-    restoreBrowser()
+    insecure.restore()
   }
-  const restoreOld = installBrowserStub('Chrome/90.0.0.0', true)
+  const localhost = installWindowStub({}, {
+    isSecureContext: false,
+    protocol: 'http:',
+    hostname: 'localhost',
+  })
   try {
-    assert.equal(defaultWorkspaceMode(), 'terminal')
+    assert.equal(defaultWorkspaceMode(), 'browser')
   } finally {
-    restoreOld()
-    stub.restore()
+    localhost.restore()
   }
+})
+
+test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent 能力回退', () => {
+  for (const agent of ['dsh', 'pi', 'dshbot', 'orca'] as const) {
+    assert.equal(defaultWorkspaceModeForAgent(agent, null), 'browser', agent)
+    assert.equal(defaultWorkspaceModeForAgent(agent), 'browser', agent)
+  }
+  assert.equal(defaultWorkspaceModeForAgent('dsh', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
+  assert.equal(defaultWorkspaceModeForAgent('pi', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
+  // 终端不可用的 Agent 即使远程浏览器因安全上下文不可用，也仍回落远程浏览器。
+  assert.equal(defaultWorkspaceModeForAgent('dshbot', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'browser')
+  assert.equal(defaultWorkspaceModeForAgent('orca', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'browser')
 })
 
 test('快捷入口未显式指定 mode 时按记忆的 Agent 选择可用默认模式', () => {
@@ -262,7 +279,28 @@ test('快捷入口未显式指定 mode 时按记忆的 Agent 选择可用默认�
     const { router, calls } = installRouterStub()
     const { open } = recordOpener()
     assert.equal(openLastWorkspace(router, { open }), true)
+    assert.equal(calls[0].query.mode, 'browser')
+  } finally {
+    stub.restore()
+  }
+})
+
+test('非安全上下文下快捷入口按 Agent 能力回退网页终端或远程浏览器', () => {
+  const stub = installWindowStub({}, {
+    isSecureContext: false,
+    protocol: 'http:',
+    hostname: '10.0.0.222',
+  })
+  try {
+    writePreferredSelection({ agent: 'dsh', scope: 'personal', profileKey: '' })
+    const { router, calls } = installRouterStub()
+    const { open } = recordOpener()
+    assert.equal(openLastWorkspace(router, { open }), true)
     assert.equal(calls[0].query.mode, 'terminal')
+
+    writePreferredSelection({ agent: 'orca', scope: 'personal', profileKey: '' })
+    assert.equal(openLastWorkspace(router, { open }), true)
+    assert.equal(calls[1].query.mode, 'browser')
   } finally {
     stub.restore()
   }

@@ -4,7 +4,10 @@ import {
   REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
   WEB_WORKSPACE_DISABLED_REASON,
   WEB_WORKSPACE_ENABLED,
+  WORKSPACE_MODE_ORDER,
   currentWebWorkspaceUnavailableReason,
+  defaultWorkspaceMode,
+  defaultWorkspaceModeForAvailability,
   normalizeWorkspaceMode,
   remoteBrowserSecurityReason,
   webWorkspaceUnavailableReason,
@@ -17,7 +20,7 @@ test('Chrome 90 即使有垫片也不能进入第三方 Web，111 才放行', ()
   assert.equal(webWorkspaceUnavailableReason('Chrome/111.0.0.0', features), null)
   assert.equal(webWorkspaceUnavailableReason('Chrome/154.0.0.0', { ...features, colorMix: false }), '浏览器缺少所需功能，无法使用 Web 模式。')
 })
-test('未知内核按特性检测；Web 工作台临时停用时默认改为网页终端', () => {
+test('未知内核按特性检测；Web 工作台临时停用时按钮顺序与默认模式以远程浏览器优先', () => {
   assert.equal(webWorkspaceUnavailableReason('Firefox/142', features), null)
   assert.equal(webWorkspaceUnavailableReason('CustomBrowser', { ...features, clone: false }), '浏览器缺少所需功能，无法使用 Web 模式。')
   assert.equal(WEB_WORKSPACE_ENABLED, false)
@@ -25,13 +28,40 @@ test('未知内核按特性检测；Web 工作台临时停用时默认改为网�
   assert.match(WEB_WORKSPACE_DISABLED_REASON, /Web 工作台.*禁用/)
   assert.match(WEB_WORKSPACE_DISABLED_REASON, /网页终端/)
   assert.match(WEB_WORKSPACE_DISABLED_REASON, /远程浏览器/)
+  assert.deepEqual(WORKSPACE_MODE_ORDER, ['browser', 'terminal', 'web'])
   assert.equal(normalizeWorkspaceMode('terminal'), 'terminal')
   assert.equal(normalizeWorkspaceMode('browser'), 'browser')
   // 显式 mode=web 保留原值，直达页据此展示停用原因。
   assert.equal(normalizeWorkspaceMode('web'), 'web')
-  // 缺省或未知值不再默认选中 Web。
-  assert.equal(normalizeWorkspaceMode('bad'), 'terminal')
-  assert.equal(normalizeWorkspaceMode(undefined), 'terminal')
+  // 缺省或未知值默认远程浏览器（非安全上下文时回退网页终端）。
+  assert.equal(normalizeWorkspaceMode('bad'), 'browser')
+  assert.equal(normalizeWorkspaceMode(undefined), 'browser')
+})
+
+test('默认模式按可用性回落：远程浏览器 → 网页终端 → Web 工作台', () => {
+  assert.equal(defaultWorkspaceMode(null), 'browser')
+  assert.equal(defaultWorkspaceMode(REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
+  assert.equal(defaultWorkspaceModeForAvailability({
+    browserAvailable: true,
+    terminalSupported: true,
+    webAvailable: true,
+  }), 'browser')
+  assert.equal(defaultWorkspaceModeForAvailability({
+    browserAvailable: false,
+    terminalSupported: true,
+    webAvailable: true,
+  }), 'terminal')
+  assert.equal(defaultWorkspaceModeForAvailability({
+    browserAvailable: false,
+    terminalSupported: false,
+    webAvailable: true,
+  }), 'web')
+  // Web 工作台禁用时终端不可用仍保留原有降级（停在终端并展示禁用原因）。
+  assert.equal(defaultWorkspaceModeForAvailability({
+    browserAvailable: false,
+    terminalSupported: false,
+    webAvailable: false,
+  }), 'terminal')
 })
 
 test('远程浏览器要求安全上下文：HTTPS、localhost 与回环地址允许，外部 HTTP 禁用并说明原因', () => {

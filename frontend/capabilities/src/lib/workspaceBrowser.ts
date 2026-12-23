@@ -9,6 +9,9 @@ export const WEB_WORKSPACE_DISABLED_REASON = 'Web 工作台已临时禁用，请
 
 export type WorkspaceMode = 'web' | 'terminal' | 'browser'
 
+/** 选择页界面模式按钮的展示顺序：远程浏览器第一，网页终端第二，Web 工作台最后。 */
+export const WORKSPACE_MODE_ORDER: readonly WorkspaceMode[] = ['browser', 'terminal', 'web']
+
 /** 远程浏览器依赖 Selkies 视频流，要求浏览器处于安全上下文（HTTPS 或 localhost）。 */
 export const REMOTE_BROWSER_INSECURE_CONTEXT_REASON =
   '远程浏览器通过 Selkies 视频流传输，需要 HTTPS 或 localhost 访问 Agent Bridge；当前为普通 HTTP 地址，请改用 HTTPS 地址打开。'
@@ -36,12 +39,35 @@ export function currentRemoteBrowserUnavailableReason(): string | null {
     hostname: location?.hostname || '',
   })
 }
+
+/** 默认界面：远程浏览器可用时优先，安全上下文不可用时回退网页终端。
+ *  Web 工作台禁用不参与默认选择；`reason` 允许调用方复用已计算好的不可用原因。 */
+export function defaultWorkspaceMode(
+  browserUnavailableReason: string | null = currentRemoteBrowserUnavailableReason(),
+): WorkspaceMode {
+  return browserUnavailableReason ? 'terminal' : 'browser'
+}
+
+export interface WorkspaceModeAvailability {
+  browserAvailable: boolean
+  terminalSupported: boolean
+  webAvailable: boolean
+}
+
+/** 按当前可用性选择默认或回落界面：远程浏览器 → 网页终端 → Web 工作台 → 网页终端。 */
+export function defaultWorkspaceModeForAvailability(availability: WorkspaceModeAvailability): WorkspaceMode {
+  if (availability.browserAvailable) return 'browser'
+  if (availability.terminalSupported) return 'terminal'
+  if (availability.webAvailable) return 'web'
+  return 'terminal'
+}
+
 export function normalizeWorkspaceMode(value: unknown): WorkspaceMode {
   if (value === 'terminal') return 'terminal'
   if (value === 'browser') return 'browser'
   // 显式 mode=web 仍原样返回，直达页会展示明确的停用原因。
   if (value === 'web') return 'web'
-  return WEB_WORKSPACE_ENABLED ? 'web' : 'terminal'
+  return defaultWorkspaceMode()
 }
 export function webWorkspaceUnavailableReason(ua: string, features: { hasOwn: boolean; clone: boolean; colorMix: boolean }): string | null {
   const chrome = /(?:Chrome|Chromium)\/(\d+)/.exec(ua)

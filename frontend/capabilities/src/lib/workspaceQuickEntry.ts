@@ -8,9 +8,11 @@
 
 import type { Router } from 'vue-router'
 import type { WorkspaceAgent, WorkspaceScope } from '../api/types'
-import { currentWebWorkspaceUnavailableReason, type WorkspaceMode } from './workspaceBrowser'
+import { currentRemoteBrowserUnavailableReason, defaultWorkspaceMode, type WorkspaceMode } from './workspaceBrowser'
 import { hasPreferredSelection, readPreferredSelection } from './dshWorkspacePreference'
 import { workspaceAgentSupportsTerminal } from './workspaceAgents'
+
+export { defaultWorkspaceMode }
 
 export interface WorkspaceEntrySelection {
   agent: WorkspaceAgent
@@ -22,18 +24,13 @@ export interface WorkspaceEntrySelection {
 /** 打开新标签页的注入点；默认使用浏览器 ``window.open``。 */
 export type WorkspaceTabOpener = (url: string, target: string, features: string) => Window | null
 
-/** 默认界面：Web 不可用时回落到网页终端（与选择页初始值一致）。
- *  ``reason`` 允许调用方复用已计算好的不可用原因，避免重复检测。 */
-export function defaultWorkspaceMode(reason: string | null = currentWebWorkspaceUnavailableReason()): WorkspaceMode {
-  return reason ? 'terminal' : 'web'
-}
-
-/** 按 Agent 能力选择默认界面：终端不可用的 Agent（DSH Bots / Orca）改用远程浏览器。 */
+/** 按 Agent 能力选择默认界面：默认远程浏览器；远程浏览器不可用时回退网页终端，
+ *  终端不可用的 Agent（DSH Bots / Orca）仍回落远程浏览器。 */
 export function defaultWorkspaceModeForAgent(
   agent: WorkspaceAgent,
-  reason: string | null = currentWebWorkspaceUnavailableReason(),
+  browserUnavailableReason: string | null = currentRemoteBrowserUnavailableReason(),
 ): WorkspaceMode {
-  const mode = defaultWorkspaceMode(reason)
+  const mode = defaultWorkspaceMode(browserUnavailableReason)
   if (mode === 'terminal' && !workspaceAgentSupportsTerminal(agent)) return 'browser'
   return mode
 }

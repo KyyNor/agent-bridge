@@ -235,11 +235,14 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 **Web 工作台当前临时停用（保留恢复开关）**：前端集中开关
 `lib/workspaceBrowser.ts` 的 `WEB_WORKSPACE_ENABLED=false` 使
 `currentWebWorkspaceUnavailableReason()` 返回
-「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页禁用 Web 按钮并展示
-原因，默认模式回落到网页终端，终端不可用的 Agent（DSH Bots/Orca）回落到远程浏览器；
-`normalizeWorkspaceMode` 对缺省/未知值返回 `terminal`，但显式 `mode=web` 保留原值，
-`WorkspaceLiveView` 在调用授权前拒绝并展示停用原因；快捷入口按记忆的 Agent 选择终端或
-浏览器。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
+「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页模式按钮按
+`WORKSPACE_MODE_ORDER` 排列为「远程浏览器」「网页终端」「Web 工作台」，Web 按钮
+位于末尾、禁用并展示原因。默认界面优先远程浏览器（安全上下文且后端报告可用），
+不可用时回退网页终端，终端不可用的 Agent（DSH Bots/Orca）再保留现有降级；Web 禁用
+不参与默认选择。`normalizeWorkspaceMode` 对缺省/未知值返回 `defaultWorkspaceMode()`
+（安全上下文为 `browser`，否则 `terminal`），但显式 `mode=web` 保留原值，
+`WorkspaceLiveView` 在调用授权前拒绝并展示停用原因；快捷入口按记忆的 Agent 选择
+默认远程浏览器，非安全上下文回退终端（终端不可用的 Agent 仍用远程浏览器）。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
 在公共路由 `POST /api/v1/agent-workspace/workspace/authorize` 与 `/runtime/ensure`
 （含 `/api/v1/dsh/*` 别名）校验 `mode=web` 并抛出 `ValidationError`，不触碰/启动
 runtime。状态查询、停止、工作台反向代理与远程浏览器会话路由（内部直接调用 runtime
@@ -449,7 +452,7 @@ setsid/TIOCSCTTY 在独立 Python helper 中完成，禁止 preexec_fn；本机 
 主 Agent 已退出也不得跳过清理。
 默认 DOM renderer；xterm 6.0.0 + fit 0.11.0 固定版本，modernTargets/build target
 均为 chrome90，不依赖运行时注入 API 垫片。Web 入口和直达页共用 Chrome 111 基线
-与必要特性检测。入口在模式按钮右侧显示 Web 不可用的原因。
+与必要特性检测。入口在模式按钮旁显示各模式不可用的原因。
 
 DSH TUI 插件锁 `dsh/dsh-tui-plugins.txt` 与 Web 锁分开，profile=tui；适配器复用
 公共插件安装/指纹逻辑，但必需 TUI 插件缺失必须失败，并在报错中给出已安装旧版本
@@ -559,8 +562,7 @@ Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 必须加入 `RESERV
 出口），不是强信任边界；宿主 root/Docker 管理员仍可读取密钥，容器内页面可访问挂载的
 Linux 用户 home，必须在文档中如实说明。
 
-前端在 `WorkspaceView` 增加第三个模式按钮「远程浏览器」（容器运行时/镜像/安全上下文不可用时
-禁用并显示原因），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
+前端在 `WorkspaceView` 提供三个模式按钮，按「远程浏览器」「网页终端」「Web 工作台」排列并默认选中远程浏览器（容器运行时/镜像/安全上下文不可用时禁用并显示原因），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
 `startBrowserSession` 后 `location.replace(browser_url)` 进入 `/agent-browser/`；
 `normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求（Web 入口停用
 不影响该只读状态查询与浏览器会话路由）。管理页 `DshConfigSection` 提供上述远程浏览器
