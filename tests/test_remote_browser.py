@@ -31,6 +31,7 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_LANGUAGE,
     BROWSER_LOCALE,
     BROWSER_PROXY_PREFIX,
+    BROWSER_STREAM_ENV,
     BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS,
     CHROME_SPKI_FLAG,
     PODMAN_STOP_GRACE_SECONDS,
@@ -161,6 +162,39 @@ def _env_value(args: list[str], name: str) -> str | None:
     return None
 
 
+# 远程浏览器默认低画质 / 仅视频流的环境变量契约。
+_EXPECTED_BROWSER_STREAM_ENV = {
+    "SELKIES_VIDEO_CRF": "40-40",
+    "SELKIES_FRAMERATE": "20-20",
+    "SELKIES_MANUAL_WIDTH": "1600",
+    "SELKIES_MANUAL_HEIGHT": "900",
+    "SELKIES_MANUAL_RESOLUTION": "true",
+    "SELKIES_AUDIO_ENABLED": "false|locked",
+    "SELKIES_MICROPHONE_ENABLED": "false|locked",
+    "NO_WEBCAM": "true",
+    "SELKIES_WEBCAM_ENABLED": "false|locked",
+    "NO_GAMEPAD": "true",
+    "SELKIES_GAMEPAD_ENABLED": "false|locked",
+    "SELKIES_ENABLE_SHARING": "false|locked",
+    "SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS": "false",
+    "SELKIES_UI_SIDEBAR_SHOW_SHARING": "false",
+    "SELKIES_UI_SIDEBAR_SHOW_WEBCAM": "false",
+    "SELKIES_UI_SIDEBAR_SHOW_GAMEPADS": "false",
+}
+
+
+def _assert_browser_stream_env(args: list[str]) -> None:
+    assert dict(BROWSER_STREAM_ENV) == _EXPECTED_BROWSER_STREAM_ENV
+    for name, value in _EXPECTED_BROWSER_STREAM_ENV.items():
+        assert _env_value(args, name) == value, name
+    # 编码器保持镜像默认菜单；文件传输与剪贴板不被关闭。
+    assert _env_value(args, "SELKIES_ENCODER") is None
+    assert not any("SELKIES_ENCODER" in token for token in args)
+    assert _env_value(args, "SELKIES_FILE_TRANSFERS") == "upload,download"
+    assert _env_value(args, "SELKIES_UI_SIDEBAR_SHOW_FILES") == "true"
+    assert _env_value(args, "SELKIES_ENABLE_CLIPBOARD") is None
+
+
 def _make_passwd_lookup(home: Path):
     def lookup(user: str):
         return types.SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(home))
@@ -285,6 +319,7 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert env["HARDEN_DESKTOP"] == "true"
     assert env["START_DOCKER"] == "false"
     assert env["SELKIES_MODE"] == "websockets"
+    _assert_browser_stream_env(args)
     # 远程浏览器容器默认中文语言环境（LinuxServer 入口按 LC_ALL 生成/派生 locale）。
     assert env["LANG"] == BROWSER_LOCALE == "zh_CN.UTF-8"
     assert env["LC_ALL"] == BROWSER_LOCALE
@@ -1883,6 +1918,10 @@ def test_https_mode_chrome_cli_scopes_spki_and_rebuilds_on_cert_rotation(
     assert _env_value(args, "LANG") == BROWSER_LOCALE
     assert _env_value(args, "LC_ALL") == BROWSER_LOCALE
     assert _env_value(args, "LANGUAGE") == BROWSER_LANGUAGE
+    # 默认低画质 / 仅视频流环境变量在 https（SPKI）模式下同样注入。
+    _assert_browser_stream_env(args)
+    bootstrap_url = parts[-1]
+    assert bootstrap_url.startswith("https://host.docker.internal:8765" + BROWSER_BOOTSTRAP_PATH + "?ticket=")
     # 只放行该证书公钥指纹，不使用全局忽略证书错误的参数。
     assert all("--ignore-certificate-errors" != token for token in args)
     assert all(not token.startswith("--ignore-certificate-errors=") for token in args)

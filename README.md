@@ -254,6 +254,21 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   容器，不改变宿主机、工作台后端或网页终端；目前不提供管理界面配置项，如需更换默认语言，
   修改 `agent_workspace/browser_service.py` 中的 `BROWSER_LOCALE`、`BROWSER_LANGUAGE` 与
   `BROWSER_CHROMIUM_LOCALE_FLAGS` 常量即可。
+- 容器默认使用低画质、仅视频流的参数（集中定义在 `browser_service.py` 的
+  `BROWSER_STREAM_ENV`）：`SELKIES_VIDEO_CRF=40-40`、`SELKIES_FRAMERATE=20-20`、
+  `SELKIES_MANUAL_WIDTH=1600`、`SELKIES_MANUAL_HEIGHT=900`、
+  `SELKIES_MANUAL_RESOLUTION=true`（按 Selkies 2.3.1 范围语法 `min-max` 锁定上限与取值，
+  保证帧率上限 20、CRF 40；也不设置 `SELKIES_ENCODER`，保留镜像默认编码器菜单）。同时关闭音频、麦克风、摄像头、
+  游戏手柄与分享：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
+  `NO_WEBCAM=true`、`SELKIES_WEBCAM_ENABLED=false|locked`、`NO_GAMEPAD=true`、
+  `SELKIES_GAMEPAD_ENABLED=false|locked`、`SELKIES_ENABLE_SHARING=false|locked`，并隐藏对应侧栏
+  `SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS` / `SELKIES_UI_SIDEBAR_SHOW_SHARING` /
+  `SELKIES_UI_SIDEBAR_SHOW_WEBCAM` / `SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=false`（音频/麦克风
+  控件不显示）。`HARDEN_DESKTOP=true` 关闭的打印/应用/终端保持关闭；已显式开启的文件
+  上传/下载（`SELKIES_FILE_TRANSFERS=upload,download`、`SELKIES_UI_SIDEBAR_SHOW_FILES=true`）
+  与默认剪贴板能力保持不变。需要调整默认画质或帧率时修改 `BROWSER_STREAM_ENV`（去掉
+  `min-max` 锁定写法如 `SELKIES_VIDEO_CRF=40`、`SELKIES_FRAMERATE=20` 即只设初始值，允许用户
+  在视频设置中调整）；暂不提供管理界面配置项，且只影响远程浏览器容器。
 - 容器加入按 `$AGENT_BRIDGE_ROOT` 隔离的独立 bridge 网络。Docker 下创建网络时强制
   `com.docker.network.bridge.enable_icc=false`，已存在同名网络但未关闭 ICC 时明确失败，
   禁止容器间直接通信。Podman 不支持该 bridge 选项，因此只在需要时执行
