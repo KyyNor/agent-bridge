@@ -7,10 +7,15 @@
  */
 
 import type { Router } from 'vue-router'
-import type { WorkspaceAgent, WorkspaceScope } from '../api/types'
-import { currentRemoteBrowserUnavailableReason, defaultWorkspaceMode, type WorkspaceMode } from './workspaceBrowser'
+import type { WorkspaceAgent, WorkspaceAgentDescriptor, WorkspaceScope } from '../api/types'
+import {
+  defaultWorkspaceMode,
+  defaultWorkspaceModeForAvailability,
+  workspaceAgentModeAvailability,
+  type WorkspaceMode,
+  type WorkspaceModeAvailabilityOptions,
+} from './workspaceBrowser'
 import { hasPreferredSelection, readPreferredSelection } from './dshWorkspacePreference'
-import { workspaceAgentSupportsTerminal } from './workspaceAgents'
 
 export { defaultWorkspaceMode }
 
@@ -18,29 +23,30 @@ export interface WorkspaceEntrySelection {
   agent: WorkspaceAgent
   scope: WorkspaceScope
   profileKey: string
-  mode: WorkspaceMode
+  /** 省略时由 ``/workspace/live`` 读取目录可用性后决定默认界面。 */
+  mode?: WorkspaceMode
 }
 
 /** 打开新标签页的注入点；默认使用浏览器 ``window.open``。 */
 export type WorkspaceTabOpener = (url: string, target: string, features: string) => Window | null
 
-/** 按 Agent 能力选择默认界面：默认远程浏览器；远程浏览器不可用时回退网页终端，
- *  终端不可用的 Agent（DSH Bots / Orca）仍回落远程浏览器。 */
+/** 按 Agent 目录与运行环境计算默认界面：远程浏览器优先，不可用时回退网页终端。 */
 export function defaultWorkspaceModeForAgent(
   agent: WorkspaceAgent,
-  browserUnavailableReason: string | null = currentRemoteBrowserUnavailableReason(),
+  descriptor?: Pick<WorkspaceAgentDescriptor, 'supports_terminal' | 'supports_browser' | 'browser_available'> | null,
+  options: WorkspaceModeAvailabilityOptions = {},
 ): WorkspaceMode {
-  const mode = defaultWorkspaceMode(browserUnavailableReason)
-  if (mode === 'terminal' && !workspaceAgentSupportsTerminal(agent)) return 'browser'
-  return mode
+  return defaultWorkspaceModeForAvailability(
+    workspaceAgentModeAvailability(agent, descriptor, options),
+  )
 }
 
 /** ``/workspace/live`` 的查询参数；进入页与侧栏快捷入口共用。 */
 export function workspaceLiveQuery(selection: WorkspaceEntrySelection): Record<string, string> {
   return {
     agent: selection.agent,
-    mode: selection.mode,
     scope: selection.scope,
+    ...(selection.mode ? { mode: selection.mode } : {}),
     ...(selection.profileKey ? { profile: selection.profileKey } : {}),
   }
 }
@@ -64,6 +70,10 @@ export interface OpenLastWorkspaceOptions {
 /**
  * 直接进入浏览器记住的上次工作台。
  *
+ * 未显式指定界面时不写死 ``mode``：``/workspace/live`` 会读取 ``/agents`` 的
+ * 远程浏览器可用性与终端能力后再落定默认/回落模式，避免快捷入口在容器运行时不可用时
+ * 直接打开报错页，同时不阻塞新标签页的同步打开。
+ *
  * 返回 ``false`` 表示没有历史选择，调用方应保持快捷按钮禁用；此函数不会跳选择页，
  * 也不会主动启动 Runtime。记忆中的 Agent 失效时交由 ``/workspace/live`` 按现有逻辑报错。
  */
@@ -75,7 +85,7 @@ export function openLastWorkspace(
   const selection = readPreferredSelection()
   openWorkspaceLive(
     router,
-    { ...selection, mode: options.mode ?? defaultWorkspaceModeForAgent(selection.agent) },
+    { ...selection, ...(options.mode ? { mode: options.mode } : {}) },
     options.open ?? window.open,
   )
   return true

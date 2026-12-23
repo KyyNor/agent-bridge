@@ -225,8 +225,9 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 侧栏「Agent 工作台」主按钮进入 `/workspace` 选择页；同一行右侧的方形快捷按钮读取
 浏览器记忆（`dshWorkspacePreference`）直接在新标签页进入上次的 Coding Agent，无历史
 选择时禁用并提示「暂无历史选择」。快捷按钮与选择页共用 `lib/workspaceQuickEntry.ts`
-的 `/workspace/live` 参数拼接，不得各自维护 query；快捷入口不改变「选择页打开时
-不自动启动 Runtime」的约定。
+的 `/workspace/live` 参数拼接，不得各自维护 query；快捷入口未显式指定 `mode` 时
+不写死模式，由 `/workspace/live` 读取 `/agents` 可用性后决定默认/回退界面；快捷入口
+不改变「选择页打开时不自动启动 Runtime」的约定。
 
 「Agent 工作台」托管多个 Coding Agent 的交互式 Web 实例，当前支持
 **DeepSeek Harness（DSH）**、**Pi Agent**、**DSH Bots**（`@kadaliao/dsh-bots`）
@@ -238,11 +239,15 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页模式按钮按
 `WORKSPACE_MODE_ORDER` 排列为「远程浏览器」「网页终端」「Web 工作台」，Web 按钮
 位于末尾、禁用并展示原因。默认界面优先远程浏览器（安全上下文且后端报告可用），
-不可用时回退网页终端，终端不可用的 Agent（DSH Bots/Orca）再保留现有降级；Web 禁用
-不参与默认选择。`normalizeWorkspaceMode` 对缺省/未知值返回 `defaultWorkspaceMode()`
-（安全上下文为 `browser`，否则 `terminal`），但显式 `mode=web` 保留原值，
-`WorkspaceLiveView` 在调用授权前拒绝并展示停用原因；快捷入口按记忆的 Agent 选择
-默认远程浏览器，非安全上下文回退终端（终端不可用的 Agent 仍用远程浏览器）。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
+不可用时回退网页终端，终端不可用的 Agent（DSH Bots/Orca）再保留现有降级；全部模式
+不可用时选择页禁用「进入」并展示无可用界面原因。Web 禁用不参与默认选择。
+`normalizeWorkspaceMode` 对缺省/未知值在传入可用性时按可用性回退，否则返回
+`defaultWorkspaceMode()`（安全上下文为 `browser`，否则 `terminal`），但显式
+`mode=web` 保留原值，`WorkspaceLiveView` 在调用授权前拒绝并展示停用原因；
+快捷入口未显式指定 `mode` 时由 `/workspace/live` 读取 `/agents` 的
+`supports_browser`/`browser_available`/`supports_terminal` 与安全上下文决定默认/回退
+（远程浏览器不可用回退网页终端），全部不可用时展示错误与「返回工作台入口」，
+默认远程浏览器启动失败且终端可用时提供「改用网页终端」。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
 在公共路由 `POST /api/v1/agent-workspace/workspace/authorize` 与 `/runtime/ensure`
 （含 `/api/v1/dsh/*` 别名）校验 `mode=web` 并抛出 `ValidationError`，不触碰/启动
 runtime。状态查询、停止、工作台反向代理与远程浏览器会话路由（内部直接调用 runtime
@@ -909,7 +914,7 @@ Agent 运行事件以 `agent_runs` 为统一查询基准。前端通过 `RunEven
 - 工作流定义/节点视觉 helper 位于 `src/lib`，不放在 `views/`。
 - 设计原型不得放入 `public/`；测试验证真实组件、源码或行为。
 
-修改前端后执行 `npm run check`。生产构建输出到 `src/agent_bridge/static/capabilities/`，该目录被忽略；发布流程必须先构建前端再构建 wheel。管理后台使用 Vue Router History 路由，`/agent-bridge/` 下的深链接由 FastAPI 回退到前端入口；第一方 HTTP API 统一使用 `/api/v1/`，`/mcp` 与 `/health` 不加版本前缀。
+修改前端后执行 `npm run check`（含 `tests/component/` 下的 Vitest + happy-dom 组件级渲染测试）。生产构建输出到 `src/agent_bridge/static/capabilities/`，该目录被忽略；发布流程必须先构建前端再构建 wheel。管理后台使用 Vue Router History 路由，`/agent-bridge/` 下的深链接由 FastAPI 回退到前端入口；第一方 HTTP API 统一使用 `/api/v1/`，`/mcp` 与 `/health` 不加版本前缀。
 
 系统设置页面集中在 `/settings`（`views/settings/`）二级导航壳与模块子页（概览、通用与安全、模型与接入、Agent 工作台、知识与检索、记忆、调度与任务、数据保留、能力网关、用户与权限）；旧 `/system-config`、`/access-control` 重定向到对应设置页。术语统一使用「能力平面」「系统设置」「维护管理员」。设置页共享 `components/settings/` 的卡片、字段、分区 Tab 与粘性保存栏，未保存变更通过 `useUnsavedChangesGuard` 离开确认。`knowledge_sync_config` 单行表的字段按语义跨调度/保留/网关/知识页面展示，Phase 1 仍由 `useSyncConfigSection` 合并已加载完整行后整行提交，新增字段页必须复用该合并逻辑以保留其他页面字段；部分保存与分模块编辑令牌、`server.toml` 只读摘要 API 属于后续 Phase 2。
 

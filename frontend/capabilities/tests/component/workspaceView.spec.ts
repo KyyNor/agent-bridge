@@ -1,0 +1,173 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
+import { api } from '../../src/api/client'
+import type { WorkspaceAgent, WorkspaceAgentDescriptor, WorkspaceScope } from '../../src/api/types'
+import WorkspaceView from '../../src/views/workspace/WorkspaceView.vue'
+
+const SELECTION_KEY = 'agent-bridge:dsh-workspace:selection'
+const MODE_LABELS = ['远程浏览器', '网页终端', 'Web 工作台']
+
+function descriptor(agent: WorkspaceAgent, overrides: Partial<WorkspaceAgentDescriptor> = {}): WorkspaceAgentDescriptor {
+  return {
+    agent,
+    display_name: {
+      dsh: 'DeepSeek Harness',
+      pi: 'Pi Agent',
+      dshbot: 'DSH Bots',
+      orca: 'Orca',
+    }[agent],
+    workspace_url: `/agent-workspace-${agent}/`,
+    shared_workspace_url: `/agent-workspace-${agent}-shared/`,
+    supports_shared: true,
+    supports_terminal: agent === 'dsh' || agent === 'pi',
+    supports_browser: true,
+    browser_available: true,
+    browser_unavailable_reason: '',
+    ...overrides,
+  }
+}
+
+function defaultAgents(): WorkspaceAgentDescriptor[] {
+  return [descriptor('dsh'), descriptor('pi'), descriptor('dshbot'), descriptor('orca')]
+}
+
+function setBrowserContext(url: string, secure: boolean) {
+  const win = window as any
+  win.happyDOM?.setURL?.(url)
+  Object.defineProperty(window, 'isSecureContext', { configurable: true, value: secure })
+}
+
+function rememberSelection(agent: WorkspaceAgent, scope: WorkspaceScope = 'personal') {
+  localStorage.setItem(SELECTION_KEY, JSON.stringify({ agent, scope, profileKey: '' }))
+}
+
+async function mountView() {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/workspace', name: 'workspace', component: { template: '<div />' } },
+      { path: '/workspace/live', name: 'workspace-live', component: { template: '<div />' } },
+    ],
+  })
+  await router.push('/workspace')
+  await router.isReady()
+  const wrapper = mount(WorkspaceView, { global: { plugins: [router] } })
+  await flushPromises()
+  return wrapper
+}
+
+function modeButton(wrapper: Awaited<ReturnType<typeof mountView>>, label: string) {
+  const button = wrapper.findAll('button').find(item => item.text() === label)
+  if (!button) throw new Error(`找不到模式按钮：${label}`)
+  return button
+}
+
+function modeButtonLabels(wrapper: Awaited<ReturnType<typeof mountView>>): string[] {
+  return wrapper.findAll('button')
+    .map(item => item.text())
+    .filter(label => MODE_LABELS.includes(label))
+}
+
+describe('WorkspaceView 组件渲染', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    setBrowserContext('https://bridge.example/workspace', true)
+    vi.spyOn(api, 'listWorkspaceAgents').mockResolvedValue(defaultAgents())
+    vi.spyOn(api, 'listProfiles').mockResolvedValue([])
+    vi.spyOn(api, 'getDshRuntimeStatus').mockResolvedValue({
+      agent: 'dsh',
+      user_id: 'user-1',
+      scope: 'personal',
+      group_key: null,
+      linux_user: 'user-1',
+      config_dir: '/tmp/config',
+      status: 'stopped',
+      profile_key: null,
+      last_access_at: null,
+      idle_minutes: 0,
+    } as any)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('按远程浏览器 → 网页终端 → Web 工作台渲染，默认选中远程浏览器并禁用 Web 按钮', async () => {
+    const wrapper = await mountView()
+
+    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', '网页终端', 'Web 工作台'])
+    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('true')
+    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('false')
+    expect(modeButton(wrapper, 'Web 工作台').attributes('aria-pressed')).toBe('false')
+    expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeDefined()
+    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('#workspace-web-unavailable').text()).toContain('Web 工作台已临时禁用')
+    expect(wrapper.find('#workspace-web-unavailable').text()).toContain('网页终端')
+    expect(wrapper.find('#workspace-web-unavailable').text()).toContain('远程浏览器')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('远程浏览器后端不可用时默认回退网页终端并展示远程浏览器原因', async () => {
+    vi.mocked(api.listWorkspaceAgents).mockResolvedValue(
+      defaultAgents().map(item => ({
+        ...item,
+        browser_available: false,
+        browser_unavailable_reason: 'Docker 不可用',
+      })),
+    )
+    const wrapper = await mountView()
+
+    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', '网页终端', 'Web 工作台'])
+    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('true')
+    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('false')
+    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('#workspace-browser-unavailable').text()).toContain('Docker 不可用')
+    expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeDefined()
+  })
+
+  it('非安全上下文下禁用远程浏览器并默认回退网页终端', async () => {
+    setBrowserContext('http://10.0.0.222/workspace', false)
+    const wrapper = await mountView()
+
+    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('true')
+    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('#workspace-browser-unavailable').text()).toContain('HTTPS')
+  })
+
+  it('不支持终端的 Agent 在远程浏览器可用时默认选中远程浏览器并禁用网页终端', async () => {
+    rememberSelection('orca')
+    const wrapper = await mountView()
+
+    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('true')
+    expect(modeButton(wrapper, '网页终端').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('#workspace-terminal-unavailable').text()).toContain('Orca 暂不支持网页终端')
+  })
+
+  it('全部模式不可用时禁用进入按钮并展示无可用界面提示', async () => {
+    rememberSelection('orca')
+    setBrowserContext('http://10.0.0.222/workspace', false)
+    vi.mocked(api.listWorkspaceAgents).mockResolvedValue(
+      defaultAgents().map(item => item.agent === 'orca'
+        ? { ...item, browser_available: false, browser_unavailable_reason: 'Docker 不可用' }
+        : item),
+    )
+    const wrapper = await mountView()
+
+    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', '网页终端', 'Web 工作台'])
+    for (const label of MODE_LABELS) {
+      const button = modeButton(wrapper, label)
+      expect(button.attributes('disabled')).toBeDefined()
+      expect(button.attributes('aria-pressed')).toBe('false')
+    }
+    const enter = wrapper.findAll('button').find(item => item.text().includes('进入 Orca'))
+    expect(enter).toBeDefined()
+    expect(enter!.attributes('disabled')).toBeDefined()
+    const alert = wrapper.find('#workspace-no-available-mode')
+    expect(alert.exists()).toBe(true)
+    expect(alert.text()).toContain('当前没有可用的工作台界面')
+    expect(alert.text()).toContain('Orca 暂不支持网页终端')
+    expect(alert.text()).toContain('Web 工作台已临时禁用')
+  })
+})

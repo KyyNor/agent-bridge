@@ -105,8 +105,9 @@
 - 设计稿和原型不得放入 Vite `public/` 生产目录。测试应验证真实组件或行为。
 - 保持 Chrome 90 兼容约束和现有语义颜色令牌体系。
 - 列表以名称为主，标识为辅。页头承载页面操作，列表底部显示分页数量。状态和禁用原因使用明确文案，选择状态同时提供给辅助技术。
-- Web 工作台当前临时停用但保留代码路径与恢复开关：前端 `workspaceBrowser.ts` 的 `WEB_WORKSPACE_ENABLED=false` 让 Web 按钮禁用并显示「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页按钮按 `WORKSPACE_MODE_ORDER` 排列为远程浏览器 → 网页终端 → Web 工作台（末尾），默认优先远程浏览器，不可用时回退网页终端（终端不可用的 Agent 再保留现有降级），Web 禁用不参与默认选择；`/workspace/live?mode=web` 在授权前明确拒绝；后端 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false` 让公共 `mode=web` 授权/启动路由返回 `ValidationError`，状态查询、停止、代理与远程浏览器会话路由不受影响。恢复时两处开关同时改为 `true`。
-- 工作台入口和 Web 直达页共用 `workspaceBrowser.ts` 的 Chrome 111 基线和特性检测（Web 恢复后生效）。入口在模式按钮旁显示各模式不可用的原因；`supports_terminal=false` 的 Agent（DSH Bots）禁用网页终端并说明原因，`/workspace/live?mode=terminal` 直达也必须明确拒绝。侧栏「Agent 工作台」右侧的快捷按钮复用 `dshWorkspacePreference.ts` 的浏览器记忆与 `workspaceQuickEntry.ts` 的参数拼接，直接在新标签页进入上次的 Coding Agent；没有历史选择时必须禁用并提示原因，不得另拼 `/workspace/live` 查询串或跳选择页。
+- Web 工作台当前临时停用但保留代码路径与恢复开关：前端 `workspaceBrowser.ts` 的 `WEB_WORKSPACE_ENABLED=false` 让 Web 按钮禁用并显示「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页按钮按 `WORKSPACE_MODE_ORDER` 排列为远程浏览器 → 网页终端 → Web 工作台（末尾），默认优先远程浏览器，不可用时回退网页终端（终端不可用的 Agent 再保留现有降级）；全部模式不可用时选择页禁用「进入」并展示无可用界面原因，缺省 mode 的 `/workspace/live` 读取 `/agents` 可用性后决定默认/回退并在全部不可用时展示错误与「返回工作台入口」；Web 禁用不参与默认选择；`/workspace/live?mode=web` 在授权前明确拒绝；后端 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false` 让公共 `mode=web` 授权/启动路由返回 `ValidationError`，状态查询、停止、代理与远程浏览器会话路由不受影响。恢复时两处开关同时改为 `true`。
+- 工作台入口和 Web 直达页共用 `workspaceBrowser.ts` 的 Chrome 111 基线和特性检测（Web 恢复后生效）。入口在模式按钮旁显示各模式不可用的原因；`supports_terminal=false` 的 Agent（DSH Bots）禁用网页终端并说明原因，`/workspace/live?mode=terminal` 直达也必须明确拒绝。侧栏「Agent 工作台」右侧的快捷按钮复用 `dshWorkspacePreference.ts` 的浏览器记忆与 `workspaceQuickEntry.ts` 的参数拼接，直接在新标签页进入上次的 Coding Agent（未指定 mode 时由 `/workspace/live` 按 `/agents` 可用性决定默认/回退）；没有历史选择时必须禁用并提示原因，不得另拼 `/workspace/live` 查询串或跳选择页。
+- 组件级渲染测试位于 `frontend/capabilities/tests/component/`，由 `npm run test` 中的 Vitest + happy-dom 执行；`npm run check` 必须保持通过。
 
 ## 验证与提交
 

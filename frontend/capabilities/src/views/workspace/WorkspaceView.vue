@@ -5,7 +5,10 @@ import {
   currentWebWorkspaceUnavailableReason,
   defaultWorkspaceMode,
   defaultWorkspaceModeForAvailability,
+  hasAvailableWorkspaceMode,
+  workspaceNoAvailableModeReason,
   type WorkspaceMode,
+  type WorkspaceModeAvailability,
 } from '../../lib/workspaceBrowser'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -146,14 +149,22 @@ const modeButtons = computed<ModeButton[]>(() => {
   return WORKSPACE_MODE_ORDER.map(value => ({ value, ...byMode[value] }))
 })
 const modeHints = computed(() => modeButtons.value.filter(option => option.disabled && option.hint))
+const modeAvailability = computed<WorkspaceModeAvailability>(() => ({
+  browserAvailable: browserAvailable.value,
+  terminalSupported: terminalSupported.value,
+  webAvailable: !webUnavailableReason,
+}))
+const hasAvailableMode = computed(() => hasAvailableWorkspaceMode(modeAvailability.value))
+const noAvailableModeReason = computed(() => hasAvailableMode.value
+  ? ''
+  : workspaceNoAvailableModeReason(agent.value, descriptor.value, {
+      browserSecurityReason: browserSecurityReason.value,
+      webUnavailableReason: webUnavailableReason,
+    }))
 
 /** 当前模式不可用时的回落：远程浏览器 → 网页终端 → Web 工作台（可用时）。 */
 function fallbackWorkspaceMode(): WorkspaceMode {
-  return defaultWorkspaceModeForAvailability({
-    browserAvailable: browserAvailable.value,
-    terminalSupported: terminalSupported.value,
-    webAvailable: !webUnavailableReason,
-  })
+  return defaultWorkspaceModeForAvailability(modeAvailability.value)
 }
 
 watch(mode, () => {
@@ -265,6 +276,7 @@ async function loadRuntime() {
 /** 在新标签页打开伪全屏工作台；Agent、范围与能力平面经查询串传递，授权在目标页完成。
  *  当前选择记入浏览器 localStorage，下次进入默认选中同一组合。 */
 function openWorkspace() {
+  if (!hasAvailableMode.value) return
   writePreferredSelection({ agent: agent.value, scope: scope.value, profileKey: selectedProfile.value })
   openWorkspaceLive(router, {
     agent: agent.value,
@@ -341,7 +353,7 @@ async function stopRuntime() {
                 v-for="option in modeButtons"
                 :key="option.value"
                 variant="outline"
-                :aria-pressed="mode === option.value"
+                :aria-pressed="hasAvailableMode && mode === option.value"
                 class="aria-pressed:border-primary aria-pressed:bg-primary/5"
                 :disabled="option.disabled"
                 :aria-describedby="option.disabled ? option.hintId : undefined"
@@ -377,14 +389,20 @@ async function stopRuntime() {
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-3 border-t border-border pt-5">
-          <Button size="sm" @click="openWorkspace()">
+          <Button
+            size="sm"
+            :disabled="!hasAvailableMode"
+            :aria-describedby="!hasAvailableMode ? 'workspace-no-available-mode' : undefined"
+            @click="openWorkspace()"
+          >
             <ExternalLink :size="14" aria-hidden="true" />进入 {{ agentLabel }}
           </Button>
-          <span class="text-xs text-muted-foreground">
+          <span v-if="hasAvailableMode" class="text-xs text-muted-foreground">
             {{ mode === 'browser'
               ? '在新标签页打开远程浏览器。容器按需启动，首次启动可能需要约一分钟。'
               : '在新标签页打开。工作台未运行时，启动约需 10 秒。' }}
           </span>
+          <p v-else id="workspace-no-available-mode" role="alert" class="text-xs text-warning-soft-fg">{{ noAvailableModeReason }}</p>
         </div>
       </CardContent>
     </Card>

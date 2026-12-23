@@ -8,9 +8,13 @@ import {
   currentWebWorkspaceUnavailableReason,
   defaultWorkspaceMode,
   defaultWorkspaceModeForAvailability,
+  hasAvailableWorkspaceMode,
   normalizeWorkspaceMode,
+  parseWorkspaceMode,
   remoteBrowserSecurityReason,
   webWorkspaceUnavailableReason,
+  workspaceAgentModeAvailability,
+  workspaceNoAvailableModeReason,
 } from '../src/lib/workspaceBrowser'
 const features = { hasOwn: true, clone: true, colorMix: true }
 test('Chrome 90 即使有垫片也不能进入第三方 Web，111 才放行', () => {
@@ -62,6 +66,107 @@ test('默认模式按可用性回落：远程浏览器 → 网页终端 → Web 
     terminalSupported: false,
     webAvailable: false,
   }), 'terminal')
+  assert.equal(parseWorkspaceMode('browser'), 'browser')
+  assert.equal(parseWorkspaceMode('terminal'), 'terminal')
+  assert.equal(parseWorkspaceMode('web'), 'web')
+  assert.equal(parseWorkspaceMode('bad'), null)
+  assert.equal(parseWorkspaceMode(undefined), null)
+  // 缺省 mode 传入实际可用性时按可用性回退，而不是只看安全上下文。
+  assert.equal(normalizeWorkspaceMode(undefined, {
+    browserAvailable: false,
+    terminalSupported: true,
+    webAvailable: false,
+  }), 'terminal')
+  assert.equal(normalizeWorkspaceMode('bad', {
+    browserAvailable: true,
+    terminalSupported: true,
+    webAvailable: false,
+  }), 'browser')
+  // 显式 mode 优先于可用性回落。
+  assert.equal(normalizeWorkspaceMode('browser', {
+    browserAvailable: false,
+    terminalSupported: true,
+    webAvailable: false,
+  }), 'browser')
+})
+
+test('Agent 目录可用性组合：安全上下文、browser_available、终端支持与目录缺失', () => {
+  const descriptor = (overrides: Record<string, unknown> = {}) => ({
+    supports_terminal: true,
+    supports_browser: true,
+    browser_available: true,
+    browser_unavailable_reason: '',
+    ...overrides,
+  })
+  assert.deepEqual(workspaceAgentModeAvailability('dsh', descriptor(), {
+    browserSecurityReason: null,
+    webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
+  }), {
+    browserAvailable: true,
+    terminalSupported: true,
+    webAvailable: false,
+  })
+  assert.deepEqual(workspaceAgentModeAvailability('dsh', descriptor({ browser_available: false }), {
+    browserSecurityReason: null,
+    webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
+  }), {
+    browserAvailable: false,
+    terminalSupported: true,
+    webAvailable: false,
+  })
+  assert.deepEqual(workspaceAgentModeAvailability('dsh', descriptor(), {
+    browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
+    webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
+  }), {
+    browserAvailable: false,
+    terminalSupported: true,
+    webAvailable: false,
+  })
+  assert.deepEqual(workspaceAgentModeAvailability('orca', descriptor({ supports_terminal: false, browser_available: false }), {
+    browserSecurityReason: null,
+    webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
+  }), {
+    browserAvailable: false,
+    terminalSupported: false,
+    webAvailable: false,
+  })
+  // 目录缺失时保守认为远程浏览器不可用，但保留静态终端能力判断。
+  assert.deepEqual(workspaceAgentModeAvailability('pi', null, {
+    browserSecurityReason: null,
+    webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
+  }), {
+    browserAvailable: false,
+    terminalSupported: true,
+    webAvailable: false,
+  })
+  assert.deepEqual(workspaceAgentModeAvailability('orca', undefined, {
+    browserSecurityReason: null,
+    webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
+  }), {
+    browserAvailable: false,
+    terminalSupported: false,
+    webAvailable: false,
+  })
+  assert.equal(hasAvailableWorkspaceMode({
+    browserAvailable: false,
+    terminalSupported: false,
+    webAvailable: false,
+  }), false)
+  assert.equal(hasAvailableWorkspaceMode({
+    browserAvailable: false,
+    terminalSupported: true,
+    webAvailable: false,
+  }), true)
+  const reason = workspaceNoAvailableModeReason('orca', {
+    browser_unavailable_reason: 'Docker 不可用',
+  }, {
+    browserSecurityReason: null,
+    webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
+  })
+  assert.match(reason, /当前没有可用的工作台界面/)
+  assert.match(reason, /Docker 不可用/)
+  assert.match(reason, /Orca 暂不支持网页终端/)
+  assert.match(reason, /Web 工作台已临时禁用/)
 })
 
 test('远程浏览器要求安全上下文：HTTPS、localhost 与回环地址允许，外部 HTTP 禁用并说明原因', () => {

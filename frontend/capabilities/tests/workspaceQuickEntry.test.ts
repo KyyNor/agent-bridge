@@ -261,31 +261,79 @@ test('默认界面按浏览器安全上下文选择远程浏览器或网页终�
 })
 
 test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent 能力回退', () => {
+  const descriptor = (agent: 'dsh' | 'pi' | 'dshbot' | 'orca', overrides: Record<string, unknown> = {}) => ({
+    agent,
+    display_name: agent,
+    workspace_url: '/',
+    shared_workspace_url: '/',
+    supports_shared: true,
+    supports_terminal: agent === 'dsh' || agent === 'pi',
+    supports_browser: true,
+    browser_available: true,
+    browser_unavailable_reason: '',
+    ...overrides,
+  })
   for (const agent of ['dsh', 'pi', 'dshbot', 'orca'] as const) {
-    assert.equal(defaultWorkspaceModeForAgent(agent, null), 'browser', agent)
-    assert.equal(defaultWorkspaceModeForAgent(agent), 'browser', agent)
+    assert.equal(defaultWorkspaceModeForAgent(agent, descriptor(agent)), 'browser', agent)
   }
-  assert.equal(defaultWorkspaceModeForAgent('dsh', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
-  assert.equal(defaultWorkspaceModeForAgent('pi', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
-  // 终端不可用的 Agent 即使远程浏览器因安全上下文不可用，也仍回落远程浏览器。
-  assert.equal(defaultWorkspaceModeForAgent('dshbot', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'browser')
-  assert.equal(defaultWorkspaceModeForAgent('orca', REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'browser')
+  // 后端报告远程浏览器不可用：DSH/Pi 回退网页终端；Orca/DSH Bots 无可用界面（返回终态兜底）。
+  for (const agent of ['dsh', 'pi'] as const) {
+    assert.equal(
+      defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false })),
+      'terminal',
+      agent,
+    )
+  }
+  for (const agent of ['dshbot', 'orca'] as const) {
+    assert.equal(
+      defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false })),
+      'terminal',
+      agent,
+    )
+  }
+  // 非安全上下文与后端不可用一致：DSH/Pi 回退终端；不支持终端的 Agent 仍不可用。
+  assert.equal(
+    defaultWorkspaceModeForAgent('dsh', descriptor('dsh'), { browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON }),
+    'terminal',
+  )
+  assert.equal(
+    defaultWorkspaceModeForAgent('pi', descriptor('pi'), { browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON }),
+    'terminal',
+  )
+  assert.equal(
+    defaultWorkspaceModeForAgent('dshbot', descriptor('dshbot'), { browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON }),
+    'terminal',
+  )
+  // 目录缺失或 supports_browser=false 时保守不选远程浏览器。
+  assert.equal(defaultWorkspaceModeForAgent('dsh', null), 'terminal')
+  assert.equal(defaultWorkspaceModeForAgent('pi', undefined), 'terminal')
+  assert.equal(
+    defaultWorkspaceModeForAgent('dsh', descriptor('dsh', { supports_browser: false })),
+    'terminal',
+  )
+  // Web 工作台恢复时，浏览器不可用且终端不支持才兜底到 Web。
+  assert.equal(
+    defaultWorkspaceModeForAgent('orca', descriptor('orca', { browser_available: false }), { webUnavailableReason: null }),
+    'web',
+  )
 })
 
-test('快捷入口未显式指定 mode 时按记忆的 Agent 选择可用默认模式', () => {
+test('快捷入口未显式指定 mode 时交给 live 页按实际可用性决定默认界面', () => {
   const stub = installWindowStub()
   try {
     writePreferredSelection({ agent: 'pi', scope: 'shared', profileKey: '' })
     const { router, calls } = installRouterStub()
     const { open } = recordOpener()
     assert.equal(openLastWorkspace(router, { open }), true)
-    assert.equal(calls[0].query.mode, 'browser')
+    assert.equal(calls[0].query.agent, 'pi')
+    assert.equal(calls[0].query.mode, undefined)
+    assert.equal(calls[0].query.scope, 'shared')
   } finally {
     stub.restore()
   }
 })
 
-test('非安全上下文下快捷入口按 Agent 能力回退网页终端或远程浏览器', () => {
+test('快捷入口显式指定 mode 时仍写入查询串，不再仅按安全上下文推断默认模式', () => {
   const stub = installWindowStub({}, {
     isSecureContext: false,
     protocol: 'http:',
@@ -295,15 +343,18 @@ test('非安全上下文下快捷入口按 Agent 能力回退网页终端或远�
     writePreferredSelection({ agent: 'dsh', scope: 'personal', profileKey: '' })
     const { router, calls } = installRouterStub()
     const { open } = recordOpener()
-    assert.equal(openLastWorkspace(router, { open }), true)
-    assert.equal(calls[0].query.mode, 'terminal')
-
-    writePreferredSelection({ agent: 'orca', scope: 'personal', profileKey: '' })
-    assert.equal(openLastWorkspace(router, { open }), true)
-    assert.equal(calls[1].query.mode, 'browser')
+    assert.equal(openLastWorkspace(router, { mode: 'browser', open }), true)
+    assert.equal(calls[0].query.mode, 'browser')
   } finally {
     stub.restore()
   }
+})
+
+test('workspaceLiveQuery 在未确定 mode 时省略 mode 字段', () => {
+  assert.deepEqual(workspaceLiveQuery({ agent: 'dsh', scope: 'personal', profileKey: '' }), {
+    agent: 'dsh',
+    scope: 'personal',
+  })
 })
 
 test('显式打开工作台复用同一套参数拼接', () => {

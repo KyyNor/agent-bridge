@@ -25,12 +25,13 @@ test('Web 工作台模式入口停用但保留终端与远程浏览器，按钮�
   assert.match(view, /defaultWorkspaceMode\(browserSecurityReason\.value\)/)
   assert.match(view, /defaultWorkspaceModeForAvailability/)
   assert.match(quick, /defaultWorkspaceModeForAgent/)
-  assert.match(quick, /'browser'/)
+  assert.match(quick, /workspaceAgentModeAvailability/)
+  assert.match(browser, /defaultWorkspaceModeForAvailability/)
 })
 
 test('Web 直达页在请求授权前明确拒绝 mode=web', () => {
   const live = readSrc('src/views/workspace/WorkspaceLiveView.vue')
-  assert.match(live, /mode === 'web' && !WEB_WORKSPACE_ENABLED/)
+  assert.match(live, /mode\.value === 'web' && !WEB_WORKSPACE_ENABLED/)
   assert.match(live, /throw new Error\(WEB_WORKSPACE_DISABLED_REASON\)/)
   const disabledCheck = live.indexOf('WEB_WORKSPACE_DISABLED_REASON')
   const authorizeCall = live.indexOf('authorizeDshWorkspace')

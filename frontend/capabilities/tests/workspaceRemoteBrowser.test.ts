@@ -80,8 +80,8 @@ test('非安全上下文下 /workspace 禁用远程浏览器模式，直达页�
   assert.match(view, /browserSecurityReason\.value/)
   assert.match(view, /disabled: !browserAvailable\.value/)
   assert.match(view, /workspace-browser-unavailable/)
-  assert.match(live, /mode === 'browser'[\s\S]*?currentRemoteBrowserUnavailableReason\(\)/)
-  const securityCheck = live.indexOf('currentRemoteBrowserUnavailableReason()', live.indexOf("mode === 'browser'"))
+  assert.match(live, /mode\.value === 'browser'[\s\S]*?currentRemoteBrowserUnavailableReason\(\)/)
+  const securityCheck = live.indexOf('currentRemoteBrowserUnavailableReason()', live.indexOf("mode.value === 'browser'"))
   const startCall = live.indexOf('startBrowserSession(')
   assert.ok(securityCheck >= 0 && startCall > securityCheck)
   // Orca 远程浏览器入口与代理前缀
