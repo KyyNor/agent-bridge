@@ -300,16 +300,25 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   隔离边界；宿主 root / Docker 或 Podman 管理员仍可读取容器与密钥。
 - 同一业务用户在容器本身兼容时，仅切换工作台目标（Agent、个人/小组范围、能力平面、
   运行时重启或目标路径变化）会**复用现有容器与容器内 Chromium 进程**，不会停止/重建
-  容器：服务以容器内映射的 Linux 用户身份通过 `docker/podman exec` 调用镜像自带的
-  `wrapped-chromium`（同一 `/config` profile 与 Wayland 显示环境），由 Chromium 单实例
-  机制在现有进程内打开新的一次性引导 URL，新票据写入 SSO Cookie 并跳转到新工作台页面；
-  原有标签页保留，Selkies 端口与随机 Basic Auth 密钥不变，状态文件中的目标字段与
-  `last_access_at` 随之更新。若旧 Chromium 已退出，该调用会直接把它启动到新目标；若
-  容器内打开新目标失败，则回落到回收并重建容器。容器配置在下次会话启动时生效：镜像、
-  内存、CPU、内部访问地址、小组归属/映射 Linux 用户或 https 证书 SPKI 变化、容器已停止
-  或 Selkies 不健康、正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。
-  关闭远程浏览器开关后，已有容器会在下次代理访问或空闲回收扫描时被停止，新会话启动被
-  拒绝。
+  容器：服务以容器内映射的 Linux 用户身份通过 `docker/podman exec -d` 调用镜像自带的
+  `/usr/bin/with-contenv /usr/bin/wrapped-chromium`，由 `with-contenv` 读取 s6 容器环境
+  （`DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`XAUTHORITY`/`PIXELFLUX_WAYLAND`/`PATH`
+  等，与镜像初始化脚本一致，兼容 Wayland/X11 切换；该路径依赖固定镜像中的这两个入口，
+  升级镜像时必须重新验证），由 Chromium 单实例机制在现有进程内打开新的一次性引导 URL，
+  新票据写入 SSO Cookie 并跳转到新工作台页面；原有标签页保留，Selkies 端口与随机
+  Basic Auth 密钥不变。`exec -d` 的 CLI 返回 0 不代表容器内导航成功，因此服务会等待
+  **新票据被 `/agent-browser/bootstrap` 消费（最长 10 秒）** 作为导航成功确认；确认后才
+  更新状态文件中的目标字段与 `last_access_at`。若旧 Chromium 已退出，wrapper 会直接把它
+  启动到新目标并在消费票据后完成切换；若 exec 启动失败、超时/异常、或票据在超时内未被
+  消费（Chromium 崩溃/卡死、锁残留、显示异常等），服务会撤销未消费票据、不更新目标
+  状态并回落到回收并重建容器。容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问
+  地址、小组归属/映射 Linux 用户或 https 证书 SPKI 变化、容器已停止或 Selkies 不健康、
+  正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。**旧标签页影响**：切换
+  目标不会关闭旧标签页，旧工作台页面仍在同一 Chromium 中运行，其后台请求可能继续刷新
+  旧工作台 runtime 的活跃时间，甚至把已停止的旧 runtime 按需拉起；需要时请手动关闭旧
+  标签页或停止对应 runtime。`browser/stop` 仍明确停止容器并保留停止期间的 runtime
+  自动启动抑制（PR #70 保护不受影响）。关闭远程浏览器开关后，已有容器会在下次代理访问
+  或空闲回收扫描时被停止，新会话启动被拒绝。
 - 容器内 Chromium 访问 Agent Bridge 的地址由 `browser_internal_base_url` 配置，留空
   时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<port>`（http 模式
   `http`，https 模式 `https`；回环/通配监听自动替换主机名）。Linux 宿主机需让服务监听

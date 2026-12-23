@@ -116,16 +116,19 @@ BROWSER_NETWORK_PREFIX = "agent-bridge-browser-net"
 # Selkies 容器内 Basic Auth 固定用户名；密码每次启动随机生成。
 SELKIES_AUTH_USER = "agent-bridge"
 SELKIES_AUTH_PASSWORD_FILE = "/run/agent-bridge-selkies-password"
-# 容器内 Chromium 由镜像的 LinuxServer wrapper 启动（Wayland 会话 + /config profile）。
-# 复用同一容器切换目标时以同一 uid/gid 与显示环境再次调用该 wrapper，由 Chromium
-# 单实例 IPC 在现有进程内打开新的引导 URL，不重启容器或 Chromium 主进程。
+# 容器内 Chromium 由镜像的 LinuxServer wrapper 启动（Wayland/X11 会话 + /config profile）。
+# 复用同一容器切换目标时以同一 uid/gid 调用镜像的 with-contenv + wrapped-chromium，
+# 从 s6 容器环境读取实际 DISPLAY/WAYLAND/XDG/PATH 等变量（与镜像初始化脚本一致，兼容
+# X11/Wayland 切换），由 Chromium 单实例 IPC 在现有进程内打开新的引导 URL，不重启容器
+# 或 Chromium 主进程。此路径依赖固定镜像的 /usr/bin/with-contenv 与
+# /usr/bin/wrapped-chromium，升级镜像时必须重新验证。
+BROWSER_CONTAINER_ENV_WRAPPER = "/usr/bin/with-contenv"
 BROWSER_CHROMIUM_WRAPPER = "/usr/bin/wrapped-chromium"
-BROWSER_CONTAINER_HOME = "/config"
-BROWSER_CONTAINER_DISPLAY = ":0"
-BROWSER_CONTAINER_WAYLAND_DISPLAY = "wayland-0"
-BROWSER_CONTAINER_XDG_RUNTIME_DIR = "/config/.XDG"
-BROWSER_CONTAINER_XAUTHORITY = "/config/.XDG/Xauthority"
 BROWSER_EXEC_TIMEOUT_SECONDS = 15.0
+# 切换目标后等待新一次性引导票据被 /agent-browser/bootstrap 消费的有界超时：
+# detached exec 的 CLI 返回 0 不代表容器内 Chromium 实际导航成功，只有票据被消费
+# 才能确认 wrapper/Chromium 已打开新目标；超时视为失败并回落重建。
+BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS = 10.0
 # 等待并发 stop_user_session 完成的上限，避免在停止窗口内复用或重建容器。
 BROWSER_STOP_WAIT_SECONDS = 45.0
 
@@ -249,6 +252,16 @@ class BrowserContainerError(RuntimeError):
     """容器 CLI 操作失败（消息已清理，不含票据或密钥）。"""
 
 
+class _TicketSignal:
+    """目标切换票据的消费确认信号。"""
+
+    __slots__ = ("event", "outcome")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.outcome = ""
+
+
 class BrowserBootstrapTicketRegistry:
     """进程内一次性引导票据：绑定业务用户与目标路径，短时有效且只能消费一次。"""
 
@@ -262,46 +275,99 @@ class BrowserBootstrapTicketRegistry:
         self._max_entries = max_entries
         self._lock = threading.Lock()
         self._tickets: dict[str, dict[str, Any]] = {}
+        # 仅对显式要求确认的票据建立信号（目标切换路径）；普通启动票据不追踪。
+        self._signals: dict[str, _TicketSignal] = {}
 
-    def issue(self, *, user_id: str, user_name: str, next_path: str) -> str:
+    def issue(
+        self,
+        *,
+        user_id: str,
+        user_name: str,
+        next_path: str,
+        track_consumption: bool = False,
+    ) -> str:
         normalized_path = _validate_next_path(next_path)
         now = time.monotonic()
         token = secrets.token_urlsafe(32)
+        digest = _token_digest(token)
         with self._lock:
             self._prune(now)
             # 同一用户只保留最新票据：重新进入时旧的未消费票据立即失效。
             for key, entry in list(self._tickets.items()):
                 if entry.get("user_id") == user_id:
                     self._tickets.pop(key, None)
-            self._tickets[_token_digest(token)] = {
+                    self._revoke_signal_locked(key, "revoked")
+            self._tickets[digest] = {
                 "user_id": user_id,
                 "user_name": user_name or user_id,
                 "next_path": normalized_path,
                 "expires_at": now + self._ttl_seconds,
             }
+            if track_consumption:
+                self._signals[digest] = _TicketSignal()
             if len(self._tickets) > self._max_entries:
                 oldest = min(self._tickets.items(), key=lambda item: item[1]["expires_at"])[0]
                 self._tickets.pop(oldest, None)
+                self._revoke_signal_locked(oldest, "evicted")
         return token
 
     def consume(self, token: str) -> dict[str, Any] | None:
         if not token:
             return None
         now = time.monotonic()
+        digest = _token_digest(token)
+        signal: _TicketSignal | None = None
         with self._lock:
             self._prune(now)
-            entry = self._tickets.pop(_token_digest(token), None)
-        return dict(entry) if entry is not None else None
+            entry = self._tickets.pop(digest, None)
+            if entry is not None:
+                signal = self._signals.get(digest)
+        if entry is None:
+            return None
+        if signal is not None:
+            signal.outcome = "consumed"
+            signal.event.set()
+        return dict(entry)
+
+    def wait_for_consumption(self, token: str, timeout: float) -> bool:
+        """有界等待指定票据被消费；被撤销、过期或超时均返回 ``False``。"""
+        digest = _token_digest(token)
+        with self._lock:
+            signal = self._signals.get(digest)
+        if signal is None:
+            return False
+        signal.event.wait(max(0.0, timeout))
+        with self._lock:
+            if self._signals.get(digest) is signal:
+                self._signals.pop(digest, None)
+        return signal.outcome == "consumed"
+
+    def revoke(self, token: str) -> None:
+        if not token:
+            return
+        digest = _token_digest(token)
+        with self._lock:
+            self._tickets.pop(digest, None)
+            self._revoke_signal_locked(digest, "revoked")
 
     def revoke_for_user(self, user_id: str) -> None:
         with self._lock:
             for key, entry in list(self._tickets.items()):
                 if entry.get("user_id") == user_id:
                     self._tickets.pop(key, None)
+                    self._revoke_signal_locked(key, "revoked")
 
     def revoke_all(self) -> None:
         with self._lock:
             self._tickets.clear()
+            for key in list(self._signals):
+                self._revoke_signal_locked(key, "revoked")
+
+    def _revoke_signal_locked(self, digest: str, outcome: str) -> None:
+        signal = self._signals.pop(digest, None)
+        if signal is not None:
+            signal.outcome = outcome
+            signal.event.set()
 
     def _prune(self, now: float) -> None:
         expired = [
@@ -310,6 +376,7 @@ class BrowserBootstrapTicketRegistry:
         ]
         for key in expired:
             self._tickets.pop(key, None)
+            self._revoke_signal_locked(key, "expired")
 
 
 class DockerCliBrowserRuntime:
@@ -564,11 +631,14 @@ class DockerCliBrowserRuntime:
     ) -> bool:
         """在容器内以目标 Linux 用户身份用同一 profile/显示环境打开 URL。
 
-        调用镜像自带的 ``wrapped-chromium``：Chromium 已运行时由单实例 IPC 在现有
-        进程内打开新标签（不产生第二个主进程），未运行时 wrapper 会清理陈旧
-        Singleton 锁并启动 Chromium（同时带上启动抑制参数与 https 证书 SPKI 放行）。
-        命令以 detached exec 执行，避免未运行时阻塞调用方；失败只记录已脱敏日志并
-        返回 ``False``，由调用方决定重建容器。
+        通过镜像自带的 ``with-contenv`` 读取 s6 容器环境（DISPLAY、WAYLAND_DISPLAY、
+        XDG_RUNTIME_DIR、XAUTHORITY、PIXELFLUX_WAYLAND、PATH 等，与镜像初始化脚本
+        一致，兼容 Wayland/X11 切换），再调用 ``wrapped-chromium``：Chromium 已运行时
+        由单实例 IPC 在现有进程内打开新标签（不产生第二个主进程），未运行时 wrapper
+        会清理陈旧 Singleton 锁并启动 Chromium（同时带上启动抑制参数与 https 证书
+        SPKI 放行）。命令以 detached exec 执行，避免未运行时阻塞调用方；CLI 启动失败
+        只记录已脱敏日志并返回 ``False``，但 detached 进程实际导航是否成功由调用方
+        通过新票据消费确认，不能仅凭此返回值判断。
         """
         extra_args = BROWSER_CHROMIUM_STARTUP_FLAGS.split()
         if chrome_spki:
@@ -576,13 +646,8 @@ class DockerCliBrowserRuntime:
         args = [
             "exec", "-d",
             "-u", f"{uid}:{gid}",
-            "-e", f"HOME={BROWSER_CONTAINER_HOME}",
-            "-e", f"DISPLAY={BROWSER_CONTAINER_DISPLAY}",
-            "-e", f"WAYLAND_DISPLAY={BROWSER_CONTAINER_WAYLAND_DISPLAY}",
-            "-e", f"XDG_RUNTIME_DIR={BROWSER_CONTAINER_XDG_RUNTIME_DIR}",
-            "-e", f"XAUTHORITY={BROWSER_CONTAINER_XAUTHORITY}",
-            "-e", "PIXELFLUX_WAYLAND=true",
             ref,
+            BROWSER_CONTAINER_ENV_WRAPPER,
             BROWSER_CHROMIUM_WRAPPER,
             *extra_args,
             url,
@@ -1268,7 +1333,10 @@ class BrowserContainerService:
         if not ref:
             return None
         ticket = self._tickets.issue(
-            user_id=user_id, user_name=user_name, next_path=target_path
+            user_id=user_id,
+            user_name=user_name,
+            next_path=target_path,
+            track_consumption=True,
         )
         bootstrap_url = (
             f"{internal_base}{BROWSER_BOOTSTRAP_PATH}?ticket={quote(ticket, safe='')}"
@@ -1292,6 +1360,20 @@ class BrowserContainerService:
             )
             opened = False
         if not opened:
+            self._tickets.revoke(ticket)
+            return None
+        if not self._tickets.wait_for_consumption(
+            ticket, BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS
+        ):
+            self._tickets.revoke(ticket)
+            logger.warning(
+                "远程浏览器新目标导航未确认（引导票据未在 %.0f 秒内被消费），"
+                "不更新目标状态并回落重建容器 user=%s container=%s target=%s",
+                BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS,
+                user_id,
+                ref,
+                target_key,
+            )
             return None
         now = time.time()
         state.update({
