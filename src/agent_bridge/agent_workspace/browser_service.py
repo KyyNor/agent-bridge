@@ -161,6 +161,7 @@ BROWSER_WM_RC_MOUNTS = (
 # Selkies 2.3.1 的 panel_position 只支持 bottom/top；顶部 26px 任务栏下窗口最大化后
 # 自动让出 26px 工作区，不遮挡页面。
 BROWSER_DESKTOP_ENV: tuple[tuple[str, str], ...] = (
+    ("TZ", "Asia/Shanghai"),
     ("SELKIES_DESKTOP_PANEL_HEIGHT", "26"),
     ("SELKIES_DESKTOP_PANEL_POSITION", "top"),
     ("SELKIES_DESKTOP_PANEL_AUTOHIDE", "false"),
