@@ -74,10 +74,13 @@ __all__ = [
     "ORCA_TUI_AGENTS",
     "ORCA_ENABLED_TUI_AGENTS",
     "ORCA_DISABLED_TUI_AGENTS",
+    "ORCA_WEB_DEFAULTS_MARKER_KEY",
+    "ORCA_WEB_SETTINGS_STORAGE_KEY",
     "PI_SERVER_KEY",
     "PROFILE_HEADER",
     "apply_orca_capability_injection",
     "apply_orca_workspace_defaults",
+    "managed_orca_defaults",
     "restore_orca_capability_injection",
     "restore_orca_workspace_defaults",
     "restore_orca_workspace_injections",
@@ -145,6 +148,18 @@ ORCA_DISABLED_TUI_AGENTS: tuple[str, ...] = tuple(
     agent for agent in ORCA_TUI_AGENTS if agent not in ORCA_ENABLED_TUI_AGENTS
 )
 ORCA_DEFAULT_SURFACE = "chat"
+# Orca Web 客户端把本机默认设置保存在浏览器 localStorage；服务端 bootstrap 页在
+# 首次加载前合并这两个键。marker 用于区分托管注入值与用户在浏览器里的显式修改。
+ORCA_WEB_SETTINGS_STORAGE_KEY = "orca.web.settings.v1"
+ORCA_WEB_DEFAULTS_MARKER_KEY = "agent-bridge.orca.defaults.v1"
+
+
+def managed_orca_defaults() -> dict[str, Any]:
+    """Orca 工作台托管默认设置的规范化载荷。"""
+    return {
+        "agentDefaultSurface": ORCA_DEFAULT_SURFACE,
+        "disabledTuiAgents": list(ORCA_DISABLED_TUI_AGENTS),
+    }
 
 
 def _state_path(config_dir: Path) -> Path:
@@ -365,10 +380,7 @@ def _defaults_state_path(config_dir: Path) -> Path:
 
 
 def _defaults_desired() -> dict[str, Any]:
-    return {
-        "agentDefaultSurface": ORCA_DEFAULT_SURFACE,
-        "disabledTuiAgents": list(ORCA_DISABLED_TUI_AGENTS),
-    }
+    return managed_orca_defaults()
 
 
 def _defaults_state_payload(

@@ -520,6 +520,29 @@ def test_bootstrap_html_rewrites_endpoint_to_proxy_ws() -> None:
     assert offer["v"] == 2
 
 
+def test_bootstrap_html_seeds_orca_web_defaults_in_local_storage() -> None:
+    from agent_bridge.agent_workspace import orca_injection
+
+    html = build_browser_bootstrap_html(
+        pairing_url=_pairing_url(49000), prefix=ORCA_PERSONAL_PROXY_PREFIX
+    )
+    assert "__MANAGED_DEFAULTS_JSON__" not in html
+    assert "__SETTINGS_STORAGE_KEY_JSON__" not in html
+    assert "__DEFAULTS_MARKER_KEY_JSON__" not in html
+    assert f'var settingsStorageKey = "{orca_injection.ORCA_WEB_SETTINGS_STORAGE_KEY}";' in html
+    assert f'var defaultsMarkerKey = "{orca_injection.ORCA_WEB_DEFAULTS_MARKER_KEY}";' in html
+    assert "seedManagedDefaults();" in html
+    match = re.search(r"var managedDefaults = (\{.*?\});", html, re.S)
+    assert match is not None
+    managed = json.loads(match.group(1))
+    assert managed == orca_injection.managed_orca_defaults()
+    assert managed["agentDefaultSurface"] == "chat"
+    assert len(managed["disabledTuiAgents"]) == 44
+    assert "claude" in managed["disabledTuiAgents"]
+    for enabled in ("dsh", "pi", "opencode2"):
+        assert enabled not in managed["disabledTuiAgents"]
+
+
 class _FakeRuntime:
     def __init__(self, adapter, target: str, pairing_url: str | None) -> None:
         self.adapter = adapter

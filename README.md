@@ -534,6 +534,14 @@ dshbot 仅提供 Web 工作台（当前入口临时停用，经远程浏览器�
   因此运行期间把交互面改回 Terminal 或启用其它 Agent 只在该次运行（以及停止后的
   用户设置）中保留，下次从 Agent Bridge 进入会再次回到默认 Chat 与仅启用
   `dsh`/`pi`/`opencode2`；需要永久变更默认时应修改部署端托管常量。
+  Orca Web 客户端 v1.4.318 的界面默认值来自浏览器 localStorage
+  （`orca.web.settings.v1`），Host Profile 的 `agentDefaultSurface` 只作用于
+  Host 自己启动的会话；因此 Agent Bridge 的根导航引导页还会在跳转
+  `web-index.html` 前把 `agentDefaultSurface: "chat"` 与 `disabledTuiAgents`
+  合并进 localStorage，并用 `agent-bridge.orca.defaults.v1` marker 记录上次注入值：
+  首次进入与当前值仍等于上次注入值时更新，用户在浏览器里显式改过的单个键保留。
+  该引导页对个人/共享代理前缀都生效，是 Web 工作台实际显示默认 Chat 与仅启用
+  `dsh`/`pi`/`opencode2` 的来源。
 - **能力平面注入**：Orca 与 DSH/Pi 一样在入口页选择能力平面，进入或切换 Profile
   会按需重启 Orca。Agent Bridge 在 Orca 停止时按修订号/哈希语义写入
   `profile-state.db`（遗留 `orca-data.json` 写 JSON；保留用户已有 Orca 设置），
