@@ -98,30 +98,65 @@ class DshConfigRepository:
             cursor = conn.execute("DELETE FROM dsh_group_configs WHERE group_key = ?", (group_key,))
             return cursor.rowcount > 0
 
-    # -- 远程浏览器用户级偏好 --
+    # -- 远程浏览器用户级偏好（分辨率与运行位置） --
 
-    def get_browser_resolution(self, user_id: str) -> str | None:
+    def get_browser_preferences_row(self, user_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT resolution FROM browser_user_preferences WHERE user_id = ?",
+                "SELECT resolution, runtime_location FROM browser_user_preferences WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_browser_resolution(self, user_id: str) -> str | None:
+        row = self.get_browser_preferences_row(user_id)
         return str(row["resolution"]) if row is not None else None
 
-    def save_browser_resolution(self, user_id: str, resolution: str) -> dict[str, Any]:
+    def get_browser_runtime_location(self, user_id: str) -> str | None:
+        row = self.get_browser_preferences_row(user_id)
+        return str(row.get("runtime_location") or "") if row is not None else None
+
+    def save_browser_preferences(
+        self,
+        user_id: str,
+        *,
+        resolution: str | None = None,
+        runtime_location: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_browser_preferences_row(user_id) or {}
+        resolved_resolution = (
+            resolution if resolution is not None else str(existing.get("resolution") or "1600x900")
+        )
+        resolved_location = (
+            runtime_location
+            if runtime_location is not None
+            else str(existing.get("runtime_location") or "local")
+        )
         updated_at = utc_iso()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO browser_user_preferences (user_id, resolution, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO browser_user_preferences (user_id, resolution, runtime_location, updated_at)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                   resolution = excluded.resolution,
+                  runtime_location = excluded.runtime_location,
                   updated_at = excluded.updated_at
                 """,
-                (user_id, resolution, updated_at),
+                (user_id, resolved_resolution, resolved_location, updated_at),
             )
-        return {"user_id": user_id, "resolution": resolution, "updated_at": updated_at}
+        return {
+            "user_id": user_id,
+            "resolution": resolved_resolution,
+            "runtime_location": resolved_location,
+            "updated_at": updated_at,
+        }
+
+    def save_browser_resolution(self, user_id: str, resolution: str) -> dict[str, Any]:
+        return self.save_browser_preferences(user_id, resolution=resolution)
+
+    def save_browser_runtime_location(self, user_id: str, runtime_location: str) -> dict[str, Any]:
+        return self.save_browser_preferences(user_id, runtime_location=runtime_location)
 
     # -- 全局运行配置（启动命令 / 空闲阈值 / 公共模型接入） --
 
@@ -137,6 +172,11 @@ class DshConfigRepository:
                        browser_idle_timeout_minutes, browser_max_containers,
                        browser_memory_mb, browser_cpus, browser_internal_base_url,
                        browser_gpu_mode, browser_gpu_device, browser_gpu_method,
+                       browser_remote_ssh_target, browser_remote_ssh_port,
+                       browser_remote_ssh_key_path, browser_remote_data_root,
+                       browser_remote_home_root, browser_remote_port_pool,
+                       browser_remote_cpus, browser_remote_memory_mb,
+                       browser_remote_internal_base_url,
                        model_sync_enabled, model_sync_interval_minutes, model_sync_api_key,
                        model_sync_last_run_at, model_sync_last_success_at,
                        model_sync_last_error, model_sync_last_summary_json,
@@ -173,6 +213,15 @@ class DshConfigRepository:
                 "browser_gpu_mode": "auto",
                 "browser_gpu_device": "",
                 "browser_gpu_method": "auto",
+                "browser_remote_ssh_target": "",
+                "browser_remote_ssh_port": 22,
+                "browser_remote_ssh_key_path": "",
+                "browser_remote_data_root": "/var/lib/agent-bridge/browser",
+                "browser_remote_home_root": "",
+                "browser_remote_port_pool": "58900-58949",
+                "browser_remote_cpus": 4,
+                "browser_remote_memory_mb": 8192,
+                "browser_remote_internal_base_url": "",
                 "model_sync_enabled": 0,
                 "model_sync_interval_minutes": 10,
                 "model_sync_api_key": "",
@@ -231,6 +280,15 @@ class DshConfigRepository:
         browser_gpu_mode: str = "auto",
         browser_gpu_device: str = "",
         browser_gpu_method: str = "auto",
+        browser_remote_ssh_target: str = "",
+        browser_remote_ssh_port: int = 22,
+        browser_remote_ssh_key_path: str = "",
+        browser_remote_data_root: str = "/var/lib/agent-bridge/browser",
+        browser_remote_home_root: str = "",
+        browser_remote_port_pool: str = "58900-58949",
+        browser_remote_cpus: int = 4,
+        browser_remote_memory_mb: int = 8192,
+        browser_remote_internal_base_url: str = "",
         model_sync_enabled: bool = False,
         model_sync_interval_minutes: int = 10,
         model_sync_api_key: str = "",
@@ -248,10 +306,15 @@ class DshConfigRepository:
                   browser_idle_timeout_minutes, browser_max_containers,
                   browser_memory_mb, browser_cpus, browser_internal_base_url,
                   browser_gpu_mode, browser_gpu_device, browser_gpu_method,
+                  browser_remote_ssh_target, browser_remote_ssh_port,
+                  browser_remote_ssh_key_path, browser_remote_data_root,
+                  browser_remote_home_root, browser_remote_port_pool,
+                  browser_remote_cpus, browser_remote_memory_mb,
+                  browser_remote_internal_base_url,
                   model_sync_enabled, model_sync_interval_minutes, model_sync_api_key,
                   updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
@@ -280,6 +343,15 @@ class DshConfigRepository:
                   browser_gpu_mode = excluded.browser_gpu_mode,
                   browser_gpu_device = excluded.browser_gpu_device,
                   browser_gpu_method = excluded.browser_gpu_method,
+                  browser_remote_ssh_target = excluded.browser_remote_ssh_target,
+                  browser_remote_ssh_port = excluded.browser_remote_ssh_port,
+                  browser_remote_ssh_key_path = excluded.browser_remote_ssh_key_path,
+                  browser_remote_data_root = excluded.browser_remote_data_root,
+                  browser_remote_home_root = excluded.browser_remote_home_root,
+                  browser_remote_port_pool = excluded.browser_remote_port_pool,
+                  browser_remote_cpus = excluded.browser_remote_cpus,
+                  browser_remote_memory_mb = excluded.browser_remote_memory_mb,
+                  browser_remote_internal_base_url = excluded.browser_remote_internal_base_url,
                   model_sync_enabled = excluded.model_sync_enabled,
                   model_sync_interval_minutes = excluded.model_sync_interval_minutes,
                   model_sync_api_key = excluded.model_sync_api_key,
@@ -313,6 +385,15 @@ class DshConfigRepository:
                     browser_gpu_mode,
                     browser_gpu_device,
                     browser_gpu_method,
+                    browser_remote_ssh_target,
+                    browser_remote_ssh_port,
+                    browser_remote_ssh_key_path,
+                    browser_remote_data_root,
+                    browser_remote_home_root,
+                    browser_remote_port_pool,
+                    browser_remote_cpus,
+                    browser_remote_memory_mb,
+                    browser_remote_internal_base_url,
                     1 if model_sync_enabled else 0,
                     model_sync_interval_minutes,
                     model_sync_api_key,

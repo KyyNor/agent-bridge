@@ -214,7 +214,7 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
                 "远程浏览器需要 HTTPS 或 localhost 访问：当前为未加密的 HTTP 连接，"
                 "Selkies 视频流无法工作。请改用 HTTPS 地址（或本机 localhost）打开 Agent Bridge。"
             )
-        browser.require_available()
+        browser.require_available(current_identity.user_id)
         agent = normalize_workspace_agent(payload.agent)
         scope = normalize_workspace_scope(payload.scope)
         authorized = service.workspace_runtime(agent).authorize_workspace(
@@ -254,7 +254,12 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
         return service.dsh_configs.save_browser_preferences(
             current_actor,
             payload.resolution,
+            payload.runtime_location,
         )
+
+    @router.get("/api/v1/agent-workspace/browser/remote-status")
+    def browser_remote_status(current_actor: str = Depends(actor)) -> dict:
+        return service.browser.remote_availability(current_actor, refresh=True)
 
     @router.get("/api/v1/agent-workspace/browser/status")
     def browser_status(current_actor: str = Depends(actor)) -> dict:
@@ -266,6 +271,8 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
             "enabled": bool(availability.get("enabled", True)),
             "unavailable_reason": str(availability.get("reason") or ""),
             "gpu": availability.get("gpu"),
+            "runtime_location": str(availability.get("runtime_location") or "local"),
+            "remote": availability.get("remote"),
         }
 
     @router.post("/api/v1/agent-workspace/browser/stop")
@@ -299,7 +306,7 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
             token,
             max_age=BROWSER_SESSION_TTL_MINUTES * 60,
             httponly=True,
-            secure=service.browser.session_cookie_secure(),
+            secure=service.browser.bootstrap_cookie_secure(entry),
             samesite="lax",
             path="/",
         )

@@ -42,3 +42,41 @@ export function browserCpusError(cpus: number): string {
 export function browserResourcesError(memoryMb: number, cpus: number): string {
   return browserMemoryError(memoryMb) || browserCpusError(cpus)
 }
+
+
+/** 远程 SSH 端口校验（1–65535 的整数）。 */
+export function browserSshPortError(port: number): string {
+  if (!Number.isFinite(port) || !Number.isInteger(port)) {
+    return 'SSH 端口必须是整数'
+  }
+  if (port < 1 || port > 65535) {
+    return 'SSH 端口必须在 1–65535 之间'
+  }
+  return ''
+}
+
+/** 远端端口池校验（start-end，1024–65535，最多 50 个端口）。 */
+export function browserPortPoolError(pool: string): string {
+  const cleaned = String(pool || '').trim()
+  const match = /^(\d{1,5})\s*-\s*(\d{1,5})$/.exec(cleaned)
+  if (!match) return '端口池格式应为 start-end（例如 58900-58949）'
+  const start = Number(match[1])
+  const end = Number(match[2])
+  if (start < 1024 || end > 65535 || start > end) {
+    return '端口池必须以 1024 起始、不超过 65535，且起始不大于结束'
+  }
+  if (end - start + 1 > 50) return '端口池最多包含 50 个端口'
+  return ''
+}
+
+export function browserRemoteResourcesError(
+  memoryMb: number,
+  cpus: number,
+  sshPort: number,
+  portPool: string,
+): string {
+  return browserMemoryError(memoryMb)
+    || browserCpusError(cpus)
+    || browserSshPortError(sshPort)
+    || browserPortPoolError(portPool)
+}

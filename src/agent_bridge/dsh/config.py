@@ -28,6 +28,27 @@ from agent_bridge.agent_workspace.browser_gpu import (
     normalize_gpu_method_input,
     normalize_gpu_mode_input,
 )
+from agent_bridge.agent_workspace.browser_remote import (
+    BROWSER_RUNTIME_LOCATIONS,
+    DEFAULT_BROWSER_RUNTIME_LOCATION,
+    DEFAULT_REMOTE_CPUS,
+    DEFAULT_REMOTE_DATA_ROOT,
+    DEFAULT_REMOTE_MEMORY_MB,
+    DEFAULT_REMOTE_PORT_POOL,
+    DEFAULT_REMOTE_SSH_PORT,
+    normalize_browser_runtime_location,
+    normalize_browser_runtime_location_input,
+    normalize_remote_cpus,
+    normalize_remote_internal_base_url,
+    normalize_remote_memory_mb,
+    normalize_remote_port_pool,
+    normalize_remote_root_path,
+    normalize_remote_ssh_key_path,
+    normalize_remote_ssh_port,
+    normalize_remote_ssh_target,
+    remote_config_complete,
+    remote_config_missing_fields,
+)
 from agent_bridge.agent_workspace.browser_service import (
     BROWSER_RESOLUTION_OPTIONS,
     DEFAULT_BROWSER_CPUS,
@@ -253,6 +274,15 @@ def normalize_browser_cpus(value: Any) -> int:
             f"远程浏览器 CPU 上限必须在 {BROWSER_CPU_MIN}-{BROWSER_CPU_MAX} 之间"
         )
     return cpus
+
+
+def _saved_remote_value(normalizer, raw: Any, default: Any, *, label: str) -> Any:
+    """宽松读取远端配置：未知/非法旧值回退默认，避免阻断服务启动。"""
+    try:
+        return normalizer(raw)
+    except ValidationError:
+        logger.warning("已保存的远程浏览器%s配置非法，回退默认值 config=global", label)
+        return default
 
 
 def _saved_browser_cpus(raw: Any) -> int:
@@ -520,22 +550,79 @@ class DshConfigService:
             )
             return DEFAULT_BROWSER_RESOLUTION
 
+    def browser_runtime_for_user(self, user_id: str) -> str:
+        """读取业务用户的远程浏览器运行位置偏好；未保存或非法旧值回落 local。"""
+        raw = self._repo.get_browser_runtime_location(user_id)
+        if not raw:
+            return DEFAULT_BROWSER_RUNTIME_LOCATION
+        try:
+            return normalize_browser_runtime_location(raw)
+        except ValidationError:
+            logger.warning(
+                "已保存的远程浏览器运行位置偏好非法，回退默认值 user=%s value=%s",
+                user_id,
+                raw,
+            )
+            return DEFAULT_BROWSER_RUNTIME_LOCATION
+
+    def _browser_remote_available(self) -> tuple[bool, str]:
+        config = self._resolve_runtime_config()
+        remote = {
+            "ssh_target": config.get("browser_remote_ssh_target"),
+            "ssh_key_path": config.get("browser_remote_ssh_key_path"),
+            "data_root": config.get("browser_remote_data_root"),
+            "home_root": config.get("browser_remote_home_root"),
+            "port_pool": config.get("browser_remote_port_pool"),
+            "internal_base_url": config.get("browser_remote_internal_base_url"),
+        }
+        missing = remote_config_missing_fields(remote)
+        if missing:
+            return False, f"管理员尚未配置远程容器运行时：{'、'.join(missing)}"
+        return True, ""
+
     def get_browser_preferences(self, actor: str) -> dict[str, Any]:
-        """返回当前用户的远程浏览器偏好与可选分辨率。"""
+        """返回当前用户的远程浏览器偏好（分辨率与运行位置）及远程可用性。"""
+        remote_configured, remote_reason = self._browser_remote_available()
         return {
             "resolution": self.browser_resolution_for_user(actor),
             "options": list(BROWSER_RESOLUTION_OPTIONS),
             "default_resolution": DEFAULT_BROWSER_RESOLUTION,
+            "runtime_location": self.browser_runtime_for_user(actor),
+            "runtime_options": list(BROWSER_RUNTIME_LOCATIONS),
+            "default_runtime_location": DEFAULT_BROWSER_RUNTIME_LOCATION,
+            "remote_configured": remote_configured,
+            "remote_unavailable_reason": remote_reason,
         }
 
-    def save_browser_preferences(self, actor: str, resolution: str) -> dict[str, Any]:
-        """保存当前用户的远程浏览器分辨率偏好（只影响该用户自己的容器）。"""
-        cleaned = normalize_browser_resolution(resolution)
-        saved = self._repo.save_browser_resolution(actor, cleaned)
-        logger.info(
-            "远程浏览器分辨率偏好已保存 user=%s resolution=%s",
+    def save_browser_preferences(
+        self,
+        actor: str,
+        resolution: str | None = None,
+        runtime_location: str | None = None,
+    ) -> dict[str, Any]:
+        """保存当前用户的远程浏览器偏好（只影响该用户自己的容器）。"""
+        if resolution is None and runtime_location is None:
+            raise ValidationError("至少需要提交分辨率或运行位置偏好")
+        cleaned_resolution = normalize_browser_resolution(resolution) if resolution is not None else None
+        cleaned_location = (
+            normalize_browser_runtime_location(runtime_location)
+            if runtime_location is not None
+            else None
+        )
+        if cleaned_location == "remote":
+            remote_configured, remote_reason = self._browser_remote_available()
+            if not remote_configured:
+                raise ValidationError(remote_reason)
+        saved = self._repo.save_browser_preferences(
             actor,
-            cleaned,
+            resolution=cleaned_resolution,
+            runtime_location=cleaned_location,
+        )
+        logger.info(
+            "远程浏览器偏好已保存 user=%s resolution=%s runtime_location=%s",
+            actor,
+            saved.get("resolution"),
+            saved.get("runtime_location"),
         )
         return {
             **self.get_browser_preferences(actor),
@@ -707,6 +794,16 @@ class DshConfigService:
         browser_gpu_mode: str | None = None,
         browser_gpu_device: str | None = None,
         browser_gpu_method: str | None = None,
+        browser_remote_ssh_target: str | None = None,
+        browser_remote_ssh_port: int | None = None,
+        browser_remote_ssh_key_path: str | None = None,
+        clear_browser_remote_ssh_key_path: bool = False,
+        browser_remote_data_root: str | None = None,
+        browser_remote_home_root: str | None = None,
+        browser_remote_port_pool: str | None = None,
+        browser_remote_cpus: int | None = None,
+        browser_remote_memory_mb: int | None = None,
+        browser_remote_internal_base_url: str | None = None,
         model_sync_enabled: bool | None = None,
         model_sync_interval_minutes: int | None = None,
         model_sync_api_key: str | None = None,
@@ -841,6 +938,57 @@ class DshConfigService:
                     browser_gpu_device,
                     mode=resolved_browser_gpu_mode,
                 )
+            resolved_remote_target = normalize_remote_ssh_target(
+                current["browser_remote_ssh_target"]
+                if browser_remote_ssh_target is None
+                else browser_remote_ssh_target
+            )
+            resolved_remote_port = normalize_remote_ssh_port(
+                current["browser_remote_ssh_port"]
+                if browser_remote_ssh_port is None
+                else browser_remote_ssh_port
+            )
+            if clear_browser_remote_ssh_key_path and browser_remote_ssh_key_path:
+                raise ValidationError("不能同时设置和清除 SSH 私钥路径")
+            resolved_remote_key_path = str(current.get("browser_remote_ssh_key_path") or "")
+            if clear_browser_remote_ssh_key_path:
+                resolved_remote_key_path = ""
+            elif browser_remote_ssh_key_path is not None and str(browser_remote_ssh_key_path) != "":
+                resolved_remote_key_path = normalize_remote_ssh_key_path(browser_remote_ssh_key_path)
+            resolved_remote_data_root = normalize_remote_root_path(
+                current["browser_remote_data_root"]
+                if browser_remote_data_root is None
+                else browser_remote_data_root,
+                label="远端数据根目录",
+                default=DEFAULT_REMOTE_DATA_ROOT,
+            )
+            resolved_remote_home_root = normalize_remote_root_path(
+                current["browser_remote_home_root"]
+                if browser_remote_home_root is None
+                else browser_remote_home_root,
+                label="远端 home 根路径",
+                allow_empty=True,
+            )
+            resolved_remote_port_pool = normalize_remote_port_pool(
+                current["browser_remote_port_pool"]
+                if browser_remote_port_pool is None
+                else browser_remote_port_pool
+            )
+            resolved_remote_cpus = normalize_remote_cpus(
+                current["browser_remote_cpus"]
+                if browser_remote_cpus is None
+                else browser_remote_cpus
+            )
+            resolved_remote_memory = normalize_remote_memory_mb(
+                current["browser_remote_memory_mb"]
+                if browser_remote_memory_mb is None
+                else browser_remote_memory_mb
+            )
+            resolved_remote_internal_url = normalize_remote_internal_base_url(
+                current["browser_remote_internal_base_url"]
+                if browser_remote_internal_base_url is None
+                else browser_remote_internal_base_url
+            )
             resolved_sync_enabled = (
                 bool(current.get("model_sync_enabled")) if model_sync_enabled is None
                 else bool(model_sync_enabled)
@@ -885,6 +1033,15 @@ class DshConfigService:
                 browser_gpu_mode=resolved_browser_gpu_mode,
                 browser_gpu_device=resolved_browser_gpu_device,
                 browser_gpu_method=resolved_browser_gpu_method,
+                browser_remote_ssh_target=resolved_remote_target,
+                browser_remote_ssh_port=resolved_remote_port,
+                browser_remote_ssh_key_path=resolved_remote_key_path,
+                browser_remote_data_root=resolved_remote_data_root,
+                browser_remote_home_root=resolved_remote_home_root,
+                browser_remote_port_pool=resolved_remote_port_pool,
+                browser_remote_cpus=resolved_remote_cpus,
+                browser_remote_memory_mb=resolved_remote_memory,
+                browser_remote_internal_base_url=resolved_remote_internal_url,
                 model_sync_enabled=resolved_sync_enabled,
                 model_sync_interval_minutes=resolved_sync_interval,
                 model_sync_api_key=resolved_sync_key,
@@ -1130,6 +1287,74 @@ class DshConfigService:
         if browser_memory <= 0:
             browser_memory = DEFAULT_BROWSER_MEMORY_MB
         browser_cpus_value = _saved_browser_cpus(raw.get("browser_cpus"))
+        remote_ssh_target = _saved_remote_value(
+            normalize_remote_ssh_target,
+            raw.get("browser_remote_ssh_target") or "",
+            "",
+            label="SSH 目标",
+        )
+        remote_ssh_port = _saved_remote_value(
+            normalize_remote_ssh_port,
+            raw.get("browser_remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT,
+            DEFAULT_REMOTE_SSH_PORT,
+            label="SSH 端口",
+        )
+        remote_ssh_key_path = _saved_remote_value(
+            normalize_remote_ssh_key_path,
+            raw.get("browser_remote_ssh_key_path") or "",
+            "",
+            label="SSH 私钥路径",
+        )
+        try:
+            remote_data_root = normalize_remote_root_path(
+                raw.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT,
+                label="远端数据根目录",
+                default=DEFAULT_REMOTE_DATA_ROOT,
+            )
+        except ValidationError:
+            logger.warning("已保存的远程浏览器远端数据根目录非法，回退默认值 config=global")
+            remote_data_root = DEFAULT_REMOTE_DATA_ROOT
+        try:
+            remote_home_root = normalize_remote_root_path(
+                raw.get("browser_remote_home_root") or "",
+                label="远端 home 根路径",
+                allow_empty=True,
+            )
+        except ValidationError:
+            logger.warning("已保存的远程浏览器远端 home 根路径非法，回退为空 config=global")
+            remote_home_root = ""
+        remote_port_pool = _saved_remote_value(
+            normalize_remote_port_pool,
+            raw.get("browser_remote_port_pool") or DEFAULT_REMOTE_PORT_POOL,
+            DEFAULT_REMOTE_PORT_POOL,
+            label="远端端口池",
+        )
+        remote_cpus = _saved_remote_value(
+            normalize_remote_cpus,
+            raw.get("browser_remote_cpus") or DEFAULT_REMOTE_CPUS,
+            DEFAULT_REMOTE_CPUS,
+            label="远端 CPU",
+        )
+        remote_memory = _saved_remote_value(
+            normalize_remote_memory_mb,
+            raw.get("browser_remote_memory_mb") or DEFAULT_REMOTE_MEMORY_MB,
+            DEFAULT_REMOTE_MEMORY_MB,
+            label="远端内存",
+        )
+        remote_internal_url = _saved_remote_value(
+            normalize_remote_internal_base_url,
+            raw.get("browser_remote_internal_base_url") or "",
+            "",
+            label="远端内部访问地址",
+        )
+        remote_configured = remote_config_complete({
+            "ssh_target": remote_ssh_target,
+            "ssh_key_path": remote_ssh_key_path,
+            "data_root": remote_data_root,
+            "home_root": remote_home_root,
+            "port_pool": remote_port_pool,
+            "internal_base_url": remote_internal_url,
+        })
         return {
             "web_command": command,
             "pi_web_command": pi_command,
@@ -1155,6 +1380,16 @@ class DshConfigService:
             "browser_gpu_mode": normalize_gpu_mode_input(raw.get("browser_gpu_mode")),
             "browser_gpu_device": str(raw.get("browser_gpu_device") or "").strip()[:256],
             "browser_gpu_method": normalize_gpu_method_input(raw.get("browser_gpu_method")),
+            "browser_remote_ssh_target": remote_ssh_target,
+            "browser_remote_ssh_port": remote_ssh_port,
+            "browser_remote_ssh_key_path": remote_ssh_key_path,
+            "browser_remote_data_root": remote_data_root,
+            "browser_remote_home_root": remote_home_root,
+            "browser_remote_port_pool": remote_port_pool,
+            "browser_remote_cpus": remote_cpus,
+            "browser_remote_memory_mb": remote_memory,
+            "browser_remote_internal_base_url": remote_internal_url,
+            "browser_remote_configured": remote_configured,
             "model_sync_enabled": bool(raw.get("model_sync_enabled")),
             "model_sync_interval_minutes": _resolve_sync_interval(raw.get("model_sync_interval_minutes")),
             "model_sync_api_key": str(raw.get("model_sync_api_key") or ""),
@@ -1187,6 +1422,18 @@ class DshConfigService:
             "gpu_mode": str(config["browser_gpu_mode"]),
             "gpu_device": str(config["browser_gpu_device"]),
             "gpu_method": str(config["browser_gpu_method"]),
+            "remote": {
+                "ssh_target": str(config.get("browser_remote_ssh_target") or ""),
+                "ssh_port": int(config.get("browser_remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT),
+                # 私钥仅以路径保存在服务私有配置中，不下发 API/日志。
+                "ssh_key_path": str(config.get("browser_remote_ssh_key_path") or ""),
+                "data_root": str(config.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT),
+                "home_root": str(config.get("browser_remote_home_root") or ""),
+                "port_pool": str(config.get("browser_remote_port_pool") or DEFAULT_REMOTE_PORT_POOL),
+                "cpus": int(config.get("browser_remote_cpus") or DEFAULT_REMOTE_CPUS),
+                "memory_mb": int(config.get("browser_remote_memory_mb") or DEFAULT_REMOTE_MEMORY_MB),
+                "internal_base_url": str(config.get("browser_remote_internal_base_url") or ""),
+            },
         }
 
     @staticmethod
@@ -1221,6 +1468,16 @@ class DshConfigService:
             "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
             "browser_gpu_device": str(config.get("browser_gpu_device") or ""),
             "browser_gpu_method": str(config.get("browser_gpu_method") or DEFAULT_BROWSER_GPU_METHOD),
+            "browser_remote_ssh_target": str(config.get("browser_remote_ssh_target") or ""),
+            "browser_remote_ssh_port": int(config.get("browser_remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT),
+            "browser_remote_ssh_key_path_set": bool(config.get("browser_remote_ssh_key_path")),
+            "browser_remote_data_root": str(config.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT),
+            "browser_remote_home_root": str(config.get("browser_remote_home_root") or ""),
+            "browser_remote_port_pool": str(config.get("browser_remote_port_pool") or DEFAULT_REMOTE_PORT_POOL),
+            "browser_remote_cpus": int(config.get("browser_remote_cpus") or DEFAULT_REMOTE_CPUS),
+            "browser_remote_memory_mb": int(config.get("browser_remote_memory_mb") or DEFAULT_REMOTE_MEMORY_MB),
+            "browser_remote_internal_base_url": str(config.get("browser_remote_internal_base_url") or ""),
+            "browser_remote_configured": bool(config.get("browser_remote_configured")),
             "model_sync_enabled": bool(config.get("model_sync_enabled")),
             "model_sync_interval_minutes": int(
                 config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES
@@ -1265,6 +1522,16 @@ class DshConfigService:
             "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
             "browser_gpu_device": str(config.get("browser_gpu_device") or ""),
             "browser_gpu_method": str(config.get("browser_gpu_method") or DEFAULT_BROWSER_GPU_METHOD),
+            "browser_remote_ssh_target": str(config.get("browser_remote_ssh_target") or ""),
+            "browser_remote_ssh_port": int(config.get("browser_remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT),
+            # 快照包含私钥路径原值，以便发现其他页面对该配置的修改；不回显客户端。
+            "browser_remote_ssh_key_path": str(config.get("browser_remote_ssh_key_path") or ""),
+            "browser_remote_data_root": str(config.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT),
+            "browser_remote_home_root": str(config.get("browser_remote_home_root") or ""),
+            "browser_remote_port_pool": str(config.get("browser_remote_port_pool") or DEFAULT_REMOTE_PORT_POOL),
+            "browser_remote_cpus": int(config.get("browser_remote_cpus") or DEFAULT_REMOTE_CPUS),
+            "browser_remote_memory_mb": int(config.get("browser_remote_memory_mb") or DEFAULT_REMOTE_MEMORY_MB),
+            "browser_remote_internal_base_url": str(config.get("browser_remote_internal_base_url") or ""),
             "model_sync_enabled": bool(config.get("model_sync_enabled")),
             "model_sync_interval_minutes": int(
                 config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES

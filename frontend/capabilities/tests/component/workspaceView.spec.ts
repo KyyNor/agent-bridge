@@ -80,11 +80,21 @@ describe('WorkspaceView 组件渲染', () => {
       resolution: '1600x900',
       options: ['auto', '1280x720', '1600x900', '1920x1080'],
       default_resolution: '1600x900',
+      runtime_location: 'local',
+      runtime_options: ['local', 'remote'],
+      default_runtime_location: 'local',
+      remote_configured: false,
+      remote_unavailable_reason: '管理员尚未配置远程容器运行时：SSH 目标',
     })
-    vi.spyOn(api, 'saveBrowserPreferences').mockImplementation(async resolution => ({
-      resolution,
+    vi.spyOn(api, 'saveBrowserPreferences').mockImplementation(async updates => ({
+      resolution: updates.resolution ?? '1600x900',
       options: ['auto', '1280x720', '1600x900', '1920x1080'],
       default_resolution: '1600x900',
+      runtime_location: updates.runtime_location ?? 'local',
+      runtime_options: ['local', 'remote'],
+      default_runtime_location: 'local',
+      remote_configured: updates.runtime_location === 'remote',
+      remote_unavailable_reason: '',
     }))
     vi.spyOn(api, 'getDshRuntimeStatus').mockResolvedValue({
       agent: 'dsh',
@@ -119,7 +129,7 @@ describe('WorkspaceView 组件渲染', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
-  it('远程浏览器按钮右侧设置段打开分辨率面板并按账号保存偏好', async () => {
+  it('远程浏览器按钮右侧设置段打开运行位置与分辨率面板并按账号保存偏好', async () => {
     const wrapper = await mountView()
     const browserButton = modeButton(wrapper, '远程浏览器')
     const settingsButton = wrapper.find('button[aria-label="远程浏览器设置"]')
@@ -130,20 +140,65 @@ describe('WorkspaceView 组件渲染', () => {
     expect(browserButton.element.parentElement?.contains(settingsButton.element)).toBe(true)
 
     await settingsButton.trigger('click')
-    const dialog = wrapper.find('[role="dialog"][aria-label="远程浏览器分辨率设置"]')
+    const dialog = wrapper.find('[role="dialog"][aria-label="远程浏览器设置"]')
     expect(dialog.exists()).toBe(true)
-    const radios = dialog.findAll('input[type="radio"]')
-    expect(radios.map(item => item.attributes('value'))).toEqual(['auto', '1280x720', '1600x900', '1920x1080'])
-    expect((radios[2].element as HTMLInputElement).checked).toBe(true)
+
+    const locationRadios = dialog.findAll('input[name="workspace-browser-runtime-location"]')
+    expect(locationRadios.map(item => item.attributes('value'))).toEqual(['local', 'remote'])
+    expect((locationRadios[0].element as HTMLInputElement).checked).toBe(true)
+    // 管理员尚未配置远程参数时，远程选项禁用并显示原因。
+    expect(locationRadios[1].attributes('disabled')).toBeDefined()
+    expect(dialog.text()).toContain('管理员尚未配置远程容器运行时')
+
+    const resolutionRadios = dialog.findAll('input[name="workspace-browser-resolution"]')
+    expect(resolutionRadios.map(item => item.attributes('value'))).toEqual(['auto', '1280x720', '1600x900', '1920x1080'])
+    expect((resolutionRadios[2].element as HTMLInputElement).checked).toBe(true)
     expect(dialog.text()).toContain('自适应')
     expect(dialog.text()).toContain('下次启动')
     expect(dialog.text()).toContain('重建')
+    expect(dialog.text()).toContain('不迁移容器数据')
 
-    await radios[0].setValue(true)
+    await resolutionRadios[0].setValue(true)
     await flushPromises()
-    expect(api.saveBrowserPreferences).toHaveBeenCalledWith('auto')
+    expect(api.saveBrowserPreferences).toHaveBeenCalledWith({ resolution: 'auto' })
     expect(dialog.text()).toContain('已保存')
-    expect((radios[0].element as HTMLInputElement).checked).toBe(true)
+    expect((resolutionRadios[0].element as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('管理员配置远程运行时后可在设置面板切换运行位置并提示下次启动重建', async () => {
+    vi.mocked(api.getBrowserPreferences).mockResolvedValue({
+      resolution: '1600x900',
+      options: ['auto', '1280x720', '1600x900', '1920x1080'],
+      default_resolution: '1600x900',
+      runtime_location: 'local',
+      runtime_options: ['local', 'remote'],
+      default_runtime_location: 'local',
+      remote_configured: true,
+      remote_unavailable_reason: '',
+    })
+    vi.mocked(api.saveBrowserPreferences).mockImplementation(async updates => ({
+      resolution: updates.resolution ?? '1600x900',
+      options: ['auto', '1280x720', '1600x900', '1920x1080'],
+      default_resolution: '1600x900',
+      runtime_location: updates.runtime_location ?? 'local',
+      runtime_options: ['local', 'remote'],
+      default_runtime_location: 'local',
+      remote_configured: true,
+      remote_unavailable_reason: '',
+    }))
+    const wrapper = await mountView()
+    await wrapper.find('button[aria-label="远程浏览器设置"]').trigger('click')
+    const dialog = wrapper.find('[role="dialog"][aria-label="远程浏览器设置"]')
+    const locationRadios = dialog.findAll('input[name="workspace-browser-runtime-location"]')
+    expect(locationRadios[1].attributes('disabled')).toBeUndefined()
+    expect(dialog.text()).toContain('远程')
+
+    await locationRadios[1].setValue(true)
+    await flushPromises()
+    expect(api.saveBrowserPreferences).toHaveBeenCalledWith({ runtime_location: 'remote' })
+    expect(dialog.text()).toContain('已保存')
+    expect(dialog.text()).toContain('按新运行位置重建')
+    expect((locationRadios[1].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('远程浏览器后端不可用时默认回退网页终端并展示远程浏览器原因', async () => {

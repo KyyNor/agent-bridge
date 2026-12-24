@@ -47,6 +47,16 @@ function runtimeConfig(): DshRuntimeConfig {
     browser_gpu_mode: 'nvidia',
     browser_gpu_device: '0',
     browser_gpu_method: 'cdi',
+    browser_remote_ssh_target: 'root@remote.example',
+    browser_remote_ssh_port: 2222,
+    browser_remote_ssh_key_path_set: true,
+    browser_remote_data_root: '/var/lib/ab-remote',
+    browser_remote_home_root: '/mnt/nfs/home',
+    browser_remote_port_pool: '58900-58949',
+    browser_remote_cpus: 6,
+    browser_remote_memory_mb: 10240,
+    browser_remote_internal_base_url: 'http://10.0.0.1:8765',
+    browser_remote_configured: true,
     model_sync_enabled: true,
     model_sync_interval_minutes: 15,
     model_sync_api_key_set: true,
@@ -74,6 +84,16 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
   assert.equal(form.browser_gpu_mode, 'nvidia')
   assert.equal(form.browser_gpu_device, '0')
   assert.equal(form.browser_gpu_method, 'cdi')
+  assert.equal(form.browser_remote_ssh_target, 'root@remote.example')
+  assert.equal(form.browser_remote_ssh_port, 2222)
+  assert.equal(form.browser_remote_ssh_key_path, '')
+  assert.equal(form.clear_browser_remote_ssh_key_path, false)
+  assert.equal(form.browser_remote_data_root, '/var/lib/ab-remote')
+  assert.equal(form.browser_remote_home_root, '/mnt/nfs/home')
+  assert.equal(form.browser_remote_port_pool, '58900-58949')
+  assert.equal(form.browser_remote_cpus, 6)
+  assert.equal(form.browser_remote_memory_mb, 10240)
+  assert.equal(form.browser_remote_internal_base_url, 'http://10.0.0.1:8765')
   assert.equal(form.model_sync_enabled, true)
   assert.equal(form.model_sync_interval_minutes, 15)
   assert.deepEqual(workspaceRuntimeFormFromConfig(), {
@@ -98,6 +118,16 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
     browser_gpu_mode: 'auto',
     browser_gpu_device: '',
     browser_gpu_method: 'auto',
+    browser_remote_ssh_target: '',
+    browser_remote_ssh_port: 22,
+    browser_remote_ssh_key_path: '',
+    clear_browser_remote_ssh_key_path: false,
+    browser_remote_data_root: '/var/lib/agent-bridge/browser',
+    browser_remote_home_root: '',
+    browser_remote_port_pool: '58900-58949',
+    browser_remote_cpus: 4,
+    browser_remote_memory_mb: 8192,
+    browser_remote_internal_base_url: '',
     model_sync_enabled: false,
     model_sync_interval_minutes: 10,
     models: [],
