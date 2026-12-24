@@ -1658,6 +1658,47 @@ export interface WorkspaceBrowserSession {
   idle_minutes: number | null
 }
 
+export interface WorkspaceBrowserGpuPlan {
+  mode: string
+  method: string
+  device: string
+  effective: string
+  effective_method: string
+  effective_device: string
+  hardware: boolean
+  reason: string
+}
+
+export interface WorkspaceBrowserGpuRuntime {
+  effective: string
+  effective_method: string
+  effective_device: string
+  fallback: boolean
+  reason: string
+}
+
+export interface WorkspaceBrowserGpuStatus {
+  plan: WorkspaceBrowserGpuPlan
+  runtime: WorkspaceBrowserGpuRuntime | null
+}
+
+export interface WorkspaceBrowserStatus {
+  user_id: string
+  status: string
+  agent: string | null
+  scope: string | null
+  profile_key: string | null
+  linux_user: string
+  started_at: string | null
+  last_access_at: string | null
+  idle_minutes: number | null
+  browser_url: string
+  available: boolean
+  enabled: boolean
+  unavailable_reason: string
+  gpu: WorkspaceBrowserGpuStatus
+}
+
 export interface WorkspaceRuntimeStopResult {
   agent: WorkspaceAgent
   user_id: string

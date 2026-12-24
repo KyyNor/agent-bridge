@@ -240,12 +240,13 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
     @router.get("/api/v1/agent-workspace/browser/status")
     def browser_status(current_actor: str = Depends(actor)) -> dict:
         browser = service.browser
-        availability = browser.availability()
+        availability = browser.availability(user_id=current_actor)
         return {
             **browser.status(current_actor),
             "available": bool(availability.get("available")),
             "enabled": bool(availability.get("enabled", True)),
             "unavailable_reason": str(availability.get("reason") or ""),
+            "gpu": availability.get("gpu"),
         }
 
     @router.post("/api/v1/agent-workspace/browser/stop")

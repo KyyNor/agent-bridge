@@ -6,7 +6,10 @@
 
 安全边界：GPU 只通过 ``--gpus``（nvidia-container-toolkit 运行时）或
 ``--device nvidia.com/gpu=...``（CDI）以及 ``--device /dev/dri...``（VAAPI）
-传入，不添加 ``--privileged``、不挂载宿主驱动库或容器运行时 socket。无法确认
+传入，不添加 ``--privileged``、不挂载容器运行时 socket，也不额外添加宿主驱动库
+bind mount；``--gpus``/CDI 由 NVIDIA 容器运行时按自身机制注入所需驱动库与设备
+节点，这是该透传方式的固有行为。NVIDIA 只申请 ``video,utility`` 能力（NVENC /
+视频编解码与基础工具），不申请 ``compute``/``display``/``graphics``。无法确认
 设备/运行时可用时返回 CPU 计划，由调用方保持现有软件编码行为。
 """
 
@@ -15,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -45,6 +49,9 @@ DEFAULT_BROWSER_GPU_METHOD = BROWSER_GPU_METHOD_AUTO
 
 BROWSER_VAAPI_DEVICE_ROOT = "/dev/dri"
 NVIDIA_CDI_DEVICE_PREFIX = "nvidia.com/gpu"
+# NVENC / 视频编解码与基础驱动工具所需的最小 NVIDIA 驱动能力集合：
+# 不申请 compute/display/graphics，减少容器内可见的驱动能力面。
+NVIDIA_DRIVER_CAPABILITIES = "video,utility"
 _NVIDIA_RUNTIME_NAME = "nvidia"
 _CDI_SPEC_DIRS = (
     Path("/etc/cdi"),
@@ -55,10 +62,10 @@ _CDI_SPEC_MAX_BYTES = 1_000_000
 _NVIDIA_DEVICE_GLOB = "nvidia[0-9]*"
 _VAAPI_RENDER_GLOB = "renderD*"
 
-# 设备选择器只允许 GPU 索引/UUID 组合或 /dev/dri 下的渲染节点路径；
-# 写入路径还会按模式严格校验，这里在规划前再做一次防御性过滤。
+# 设备选择器只允许 GPU 索引/UUID 组合；VAAPI 仅允许 /dev/dri 或其下的
+# renderD* 渲染节点（_vaapi_render_devices 也只探测该集合）。
 _GPU_SELECTOR_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)*$")
-_VAAPI_DEVICE_RE = re.compile(r"^/dev/dri(?:/[A-Za-z0-9_.-]+)?$")
+_VAAPI_DEVICE_RE = re.compile(r"^/dev/dri(?:/renderD[0-9]+)?$")
 
 
 def normalize_gpu_mode_input(value: Any) -> str:
@@ -84,13 +91,11 @@ def is_valid_gpu_selector(value: str) -> bool:
 
 
 def is_valid_vaapi_device(value: str) -> bool:
-    """校验 VAAPI 设备路径（仅允许 /dev/dri 或其下单个节点）。"""
+    """校验 VAAPI 设备路径（仅允许 ``/dev/dri`` 或其下 ``renderD<n>`` 渲染节点）。"""
     path = str(value or "").strip()
     if not path or len(path) > 256 or ".." in path or "//" in path:
         return False
-    if not _VAAPI_DEVICE_RE.fullmatch(path):
-        return False
-    return all(part not in {".", ".."} for part in path.split("/"))
+    return bool(_VAAPI_DEVICE_RE.fullmatch(path))
 
 
 def empty_gpu_capabilities() -> dict[str, Any]:
@@ -138,24 +143,61 @@ def _docker_nvidia_runtime_present(runtime_cli: str) -> bool:
     return _NVIDIA_RUNTIME_NAME in output.lower()
 
 
+def _cdi_spec_declares_nvidia_gpu(data: Any) -> bool:
+    """结构化判断 CDI 规格是否声明 NVIDIA GPU 设备。
+
+    标准 CDI 规格（``nvidia-ctk cdi generate``）使用 ``kind: nvidia.com/gpu``
+    并在 ``devices`` 中列出设备条目；同时兼容 ``devices[].name`` 直接等于
+    ``nvidia.com/gpu`` 的写法。仅注释/字符串提及不算有效声明。
+    """
+    if not isinstance(data, dict):
+        return False
+    devices = data.get("devices")
+    if not isinstance(devices, list) or not devices:
+        return False
+    named_devices = [
+        str(item.get("name") or "").strip()
+        for item in devices
+        if isinstance(item, dict)
+    ]
+    if any(name == NVIDIA_CDI_DEVICE_PREFIX for name in named_devices):
+        return True
+    kind = str(data.get("kind") or "").strip()
+    if kind != NVIDIA_CDI_DEVICE_PREFIX:
+        return False
+    return any(named_devices)
+
+
+def _load_cdi_spec(path: Path, text: str) -> Any:
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        return json.loads(text)
+    import yaml
+
+    return yaml.safe_load(text)
+
+
 def _nvidia_cdi_present() -> bool:
-    """检查常见 CDI 规格目录是否存在声明 ``nvidia.com/gpu`` 的 YAML/JSON。"""
+    """检查常见 CDI 规格目录是否存在声明 NVIDIA GPU 设备的 YAML/JSON。"""
     for directory in _CDI_SPEC_DIRS:
         try:
             if not directory.is_dir():
                 continue
-            candidates = sorted(directory.glob("*.yaml")) + sorted(directory.glob("*.json"))
+            candidates = sorted(directory.glob("*.yaml"))
+            for suffix in ("*.yml", "*.json"):
+                candidates.extend(sorted(directory.glob(suffix)))
         except OSError:
             continue
         for path in candidates:
             try:
                 info = path.stat()
-                if info.st_size > _CDI_SPEC_MAX_BYTES:
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _CDI_SPEC_MAX_BYTES:
                     continue
                 text = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+                data = _load_cdi_spec(path, text)
+            except Exception:
                 continue
-            if NVIDIA_CDI_DEVICE_PREFIX in text:
+            if _cdi_spec_declares_nvidia_gpu(data):
                 return True
     return False
 
@@ -174,22 +216,44 @@ def _vaapi_render_devices() -> list[str]:
         return []
 
 
-def probe_browser_gpu_host(runtime_cli: str, runtime_kind: str) -> dict[str, Any]:
+def gpu_probe_scope(mode: Any) -> tuple[bool, bool]:
+    """按模式返回 ``(need_nvidia, need_vaapi)``，避免无关宿主探测。
+
+    ``off`` 不探测；``vaapi`` 只查 ``/dev/dri/renderD*``；``auto``/``nvidia``
+    只查 NVIDIA 设备与运行时/CDI（自动模式不启用 VAAPI）。
+    """
+    normalized = normalize_gpu_mode_input(mode)
+    if normalized == BROWSER_GPU_MODE_OFF:
+        return False, False
+    if normalized == BROWSER_GPU_MODE_VAAPI:
+        return False, True
+    return True, False
+
+
+def probe_browser_gpu_host(
+    runtime_cli: str,
+    runtime_kind: str,
+    *,
+    need_nvidia: bool = True,
+    need_vaapi: bool = True,
+) -> dict[str, Any]:
     """探测 Agent Bridge 宿主上的 GPU 与容器运行时能力（结果由调用方缓存）。
 
     NVIDIA 要求同时存在驱动设备节点与可用的容器运行时（Docker 的
     ``nvidia`` 运行时或 CDI 规格）；缺少任一项时不会生成 GPU 参数。
     """
-    nvidia_devices = _nvidia_devices_present()
+    nvidia_devices = bool(need_nvidia and _nvidia_devices_present())
     nvidia_runtime = False
-    if nvidia_devices and runtime_kind != "podman":
-        nvidia_runtime = _docker_nvidia_runtime_present(runtime_cli)
-    nvidia_cdi = bool(nvidia_devices and _nvidia_cdi_present())
+    nvidia_cdi = False
+    if nvidia_devices:
+        if runtime_kind != "podman":
+            nvidia_runtime = _docker_nvidia_runtime_present(runtime_cli)
+        nvidia_cdi = _nvidia_cdi_present()
     return {
         "nvidia_devices": nvidia_devices,
         "nvidia_runtime": nvidia_runtime,
         "nvidia_cdi": nvidia_cdi,
-        "vaapi_devices": _vaapi_render_devices(),
+        "vaapi_devices": _vaapi_render_devices() if need_vaapi else [],
     }
 
 
@@ -278,7 +342,7 @@ def _nvidia_plan(
         "run_args": run_args,
         "env": [
             ("NVIDIA_VISIBLE_DEVICES", selector),
-            ("NVIDIA_DRIVER_CAPABILITIES", "all"),
+            ("NVIDIA_DRIVER_CAPABILITIES", NVIDIA_DRIVER_CAPABILITIES),
         ],
         "reason": "",
     }
@@ -360,11 +424,18 @@ def plan_browser_gpu(
 
     selector = normalized_device or "all"
     if not is_valid_gpu_selector(selector):
+        if is_valid_vaapi_device(normalized_device):
+            if normalized_mode == BROWSER_GPU_MODE_AUTO:
+                reason = "auto 模式只接受 NVIDIA GPU 选择器；VAAPI 请显式选择 vaapi 模式"
+            else:
+                reason = "NVIDIA 模式 GPU 设备必须是 all 或 GPU 索引/UUID 列表（VAAPI 路径请选择 vaapi 模式）"
+        else:
+            reason = "NVIDIA GPU 设备选择器不合法"
         return _cpu_plan(
             normalized_mode,
             normalized_method,
             normalized_device,
-            "NVIDIA GPU 设备选择器不合法",
+            reason,
         )
 
     if not caps.get("nvidia_devices"):
@@ -429,4 +500,21 @@ def gpu_plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "effective_device": str(plan.get("device") or ""),
         "hardware": bool(plan.get("hardware")),
         "reason": str(plan.get("reason") or ""),
+    }
+
+
+def gpu_plan_without_probe(config: dict[str, Any], *, reason: str) -> dict[str, Any]:
+    """未执行宿主探测（例如远程浏览器已关闭）时的只读 CPU 计划摘要。"""
+    requested = gpu_requested_fields(config)
+    return {
+        "requested_mode": requested["mode"],
+        "requested_method": requested["method"],
+        "requested_device": requested["device"],
+        "effective": "cpu",
+        "hardware": False,
+        "method": "",
+        "device": "",
+        "run_args": [],
+        "env": [],
+        "reason": str(reason or "未执行 GPU 探测"),
     }

@@ -139,6 +139,7 @@ import type {
   WorkspaceAgentDescriptor,
   WorkspaceRuntimeStopResult,
   WorkspaceBrowserSession,
+  WorkspaceBrowserStatus,
 } from './types'
 import { reportAuthenticationRequired } from '../lib/accessFeedback'
 import { scriptResetPath } from '../lib/scriptManagement.ts'
@@ -574,6 +575,8 @@ export const api = {
       scope,
       profile_key: profileKey || null,
     }),
+  getBrowserStatus: () =>
+    get<WorkspaceBrowserStatus>('/agent-workspace/browser/status'),
   browseTerminalDirectories: (agent: WorkspaceAgent, path?: string) =>
     get<TerminalDirectoryListing>(`/agent-workspace/terminal/${agent}/directories${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   startTerminal: (agent: WorkspaceAgent, directory: string, profileKey: string | null) =>

@@ -42,7 +42,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         """
         terminals = getattr(service, "workspace_terminals", None)
         browser = getattr(service, "browser", None)
-        availability = browser.availability() if browser is not None else {
+        availability = browser.availability(user_id=current_actor) if browser is not None else {
             "available": False,
             "reason": "远程浏览器服务未装配",
         }

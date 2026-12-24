@@ -1,12 +1,63 @@
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { LoadingState } from '@/components/ui/feedback'
 import SettingsCard from '@/components/settings/SettingsCard.vue'
 import SettingsField from '@/components/settings/SettingsField.vue'
+import { api } from '@/api/client'
+import type { WorkspaceBrowserStatus } from '@/api/types'
+import {
+  browserGpuDevicePlaceholder,
+  browserGpuPlanText,
+  browserGpuRuntimeText,
+  normalizeBrowserGpuDevice,
+} from '@/lib/workspaceGpu'
 import { useWorkspaceRuntimeContext } from './workspaceRuntimeContext'
 
 const ctx = useWorkspaceRuntimeContext()
+const browserStatus = ref<WorkspaceBrowserStatus | null>(null)
+const browserStatusLoading = ref(false)
+const browserStatusError = ref('')
+
+const gpuDevicePlaceholder = computed(() =>
+  browserGpuDevicePlaceholder(ctx.state.form.browser_gpu_mode),
+)
+const gpuMethodDisabled = computed(
+  () => ctx.state.form.browser_gpu_mode === 'off' || ctx.state.form.browser_gpu_mode === 'vaapi',
+)
+const gpuDeviceDisabled = computed(() => ctx.state.form.browser_gpu_mode === 'off')
+
+// 切换 GPU 模式时丢弃不兼容的旧设备值（例如 NVIDIA 设备切到 VAAPI/auto/off）。
+watch(
+  () => ctx.state.form.browser_gpu_mode,
+  mode => {
+    const normalized = normalizeBrowserGpuDevice(mode, ctx.state.form.browser_gpu_device)
+    if (normalized !== ctx.state.form.browser_gpu_device) {
+      ctx.state.form.browser_gpu_device = normalized
+    }
+  },
+)
+
+async function refreshBrowserStatus() {
+  browserStatusLoading.value = true
+  browserStatusError.value = ''
+  try {
+    browserStatus.value = await api.getBrowserStatus()
+  } catch (error: any) {
+    browserStatusError.value = error?.message || '无法获取远程浏览器运行状态'
+  } finally {
+    browserStatusLoading.value = false
+  }
+}
+
+watch(
+  () => ctx.state.runtimeConfig,
+  config => {
+    if (config) void refreshBrowserStatus()
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -109,7 +160,7 @@ const ctx = useWorkspaceRuntimeContext()
         <SettingsField
           label="GPU 硬件编码"
           for-id="workspace-browser-gpu-mode"
-          hint="auto 仅在检测到 NVIDIA 设备与 nvidia-container-toolkit 运行时或 CDI 规格时启用 NVENC；VAAPI 需显式选择（当前镜像 Mesa 25.0.7 在部分 AMD 核显有已知缺陷）。设备或运行时不可用、容器启动失败时自动回退 CPU 编码。"
+          hint="auto 仅在检测到 NVIDIA 设备与 nvidia-container-toolkit 运行时或 CDI 规格时启用 NVENC，设备只接受 NVIDIA 选择器；off 不使用设备；VAAPI 需显式选择（当前镜像 Mesa 25.0.7 在部分 AMD 核显有已知缺陷）。设备或运行时不可用、容器启动失败或启动后未就绪时自动回退 CPU 编码。"
         >
           <select
             id="workspace-browser-gpu-mode"
@@ -126,12 +177,13 @@ const ctx = useWorkspaceRuntimeContext()
         <SettingsField
           label="GPU 透传方式"
           for-id="workspace-browser-gpu-method"
-          hint="仅 NVIDIA 模式生效：auto 在 Docker 优先 --gpus，Podman 使用 CDI；不会添加 --privileged 或挂载容器运行时 socket。"
+          hint="仅 NVIDIA 模式生效：auto 在 Docker 优先 --gpus，Podman 使用 CDI；NVIDIA 能力收敛为 video,utility，不会添加 --privileged 或挂载容器运行时 socket。"
         >
           <select
             id="workspace-browser-gpu-method"
             v-model="ctx.state.form.browser_gpu_method"
-            class="h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm"
+            :disabled="gpuMethodDisabled"
+            class="h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm disabled:opacity-60"
           >
             <option value="auto">自动（Docker --gpus / Podman CDI）</option>
             <option value="gpus">NVIDIA 运行时（--gpus）</option>
@@ -143,15 +195,36 @@ const ctx = useWorkspaceRuntimeContext()
       <SettingsField
         label="GPU 设备"
         for-id="workspace-browser-gpu-device"
-        hint="留空表示全部设备（NVIDIA: all；VAAPI: /dev/dri）。NVIDIA 可填 0、0,1 或 all；VAAPI 可填 /dev/dri 或 /dev/dri/renderD128 等渲染节点路径。"
+        hint="auto/nvidia：留空表示 all，可填 0、0,1 或 all；vaapi：留空表示 /dev/dri，也可填 /dev/dri/renderD128 等 renderD* 渲染节点；off 需留空。切换模式会自动清空不兼容的设备值。"
       >
         <Input
           id="workspace-browser-gpu-device"
           v-model="ctx.state.form.browser_gpu_device"
-          placeholder="留空 = 全部设备"
-          class="font-mono text-xs sm:max-w-md"
+          :disabled="gpuDeviceDisabled"
+          :placeholder="gpuDevicePlaceholder"
+          class="font-mono text-xs disabled:opacity-60 sm:max-w-md"
         />
       </SettingsField>
+
+      <div class="rounded-md border border-border bg-muted/30 p-3 text-xs leading-relaxed">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-medium text-foreground">GPU 生效状态</span>
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="browserStatusLoading"
+            @click="refreshBrowserStatus"
+          >
+            {{ browserStatusLoading ? '刷新中…' : '刷新状态' }}
+          </Button>
+        </div>
+        <p v-if="browserStatusError" role="alert" class="text-destructive">{{ browserStatusError }}</p>
+        <template v-else-if="browserStatus">
+          <p class="text-muted-foreground">{{ browserGpuPlanText(browserStatus.gpu.plan) }}</p>
+          <p class="text-muted-foreground">{{ browserGpuRuntimeText(browserStatus.gpu.runtime) }}</p>
+        </template>
+        <p v-else class="text-muted-foreground">加载 GPU 状态…</p>
+      </div>
 
       <p class="text-xs leading-relaxed text-muted-foreground">
         GPU 模式只透传设备/NVIDIA 运行时并保留现有 CRF、帧率、分辨率与编码器菜单；Selkies 在 H.264 下自动使用硬件编码，切到 JPEG 仍走软件编码。同机运行大模型推理时建议优先使用核显 VAAPI 或第二块 GPU；同卡 NVENC 需按每会话约 0.5 GB 预留显存并关注并发会话上限与功耗/温度。

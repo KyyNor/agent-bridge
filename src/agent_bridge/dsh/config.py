@@ -265,23 +265,49 @@ def normalize_browser_gpu_method(value: Any) -> str:
     return method
 
 
+def browser_gpu_device_compatible(value: Any, *, mode: str) -> bool:
+    """判断已保存的 GPU 设备值是否与目标模式兼容（模式切换时用于丢弃旧值）。"""
+    device = str(value or "").strip()
+    if not device:
+        return True
+    if mode == "vaapi":
+        return is_valid_vaapi_device(device)
+    if mode in {"auto", "nvidia"}:
+        return is_valid_gpu_selector(device)
+    return False
+
+
 def normalize_browser_gpu_device(value: Any, *, mode: str) -> str:
-    """按 GPU 模式校验设备选择器：NVIDIA 选择器或 /dev/dri 渲染节点路径。"""
+    """按 GPU 模式校验设备值。
+
+    - ``off``：不接受设备（应留空）；
+    - ``vaapi``：``/dev/dri`` 或 ``/dev/dri/renderD<n>`` 渲染节点；
+    - ``nvidia``：``all`` 或 GPU 索引/UUID 列表；
+    - ``auto``：只接受 NVIDIA 选择器（自动模式仅启用 NVENC，VAAPI 需显式选择）。
+    """
     device = str(value or "").strip()
     if not device:
         return ""
     if len(device) > 256 or any(ord(ch) < 32 or ch.isspace() for ch in device):
         raise ValidationError("远程浏览器 GPU 设备格式不合法")
+    if mode == "off":
+        raise ValidationError("关闭 GPU 模式时不能配置 GPU 设备，请留空")
     if mode == "vaapi":
         if not is_valid_vaapi_device(device):
-            raise ValidationError("VAAPI 模式 GPU 设备必须是 /dev/dri 或其下的渲染节点路径")
+            raise ValidationError("VAAPI 模式 GPU 设备必须是 /dev/dri 或 /dev/dri/renderD<n> 渲染节点路径")
         return device
     if mode == "nvidia":
         if not is_valid_gpu_selector(device):
-            raise ValidationError("NVIDIA 模式 GPU 设备必须是 all 或 GPU 索引/UUID 列表")
+            raise ValidationError(
+                "NVIDIA 模式 GPU 设备必须是 all 或 GPU 索引/UUID 列表（VAAPI 路径请选择 vaapi 模式）"
+            )
         return device
-    if is_valid_vaapi_device(device) or is_valid_gpu_selector(device):
+    if is_valid_gpu_selector(device):
         return device
+    if is_valid_vaapi_device(device):
+        raise ValidationError(
+            "auto 模式 GPU 设备只接受 NVIDIA 选择器（all 或 GPU 索引/UUID 列表）；VAAPI 请选择 vaapi 模式"
+        )
     raise ValidationError("远程浏览器 GPU 设备格式不合法")
 
 
@@ -718,11 +744,25 @@ class DshConfigService:
                 current["browser_gpu_method"]
                 if browser_gpu_method is None else browser_gpu_method
             )
-            resolved_browser_gpu_device = normalize_browser_gpu_device(
-                current["browser_gpu_device"]
-                if browser_gpu_device is None else browser_gpu_device,
-                mode=resolved_browser_gpu_mode,
-            )
+            if browser_gpu_device is None:
+                # 旧客户端/模式切换未显式提交设备时保留兼容值；旧设备与当前模式
+                # 不兼容（例如 nvidia -> vaapi 或 auto）则自动清空，避免保存失败或
+                # 把 VAAPI 路径误当作 NVIDIA 选择器静默回退 CPU。
+                legacy_device = str(current["browser_gpu_device"] or "").strip()
+                if legacy_device and not browser_gpu_device_compatible(
+                    legacy_device, mode=resolved_browser_gpu_mode
+                ):
+                    logger.info(
+                        "远程浏览器 GPU 设备与当前模式不兼容，已自动清空 mode=%s",
+                        resolved_browser_gpu_mode,
+                    )
+                    legacy_device = ""
+                resolved_browser_gpu_device = legacy_device
+            else:
+                resolved_browser_gpu_device = normalize_browser_gpu_device(
+                    browser_gpu_device,
+                    mode=resolved_browser_gpu_mode,
+                )
             resolved_sync_enabled = (
                 bool(current.get("model_sync_enabled")) if model_sync_enabled is None
                 else bool(model_sync_enabled)

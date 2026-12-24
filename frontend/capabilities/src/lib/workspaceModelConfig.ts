@@ -7,6 +7,7 @@ import type {
   WorkspaceModelFetchRequest,
   WorkspaceModelFetchResult,
 } from '../api/types'
+import { normalizeBrowserGpuDevice } from './workspaceGpu'
 
 export function modelConfigFor(id: string, configs: ReadonlyMap<string, WorkspaceModelConfig>): WorkspaceModelConfig {
   const key = id.trim()
@@ -20,6 +21,7 @@ function isTokenLimit(value: number) {
 /** 回显已保存的运行配置到编辑表单；模型配置做浅拷贝避免直接修改接口响应对象。 */
 export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
   const models = (config?.model_configs ?? []).map(model => ({ ...model }))
+  const gpuMode = config?.browser_gpu_mode ?? 'auto'
   return {
     web_command: config?.web_command ?? '',
     pi_web_command: config?.pi_web_command ?? '',
@@ -39,8 +41,8 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
     browser_memory_mb: config?.browser_memory_mb ?? 2048,
     browser_cpus: config?.browser_cpus ?? 2,
     browser_internal_base_url: config?.browser_internal_base_url ?? '',
-    browser_gpu_mode: config?.browser_gpu_mode ?? 'auto',
-    browser_gpu_device: config?.browser_gpu_device ?? '',
+    browser_gpu_mode: gpuMode,
+    browser_gpu_device: normalizeBrowserGpuDevice(gpuMode, config?.browser_gpu_device ?? ''),
     browser_gpu_method: config?.browser_gpu_method ?? 'auto',
     model_sync_enabled: config?.model_sync_enabled ?? false,
     model_sync_interval_minutes: config?.model_sync_interval_minutes ?? 10,
