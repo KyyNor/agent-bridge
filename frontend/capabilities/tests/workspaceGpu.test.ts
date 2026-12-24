@@ -56,7 +56,7 @@ test('GPU 设备占位符与状态文案区分计划与运行态回退', () => {
   assert.match(cpuPlan, /CPU 编码/)
   assert.match(cpuPlan, /未检测到 NVIDIA 设备/)
 
-  assert.equal(browserGpuRuntimeText(null), '最新运行实例：暂无记录')
+  assert.equal(browserGpuRuntimeText(null), '当前账号最新运行实例：暂无记录')
   const runtime = browserGpuRuntimeText({
     effective: 'cpu',
     effective_method: '',
@@ -64,6 +64,7 @@ test('GPU 设备占位符与状态文案区分计划与运行态回退', () => {
     fallback: true,
     reason: 'GPU 容器启动后未就绪',
   })
+  assert.match(runtime, /当前账号最新运行实例/)
   assert.match(runtime, /CPU 编码/)
   assert.match(runtime, /已回退 CPU/)
   assert.match(runtime, /未就绪/)

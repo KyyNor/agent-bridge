@@ -30,6 +30,12 @@ def _env_dict(plan: dict) -> dict[str, str]:
     return dict(plan["env"])
 
 
+def test_nvidia_driver_capabilities_keep_compute_for_nvenc_cuda_driver() -> None:
+    # NVENC 的 GStreamer/FFmpeg 编码器初始化通常需要 CUDA 驱动 libcuda.so（compute 能力），
+    # 因此保留 compute，同时排除 display/graphics/ngx。
+    assert gpu.NVIDIA_DRIVER_CAPABILITIES == "compute,video,utility"
+
+
 def test_plan_off_and_auto_without_ready_gpu_fall_back_to_cpu() -> None:
     off = plan_browser_gpu(mode="off", runtime_kind="docker", capabilities=_caps())
     assert off["effective"] == "cpu"
@@ -66,7 +72,7 @@ def test_plan_nvidia_auto_uses_docker_gpus_and_selector() -> None:
     assert plan["run_args"] == ["--gpus", "all"]
     assert _env_dict(plan) == {
         "NVIDIA_VISIBLE_DEVICES": "all",
-        "NVIDIA_DRIVER_CAPABILITIES": "video,utility",
+        "NVIDIA_DRIVER_CAPABILITIES": "compute,video,utility",
     }
     assert plan["reason"] == ""
 
@@ -86,7 +92,7 @@ def test_plan_nvidia_cdi_for_podman_and_explicit_methods() -> None:
     assert podman["method"] == "cdi"
     assert podman["run_args"] == ["--device", "nvidia.com/gpu=0"]
     assert _env_dict(podman)["NVIDIA_VISIBLE_DEVICES"] == "0"
-    assert _env_dict(podman)["NVIDIA_DRIVER_CAPABILITIES"] == "video,utility"
+    assert _env_dict(podman)["NVIDIA_DRIVER_CAPABILITIES"] == "compute,video,utility"
 
     multi = plan_browser_gpu(
         mode="nvidia", device="0,1", method="cdi", runtime_kind="docker", capabilities=caps

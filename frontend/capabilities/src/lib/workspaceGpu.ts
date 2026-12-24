@@ -85,9 +85,9 @@ export function browserGpuPlanText(plan: WorkspaceBrowserGpuPlan): string {
 }
 
 export function browserGpuRuntimeText(runtime: WorkspaceBrowserGpuRuntime | null): string {
-  if (!runtime) return '最新运行实例：暂无记录'
+  if (!runtime) return '当前账号最新运行实例：暂无记录'
   const device = runtime.effective_device ? `，设备 ${runtime.effective_device}` : ''
   const fallback = runtime.fallback ? '（GPU 启动失败，已回退 CPU）' : ''
   const reason = runtime.reason ? `；原因：${runtime.reason}` : ''
-  return `最新运行实例：实际 ${effectiveLabel(runtime.effective)}${device}${fallback}${reason}`
+  return `当前账号最新运行实例：实际 ${effectiveLabel(runtime.effective)}${device}${fallback}${reason}`
 }

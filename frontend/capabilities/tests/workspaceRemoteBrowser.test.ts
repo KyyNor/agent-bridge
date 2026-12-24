@@ -73,6 +73,8 @@ test('系统管理页提供远程浏览器容器配置项', () => {
     /browserGpuPlanText/,
     /browserGpuRuntimeText/,
     /getBrowserStatus/,
+    /compute,video,utility/,
+    /当前账号/,
     /远程浏览器/,
   ]) {
     assert.match(config, pattern)

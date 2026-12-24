@@ -177,7 +177,7 @@ watch(
         <SettingsField
           label="GPU 透传方式"
           for-id="workspace-browser-gpu-method"
-          hint="仅 NVIDIA 模式生效：auto 在 Docker 优先 --gpus，Podman 使用 CDI；NVIDIA 能力收敛为 video,utility，不会添加 --privileged 或挂载容器运行时 socket。"
+          hint="仅 NVIDIA 模式生效：auto 在 Docker 优先 --gpus，Podman 使用 CDI；NVIDIA 能力为 compute,video,utility（保留 compute 以提供 NVENC 所需的 CUDA 驱动 libcuda.so，不申请 display/graphics/ngx），不会添加 --privileged 或挂载容器运行时 socket。"
         >
           <select
             id="workspace-browser-gpu-method"
@@ -208,7 +208,7 @@ watch(
 
       <div class="rounded-md border border-border bg-muted/30 p-3 text-xs leading-relaxed">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="font-medium text-foreground">GPU 生效状态</span>
+          <span class="font-medium text-foreground">GPU 生效状态（当前账号）</span>
           <Button
             variant="outline"
             size="sm"

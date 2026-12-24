@@ -253,19 +253,23 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   （CDI 规格按结构化 `kind`/`devices` 解析并覆盖 `*.yaml`/`*.yml`/`*.json`）；VAAPI 检查
   `/dev/dri/renderD*`；`auto` 不自动启用 VAAPI（当前镜像 Mesa 25.0.7 在 Radeon 860M 有
   已确认 VPE 缺陷，需升级 Mesa 或显式选择）。GPU 模式只追加设备/运行时参数与
-  `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES=video,utility`（或
+  `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`（保留
+  `compute` 以提供 NVENC 编码器初始化所需的 CUDA 驱动 `libcuda.so`，不申请
+  `display`/`graphics`/`ngx`；或
   `--device /dev/dri`），不添加 `--privileged`、不挂载容器运行时 socket，也不额外添加宿主
   驱动库 bind mount；`--gpus`/CDI 由 NVIDIA 容器运行时按自身机制注入所需驱动库与
   `/dev/nvidia*` 设备节点，这是该透传方式的固有行为。不设置 `SELKIES_ENCODER`，保留现有
   CRF/帧率/分辨率/编码器菜单等行为（Selkies 在 H.264 下自动使用硬件编码，切到 JPEG 仍走
   软件编码）。设备或运行时不可用时按现有 CPU 参数启动；GPU 参数下「启动容器 + 等待就绪」
   作为重试单元：`run` 抛错、容器启动后退出或就绪超时时均清理容器并以
-  `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次，状态记录
-  `gpu_effective`/`gpu_effective_method`/`gpu_effective_device`/`gpu_fallback`/`gpu_reason`，
+  `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次（失败尝试的引导票据立即撤销，重试签发新票据），
+  状态记录 `gpu_effective`/`gpu_effective_method`/`gpu_effective_device`/`gpu_fallback`/`gpu_reason`，
   回退后的 CPU 容器保持复用。GPU 请求配置纳入 `config_digest`（受管规则版本递增），
   `availability().gpu` 区分 `plan`（下次启动计划）与 `runtime`（指定用户最新持久化运行态：
-  实际生效模式、回退标记与原因），`/api/v1/agent-workspace/browser/status` 与管理页展示二者；
-  GPU 不可用不会使远程浏览器入口整体不可用。
+  实际生效模式、回退标记与原因；按当前登录身份读取，不跨用户显示），
+  `/api/v1/agent-workspace/browser/status` 与管理页展示二者（管理页运行态按当前管理员身份显示，
+  全量实例仍通过 `/api/v1/agent-workspace/browser/runtimes` 查看）；GPU 不可用不会使远程浏览器
+  入口整体不可用。
   需安装 `nvidia-container-toolkit`（Docker）或生成 NVIDIA CDI 规格（Podman），VAAPI 需
   透传 `/dev/dri` 渲染节点且宿主机渲染节点对容器运行用户（映射的 PUID/PGID 或附加渲染组）
   可访问、容器内驱动支持。实测参考（`docs/design/remote-browser-remote-runtime-and-gpu.html`）：

@@ -8,9 +8,11 @@
 ``--device nvidia.com/gpu=...``（CDI）以及 ``--device /dev/dri...``（VAAPI）
 传入，不添加 ``--privileged``、不挂载容器运行时 socket，也不额外添加宿主驱动库
 bind mount；``--gpus``/CDI 由 NVIDIA 容器运行时按自身机制注入所需驱动库与设备
-节点，这是该透传方式的固有行为。NVIDIA 只申请 ``video,utility`` 能力（NVENC /
-视频编解码与基础工具），不申请 ``compute``/``display``/``graphics``。无法确认
-设备/运行时可用时返回 CPU 计划，由调用方保持现有软件编码行为。
+节点，这是该透传方式的固有行为。NVIDIA 申请 ``compute,video,utility`` 能力：
+``video`` 提供 NVENC/NVDEC，``utility`` 提供驱动基础工具，``compute`` 提供
+``libcuda.so``/CUDA 驱动（GStreamer/FFmpeg 的 NVENC 编码器初始化通常依赖它），
+仍不申请 ``display``/``graphics``/``ngx``。无法确认设备/运行时可用时返回 CPU 计划，
+由调用方保持现有软件编码行为。
 """
 
 from __future__ import annotations
@@ -49,9 +51,10 @@ DEFAULT_BROWSER_GPU_METHOD = BROWSER_GPU_METHOD_AUTO
 
 BROWSER_VAAPI_DEVICE_ROOT = "/dev/dri"
 NVIDIA_CDI_DEVICE_PREFIX = "nvidia.com/gpu"
-# NVENC / 视频编解码与基础驱动工具所需的最小 NVIDIA 驱动能力集合：
-# 不申请 compute/display/graphics，减少容器内可见的驱动能力面。
-NVIDIA_DRIVER_CAPABILITIES = "video,utility"
+# NVENC / 视频编解码与基础驱动工具所需的 NVIDIA 驱动能力集合：
+# compute 提供 libcuda.so/CUDA 驱动，真实 GStreamer/FFmpeg NVENC 通常依赖它初始化；
+# 保留 video/utility，仍不申请 display/graphics/ngx，避免扩大驱动能力面。
+NVIDIA_DRIVER_CAPABILITIES = "compute,video,utility"
 _NVIDIA_RUNTIME_NAME = "nvidia"
 _CDI_SPEC_DIRS = (
     Path("/etc/cdi"),

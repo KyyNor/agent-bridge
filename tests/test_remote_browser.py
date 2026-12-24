@@ -3243,7 +3243,7 @@ def test_gpu_config_drives_container_args_state_and_rebuild(service, linux_home)
     args = docker.runs[0]["args"]
     assert args[args.index("--gpus") + 1] == "device=0"
     assert _env_value(args, "NVIDIA_VISIBLE_DEVICES") == "0"
-    assert _env_value(args, "NVIDIA_DRIVER_CAPABILITIES") == "video,utility"
+    assert _env_value(args, "NVIDIA_DRIVER_CAPABILITIES") == "compute,video,utility"
     assert "--privileged" not in args
     assert not any("docker.sock" in token for token in args)
     # 保留现有编码器/画质/帧率参数：GPU 模式不注入 SELKIES_ENCODER。
@@ -3462,6 +3462,56 @@ def test_gpu_container_exit_after_start_falls_back_to_cpu(
     assert "未就绪" in availability["gpu"]["runtime"]["reason"]
 
 
+@pytest.mark.parametrize("failure_mode", ["run-error", "exit-after-start"])
+def test_gpu_fallback_revokes_failed_attempt_bootstrap_ticket(
+    service, linux_home, monkeypatch, failure_mode
+) -> None:
+    from agent_bridge.agent_workspace import browser_service as browser_module
+
+    _configure(service, home=linux_home)
+    docker = GpuFakeDocker(
+        gpu_caps={"nvidia_devices": True, "nvidia_runtime": True},
+        fail_gpu_runs=1 if failure_mode == "run-error" else 0,
+        exit_gpu_runs=1 if failure_mode == "exit-after-start" else 0,
+    )
+    _install_fakes(service, home=linux_home, docker=docker)
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+    if failure_mode == "exit-after-start":
+        service.browser._probe_http = (
+            lambda port, state=None: bool(state and state.get("gpu_effective") == "cpu")
+        )
+        monkeypatch.setattr(browser_module.time, "sleep", lambda _seconds: None)
+
+    issued: list[str] = []
+    revoked: list[str] = []
+    original_issue = service.browser._tickets.issue
+    original_revoke = service.browser._tickets.revoke
+
+    def record_issue(*args, **kwargs):
+        token = original_issue(*args, **kwargs)
+        issued.append(token)
+        return token
+
+    def record_revoke(token: str) -> None:
+        revoked.append(token)
+        original_revoke(token)
+
+    monkeypatch.setattr(service.browser._tickets, "issue", record_issue)
+    monkeypatch.setattr(service.browser._tickets, "revoke", record_revoke)
+
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(issued) == 2
+    # 首轮失败尝试的引导票据显式撤销，不会留到 TTL 过期；重试签发并使用新票据。
+    assert issued[0] in revoked
+    assert issued[1] not in revoked
+    assert issued[0] != issued[1]
+    assert service.browser.consume_bootstrap_ticket(issued[0]) is None
+    assert service.browser.consume_bootstrap_ticket(issued[1]) is not None
+
+
 def test_gpu_readiness_timeout_falls_back_to_cpu(
     service, linux_home, monkeypatch
 ) -> None:
@@ -3549,13 +3599,45 @@ def test_gpu_off_and_disabled_browser_skip_host_probe(service, linux_home) -> No
     assert docker.gpu_probe_calls == []
 
 
-def test_browser_status_api_exposes_gpu_plan_and_runtime(browser_app) -> None:
-    app, service, docker, _home = browser_app
+def test_browser_status_api_exposes_gpu_plan_and_non_empty_runtime(browser_app) -> None:
+    app, service, _docker, home = browser_app
+    docker = GpuFakeDocker(
+        gpu_caps={"nvidia_devices": True, "nvidia_runtime": True},
+        fail_gpu_runs=1,
+    )
+    _install_fakes(service, home=home, docker=docker)
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+
     with TestClient(app) as client:
-        headers = {"X-Agent-Bridge-User": "user1"}
-        response = client.get("/api/v1/agent-workspace/browser/status", headers=headers)
+        service.browser.ensure_session(
+            "user1", user_name="用户一", agent="dsh", scope="personal",
+            profile_key=None, target_path="/agent-workspace/",
+        )
+        # 当前用户读取到自己最新实例的 GPU 回退运行态。
+        response = client.get(
+            "/api/v1/agent-workspace/browser/status",
+            headers={"X-Agent-Bridge-User": "user1"},
+        )
         assert response.status_code == 200, response.text
         body = response.json()
-        assert body["gpu"]["plan"]["mode"] == "auto"
-        assert body["gpu"]["plan"]["effective"] == "cpu"
-        assert body["gpu"]["runtime"] is None
+        assert body["gpu"]["plan"]["mode"] == "nvidia"
+        assert body["gpu"]["plan"]["effective"] == "nvidia"
+        assert body["gpu"]["plan"]["hardware"] is True
+        assert body["gpu"]["runtime"] == {
+            "effective": "cpu",
+            "effective_method": "",
+            "effective_device": "",
+            "fallback": True,
+            "reason": body["gpu"]["runtime"]["reason"],
+        }
+        assert "回退 CPU" in body["gpu"]["runtime"]["reason"]
+
+        # 状态按当前登录身份隔离：管理员/其他身份只看到自己的运行态，不串入 user1 的回退记录。
+        admin_response = client.get(
+            "/api/v1/agent-workspace/browser/status",
+            headers={"X-Agent-Bridge-User": "root"},
+        )
+        assert admin_response.status_code == 200, admin_response.text
+        admin_body = admin_response.json()
+        assert admin_body["gpu"]["plan"]["mode"] == "nvidia"
+        assert admin_body["gpu"]["runtime"] is None

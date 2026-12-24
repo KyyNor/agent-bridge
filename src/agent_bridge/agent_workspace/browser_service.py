@@ -1980,6 +1980,7 @@ class BrowserContainerService:
                 except BrowserContainerError as exc:
                     container_id = None
                     if not attempt_plan.get("hardware") or fallback_used:
+                        self._tickets.revoke(ticket)
                         raise
                     failure = sanitize_browser_text(str(exc), max_chars=240)
                     fallback_reason = f"GPU 容器启动失败，已回退 CPU 编码：{failure}"
@@ -1992,6 +1993,8 @@ class BrowserContainerService:
                         attempt_plan.get("device"),
                         failure,
                     )
+                    # 失败尝试的引导票据立即作废，不留在内存注册表等待 TTL。
+                    self._tickets.revoke(ticket)
                     self._discard_attempt_container(None, container_name)
                     attempt_plan = cpu_fallback_gpu_plan(attempt_plan, fallback_reason)
                     state.update(self._gpu_state_fields(attempt_plan, fallback=True))
@@ -2008,7 +2011,8 @@ class BrowserContainerService:
                 tail = self._docker.logs(container_id, lines=30) if hasattr(self._docker, "logs") else ""
                 detail = f"，日志尾部：{tail}" if tail else ""
                 if not attempt_plan.get("hardware") or fallback_used:
-                    # 最终失败交给外层清理当前容器与状态。
+                    # 最终失败交给外层清理当前容器与状态；未消费票据同时作废。
+                    self._tickets.revoke(ticket)
                     raise BackendUnavailable(
                         f"远程浏览器容器在 {BROWSER_STARTUP_TIMEOUT_SECONDS:.0f} 秒内未就绪{detail}"
                     )
@@ -2024,6 +2028,8 @@ class BrowserContainerService:
                     attempt_plan.get("device"),
                     tail_for_reason or "-",
                 )
+                # 未就绪 GPU 尝试的引导票据立即作废，回退重试再签发新票据。
+                self._tickets.revoke(ticket)
                 self._discard_attempt_container(container_id, container_name)
                 container_id = None
                 attempt_plan = cpu_fallback_gpu_plan(attempt_plan, fallback_reason)

@@ -471,9 +471,9 @@
       </div>
       <ul>
         <li><strong>按模式懒探测</strong>（结果按探测范围缓存 15 秒）：<code>off</code> 与远程浏览器关闭时不探测；<code>vaapi</code> 只检查 <code>/dev/dri/renderD*</code>；<code>auto</code>/<code>nvidia</code> 只检查 NVIDIA。NVIDIA 设备检查 <code>/dev/nvidiactl</code> 与 <code>/dev/nvidia[0-9]*</code>；Docker 端检查 <code>docker info --format '{{json .Runtimes}}'</code> 是否包含 <code>nvidia</code>；CDI 规格扫描 <code>/etc/cdi</code>、<code>/var/run/cdi</code>、<code>/run/cdi</code> 下的 <code>*.yaml</code>/<code>*.yml</code>/<code>*.json</code>，按结构化 <code>kind</code>/<code>devices</code> 判断 NVIDIA GPU 设备（仅注释提及不算有效）。</li>
-        <li><strong>NVIDIA 透传参数</strong>：<code>gpus</code> 方式生成 <code>--gpus all</code> 或 <code>--gpus device=0,1</code>；<code>cdi</code> 方式为每个选择器生成 <code>--device nvidia.com/gpu=&lt;id&gt;</code>。两种方式都设置 <code>NVIDIA_VISIBLE_DEVICES=&lt;选择器&gt;</code> 与 <code>NVIDIA_DRIVER_CAPABILITIES=video,utility</code>（NVENC/视频编解码与基础工具所需的最小能力集合，不申请 <code>compute</code>/<code>display</code>/<code>graphics</code>）。</li>
+        <li><strong>NVIDIA 透传参数</strong>：<code>gpus</code> 方式生成 <code>--gpus all</code> 或 <code>--gpus device=0,1</code>；<code>cdi</code> 方式为每个选择器生成 <code>--device nvidia.com/gpu=&lt;id&gt;</code>。两种方式都设置 <code>NVIDIA_VISIBLE_DEVICES=&lt;选择器&gt;</code> 与 <code>NVIDIA_DRIVER_CAPABILITIES=compute,video,utility</code>（<code>video</code> 提供 NVENC/NVDEC，<code>utility</code> 提供驱动基础工具，<code>compute</code> 提供 NVENC 编码器初始化所需的 CUDA 驱动 <code>libcuda.so</code>；不申请 <code>display</code>/<code>graphics</code>/<code>ngx</code>，避免扩大驱动能力面）。</li>
         <li><strong>VAAPI 透传参数</strong>：生成 <code>--device /dev/dri:/dev/dri</code> 或指定 <code>/dev/dri/renderD&lt;n&gt;</code> 同路径映射；校验与探测节点集合一致。只有显式配置 <code>vaapi</code> 才启用，<code>auto</code> 不自动启用 VAAPI，避免在 Mesa 25.0.7 的 Radeon VPE 缺陷上误开导致流中断。</li>
-        <li><strong>回退 CPU</strong>：设备或运行时缺失时直接按现有 CPU 参数启动，状态记录 <code>gpu_effective=cpu</code> 与原因；GPU 参数下「启动容器 + 等待就绪」作为同一重试单元：<code>run</code> 抛错、容器启动后退出或就绪探测超时时，清理未就绪容器后以不含 GPU 设备、带 <code>SELKIES_USE_CPU=true</code> 的纯 CPU 参数重试一次，状态记录 <code>gpu_fallback=true</code>。回退后的容器按同一请求配置复用，避免每次进入都重复失败尝试；回退重试使用新的一次性引导票据。</li>
+        <li><strong>回退 CPU</strong>：设备或运行时缺失时直接按现有 CPU 参数启动，状态记录 <code>gpu_effective=cpu</code> 与原因；GPU 参数下「启动容器 + 等待就绪」作为同一重试单元：<code>run</code> 抛错、容器启动后退出或就绪探测超时时，清理未就绪容器后以不含 GPU 设备、带 <code>SELKIES_USE_CPU=true</code> 的纯 CPU 参数重试一次，状态记录 <code>gpu_fallback=true</code>。失败尝试未消费的一次性引导票据立即撤销（不留到 TTL 过期），回退重试再签发新票据。回退后的容器按同一请求配置复用，避免每次进入都重复失败尝试。</li>
         <li><strong>运行时能力查询</strong>：探测与参数构造集中在 <code>agent_workspace/browser_gpu.py</code>；<code>DockerCliBrowserRuntime.gpu_capabilities(need_nvidia=..., need_vaapi=...)</code> 提供宿主探测结果，服务层只编排状态、启动与回退。</li>
       </ul>
 
@@ -683,7 +683,7 @@
             <tr>
               <td>容器权限</td>
               <td>无 <code>--privileged</code>、不挂 socket、<code>no-new-privileges</code>、独立 ICC=false 网络、回环端口</td>
-              <td>仅追加 <code>--gpus</code>/CDI/VAAPI <code>--device</code> 与 <code>NVIDIA_VISIBLE_DEVICES</code>/<code>NVIDIA_DRIVER_CAPABILITIES=video,utility</code>；不挂运行时 socket、不加特权、不额外 bind mount 驱动库；<code>--gpus</code>/CDI 由 NVIDIA 容器运行时按自身机制注入驱动库与 <code>/dev/nvidia*</code> 节点</td>
+              <td>仅追加 <code>--gpus</code>/CDI/VAAPI <code>--device</code> 与 <code>NVIDIA_VISIBLE_DEVICES</code>/<code>NVIDIA_DRIVER_CAPABILITIES=compute,video,utility</code>（保留 <code>compute</code> 提供 NVENC 所需 CUDA 驱动 <code>libcuda.so</code>）；不挂运行时 socket、不加特权、不额外 bind mount 驱动库；<code>--gpus</code>/CDI 由 NVIDIA 容器运行时按自身机制注入驱动库与 <code>/dev/nvidia*</code> 节点</td>
               <td>远端同样禁止 <code>--privileged</code>、socket 挂载与 host 网络；远端网络隔离与 ICC 能力需探测并在不可满足时明确降级/拒绝</td>
             </tr>
             <tr>
@@ -783,7 +783,7 @@
       <h3>已在本分支验证</h3>
       <ul>
         <li>GPU 配置校验、默认值、旧客户端省略字段保留与编辑令牌快照：后端 API 往返测试；覆盖 nvidia ↔ vaapi ↔ auto ↔ off 模式切换自动清空不兼容设备与显式不兼容设备 400 测试。</li>
-        <li>GPU 规划纯逻辑：<code>off</code>/<code>auto</code>/<code>nvidia</code>/<code>vaapi</code>、设备选择器、<code>--gpus</code>/<code>--device</code>/CDI 参数、<code>NVIDIA_DRIVER_CAPABILITIES=video,utility</code>、缺失设备/运行时回落、回退计划与按模式探测范围。</li>
+        <li>GPU 规划纯逻辑：<code>off</code>/<code>auto</code>/<code>nvidia</code>/<code>vaapi</code>、设备选择器、<code>--gpus</code>/<code>--device</code>/CDI 参数、<code>NVIDIA_DRIVER_CAPABILITIES=compute,video,utility</code>、缺失设备/运行时回落、回退计划与按模式探测范围。</li>
         <li>服务集成：GPU 参数进入 <code>docker run</code>、状态字段、CPU 默认参数不变、成功探测/GPU 消失触发重建、GPU <code>run</code> 抛错/容器启动后退出/就绪超时三种路径各回退 CPU 一次且后续复用、避免成功回退容器反复重建、<code>off</code>/浏览器关闭不探测宿主。</li>
         <li>探针与 CLI 适配：<code>DockerCliBrowserRuntime.gpu_capabilities()</code> 组合宿主探测；CDI 规格结构化解析覆盖 <code>*.yaml</code>/<code>*.yml</code>/<code>*.json</code> 且不误判注释；<code>availability().gpu</code> 区分 <code>plan</code>/<code>runtime</code>，<code>browser/status</code> 返回并展示最新回退状态。</li>
         <li>前端：配置表单/类型/保存载荷与脏检查覆盖新字段，模式切换清空不兼容设备，GPU 状态文案覆盖计划与运行态回退；<code>npm run check</code> 通过。</li>

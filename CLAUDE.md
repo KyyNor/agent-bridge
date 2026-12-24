@@ -589,17 +589,19 @@ GPU 硬件编码配置 `browser_gpu_mode`（默认 `auto`：仅在检测到 NVID
 或浏览器关闭不探测；CDI 规格按结构化 `kind`/`devices` 解析并覆盖 `*.yaml`/`*.yml`/`*.json`；
 `DockerCliBrowserRuntime.gpu_capabilities()` 提供宿主探测）。只允许 `--gpus`、
 `--device nvidia.com/gpu=...`、`--device /dev/dri...` 与 `NVIDIA_VISIBLE_DEVICES` /
-`NVIDIA_DRIVER_CAPABILITIES=video,utility`，禁止 `--privileged`、挂载运行时 socket 或额外
+`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`（保留 `compute` 以提供 NVENC 所需的
+CUDA 驱动 `libcuda.so`，不申请 `display`/`graphics`/`ngx`），禁止 `--privileged`、挂载运行时 socket 或额外
 驱动库 bind mount；`--gpus`/CDI 由 NVIDIA 容器运行时注入所需驱动库与 `/dev/nvidia*` 节点
 （固有行为）。`auto` 不自动启用 VAAPI（Mesa 25.0.7 Radeon VPE 缺陷）。不设置
 `SELKIES_ENCODER`，保留现有 CRF/帧率/分辨率/编码器菜单与 CPU 路径环境不变；设备/运行时
 不可用时按现有 CPU 参数启动；GPU 参数下「启动容器 + 等待就绪」为同一重试单元：`run` 抛错、
-容器启动后退出或就绪超时均清理容器后以 `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次，
+容器启动后退出或就绪超时均清理容器、撤销本次未消费的引导票据后以 `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次，
 状态记录 `gpu_effective`/`gpu_effective_method`/`gpu_effective_device`/`gpu_fallback`/
 `gpu_reason`；回退后的容器按同一请求配置复用，`_gpu_state_compatible` 在 GPU 出现/消失时
 触发重建但不重复失败重试。`availability().gpu` 区分 `plan`（下次启动计划）与 `runtime`
-（指定用户最新持久化运行态：实际生效、回退标记与原因），`/api/v1/agent-workspace/browser/status`
-与设置页展示二者；GPU 不可用不影响入口可用性；`BROWSER_MANAGED_CONFIG_REVISION` 递增使
+（指定用户最新持久化运行态：实际生效、回退标记与原因；路由按当前登录身份读取，不跨用户），
+`/api/v1/agent-workspace/browser/status` 与设置页展示二者（设置页明确标注为当前账号最新实例，
+全量实例仍走 `/api/v1/agent-workspace/browser/runtimes`）；GPU 不可用不影响入口可用性；`BROWSER_MANAGED_CONFIG_REVISION` 递增使
 存量容器重建一次。远程容器运行时（另一台机器运行容器）目前仅有设计文档
 `docs/design/remote-browser-remote-runtime-and-gpu.html`，尚未实现，需 owner 决策连接方式、
 home 同步与端口拓扑。
