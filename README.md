@@ -238,8 +238,46 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
 
 - 每个业务用户至多一个容器，按需启动、空闲回收（默认 30 分钟）、服务启动清理遗留
   受管容器、退出时回收；镜像、空闲时长、最大并发容器数（1–50，与本地端口池一致）、
-  内存/CPU 上限、开关与容器内访问地址都在「系统设置 › Agent 工作台 › 远程浏览器」
-  配置。
+  内存/CPU 上限、GPU 模式/设备/透传方式、开关与容器内访问地址都在「系统设置 › Agent
+  工作台 › 远程浏览器」配置。
+- **GPU 硬件编码（可选）**：`dsh_runtime_config` 新增 `browser_gpu_mode`（默认 `auto`：
+  仅在检测到 NVIDIA 设备与 `nvidia-container-toolkit` 运行时/CDI 规格时启用 NVENC；
+  `off` 仅 CPU 且不接受设备值；`nvidia` 显式 NVIDIA；`vaapi` 显式透传 `/dev/dri`）、
+  `browser_gpu_device` 与 `browser_gpu_method`（`auto`/`gpus`/`cdi`，auto 在 Docker 优先
+  `--gpus`、Podman 用 CDI `--device nvidia.com/gpu=...`）。设备字段按模式统一归属：
+  `auto`/`nvidia` 只接受 NVIDIA 选择器（`all`、`0`、`0,1` 等，留空为 `all`）；`vaapi` 只接受
+  `/dev/dri` 或 `/dev/dri/renderD<n>` 渲染节点（留空为 `/dev/dri`，`card*` 等非渲染节点会
+  被拒绝并提示）；`off` 需留空。仅切换模式且未显式提交设备时，服务端自动清空不兼容的旧
+  设备值（例如 `nvidia` ↔ `vaapi` ↔ `auto`）；显式提交不兼容设备返回明确字段归属错误；
+  前端切换模式时同步清空不兼容设备。宿主探测按模式懒执行并缓存 15 秒（`off` 或远程浏览器
+  关闭时不探测）：NVIDIA 检查 `/dev/nvidiactl`、`/dev/nvidia[0-9]*` 与运行时/CDI
+  （CDI 规格按结构化 `kind`/`devices` 解析并覆盖 `*.yaml`/`*.yml`/`*.json`）；VAAPI 检查
+  `/dev/dri/renderD*`；`auto` 不自动启用 VAAPI（当前镜像 Mesa 25.0.7 在 Radeon 860M 有
+  已确认 VPE 缺陷，需升级 Mesa 或显式选择）。GPU 模式只追加设备/运行时参数与
+  `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`（保留
+  `compute` 以提供 NVENC 编码器初始化所需的 CUDA 驱动 `libcuda.so`，不申请
+  `display`/`graphics`/`ngx`；或
+  `--device /dev/dri`），不添加 `--privileged`、不挂载容器运行时 socket，也不额外添加宿主
+  驱动库 bind mount；`--gpus`/CDI 由 NVIDIA 容器运行时按自身机制注入所需驱动库与
+  `/dev/nvidia*` 设备节点，这是该透传方式的固有行为。不设置 `SELKIES_ENCODER`，保留现有
+  CRF/帧率/分辨率/编码器菜单等行为（Selkies 在 H.264 下自动使用硬件编码，切到 JPEG 仍走
+  软件编码）。设备或运行时不可用时按现有 CPU 参数启动；GPU 参数下「启动容器 + 等待就绪」
+  作为重试单元：`run` 抛错、容器启动后退出或就绪超时时均清理容器并以
+  `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次（失败尝试的引导票据立即撤销，重试签发新票据），
+  状态记录 `gpu_effective`/`gpu_effective_method`/`gpu_effective_device`/`gpu_fallback`/`gpu_reason`，
+  回退后的 CPU 容器保持复用。GPU 请求配置纳入 `config_digest`（受管规则版本递增），
+  `availability().gpu` 区分 `plan`（下次启动计划）与 `runtime`（指定用户最新持久化运行态：
+  实际生效模式、回退标记与原因；按当前登录身份读取，不跨用户显示），
+  `/api/v1/agent-workspace/browser/status` 与管理页展示二者（管理页运行态按当前管理员身份显示，
+  全量实例仍通过 `/api/v1/agent-workspace/browser/runtimes` 查看）；GPU 不可用不会使远程浏览器
+  入口整体不可用。
+  需安装 `nvidia-container-toolkit`（Docker）或生成 NVIDIA CDI 规格（Podman），VAAPI 需
+  透传 `/dev/dri` 渲染节点且宿主机渲染节点对容器运行用户（映射的 PUID/PGID 或附加渲染组）
+  可访问、容器内驱动支持。实测参考（`docs/design/remote-browser-remote-runtime-and-gpu.html`）：
+  同机 NVENC 把编码进程 CPU 从约 19.4% 降到 4.7%（DSH 场景总 CPU 23.3% → 17.1%），显存增量
+  约 299 MB；同卡大模型推理影响为低个位数百分比～噪声级，但仍建议每会话预留约 0.5 GB
+  显存并优先核显 VAAPI/第二块 GPU，同时留意 GeForce 并发 NVENC 会话上限。远程容器运行时
+  （另一台机器运行容器）目前仅有设计文档，尚未实现。
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带

@@ -19,6 +19,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 from agent_bridge.agent_workspace.models import WorkspaceModel, workspace_model
+from agent_bridge.agent_workspace.browser_gpu import (
+    DEFAULT_BROWSER_GPU_METHOD,
+    DEFAULT_BROWSER_GPU_MODE,
+    is_valid_gpu_selector,
+    is_valid_vaapi_device,
+    normalize_gpu_method_input,
+    normalize_gpu_mode_input,
+)
 from agent_bridge.agent_workspace.browser_service import (
     DEFAULT_BROWSER_CPUS,
     DEFAULT_BROWSER_IMAGE,
@@ -235,6 +243,72 @@ def normalize_browser_internal_base_url(value: Any) -> str:
     if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
         raise ValidationError("远程浏览器内部访问地址不能包含查询参数或片段")
     return cleaned
+
+
+def normalize_browser_gpu_mode(value: Any) -> str:
+    """校验远程浏览器 GPU 模式：off / auto / nvidia / vaapi。"""
+    mode = str(value or "").strip().lower()
+    if not mode:
+        return DEFAULT_BROWSER_GPU_MODE
+    if mode not in {"off", "auto", "nvidia", "vaapi"}:
+        raise ValidationError("远程浏览器 GPU 模式必须是 off、auto、nvidia 或 vaapi")
+    return mode
+
+
+def normalize_browser_gpu_method(value: Any) -> str:
+    """校验 NVIDIA GPU 透传方式：auto / gpus / cdi。"""
+    method = str(value or "").strip().lower()
+    if not method:
+        return DEFAULT_BROWSER_GPU_METHOD
+    if method not in {"auto", "gpus", "cdi"}:
+        raise ValidationError("远程浏览器 GPU 透传方式必须是 auto、gpus 或 cdi")
+    return method
+
+
+def browser_gpu_device_compatible(value: Any, *, mode: str) -> bool:
+    """判断已保存的 GPU 设备值是否与目标模式兼容（模式切换时用于丢弃旧值）。"""
+    device = str(value or "").strip()
+    if not device:
+        return True
+    if mode == "vaapi":
+        return is_valid_vaapi_device(device)
+    if mode in {"auto", "nvidia"}:
+        return is_valid_gpu_selector(device)
+    return False
+
+
+def normalize_browser_gpu_device(value: Any, *, mode: str) -> str:
+    """按 GPU 模式校验设备值。
+
+    - ``off``：不接受设备（应留空）；
+    - ``vaapi``：``/dev/dri`` 或 ``/dev/dri/renderD<n>`` 渲染节点；
+    - ``nvidia``：``all`` 或 GPU 索引/UUID 列表；
+    - ``auto``：只接受 NVIDIA 选择器（自动模式仅启用 NVENC，VAAPI 需显式选择）。
+    """
+    device = str(value or "").strip()
+    if not device:
+        return ""
+    if len(device) > 256 or any(ord(ch) < 32 or ch.isspace() for ch in device):
+        raise ValidationError("远程浏览器 GPU 设备格式不合法")
+    if mode == "off":
+        raise ValidationError("关闭 GPU 模式时不能配置 GPU 设备，请留空")
+    if mode == "vaapi":
+        if not is_valid_vaapi_device(device):
+            raise ValidationError("VAAPI 模式 GPU 设备必须是 /dev/dri 或 /dev/dri/renderD<n> 渲染节点路径")
+        return device
+    if mode == "nvidia":
+        if not is_valid_gpu_selector(device):
+            raise ValidationError(
+                "NVIDIA 模式 GPU 设备必须是 all 或 GPU 索引/UUID 列表（VAAPI 路径请选择 vaapi 模式）"
+            )
+        return device
+    if is_valid_gpu_selector(device):
+        return device
+    if is_valid_vaapi_device(device):
+        raise ValidationError(
+            "auto 模式 GPU 设备只接受 NVIDIA 选择器（all 或 GPU 索引/UUID 列表）；VAAPI 请选择 vaapi 模式"
+        )
+    raise ValidationError("远程浏览器 GPU 设备格式不合法")
 
 
 def normalize_model_sync_interval_minutes(value: Any) -> int:
@@ -552,6 +626,9 @@ class DshConfigService:
         browser_memory_mb: int | None = None,
         browser_cpus: float | None = None,
         browser_internal_base_url: str | None = None,
+        browser_gpu_mode: str | None = None,
+        browser_gpu_device: str | None = None,
+        browser_gpu_method: str | None = None,
         model_sync_enabled: bool | None = None,
         model_sync_interval_minutes: int | None = None,
         model_sync_api_key: str | None = None,
@@ -659,6 +736,33 @@ class DshConfigService:
                 current["browser_internal_base_url"]
                 if browser_internal_base_url is None else browser_internal_base_url
             )
+            resolved_browser_gpu_mode = normalize_browser_gpu_mode(
+                current["browser_gpu_mode"]
+                if browser_gpu_mode is None else browser_gpu_mode
+            )
+            resolved_browser_gpu_method = normalize_browser_gpu_method(
+                current["browser_gpu_method"]
+                if browser_gpu_method is None else browser_gpu_method
+            )
+            if browser_gpu_device is None:
+                # 旧客户端/模式切换未显式提交设备时保留兼容值；旧设备与当前模式
+                # 不兼容（例如 nvidia -> vaapi 或 auto）则自动清空，避免保存失败或
+                # 把 VAAPI 路径误当作 NVIDIA 选择器静默回退 CPU。
+                legacy_device = str(current["browser_gpu_device"] or "").strip()
+                if legacy_device and not browser_gpu_device_compatible(
+                    legacy_device, mode=resolved_browser_gpu_mode
+                ):
+                    logger.info(
+                        "远程浏览器 GPU 设备与当前模式不兼容，已自动清空 mode=%s",
+                        resolved_browser_gpu_mode,
+                    )
+                    legacy_device = ""
+                resolved_browser_gpu_device = legacy_device
+            else:
+                resolved_browser_gpu_device = normalize_browser_gpu_device(
+                    browser_gpu_device,
+                    mode=resolved_browser_gpu_mode,
+                )
             resolved_sync_enabled = (
                 bool(current.get("model_sync_enabled")) if model_sync_enabled is None
                 else bool(model_sync_enabled)
@@ -700,6 +804,9 @@ class DshConfigService:
                 browser_memory_mb=resolved_browser_memory,
                 browser_cpus=resolved_browser_cpus,
                 browser_internal_base_url=resolved_browser_internal_url,
+                browser_gpu_mode=resolved_browser_gpu_mode,
+                browser_gpu_device=resolved_browser_gpu_device,
+                browser_gpu_method=resolved_browser_gpu_method,
                 model_sync_enabled=resolved_sync_enabled,
                 model_sync_interval_minutes=resolved_sync_interval,
                 model_sync_api_key=resolved_sync_key,
@@ -972,6 +1079,9 @@ class DshConfigService:
             "browser_memory_mb": browser_memory,
             "browser_cpus": browser_cpus_value,
             "browser_internal_base_url": str(raw.get("browser_internal_base_url") or "").strip().rstrip("/"),
+            "browser_gpu_mode": normalize_gpu_mode_input(raw.get("browser_gpu_mode")),
+            "browser_gpu_device": str(raw.get("browser_gpu_device") or "").strip()[:256],
+            "browser_gpu_method": normalize_gpu_method_input(raw.get("browser_gpu_method")),
             "model_sync_enabled": bool(raw.get("model_sync_enabled")),
             "model_sync_interval_minutes": _resolve_sync_interval(raw.get("model_sync_interval_minutes")),
             "model_sync_api_key": str(raw.get("model_sync_api_key") or ""),
@@ -1001,6 +1111,9 @@ class DshConfigService:
             "memory_mb": int(config["browser_memory_mb"]),
             "cpus": float(config["browser_cpus"]),
             "internal_base_url": str(config["browser_internal_base_url"]),
+            "gpu_mode": str(config["browser_gpu_mode"]),
+            "gpu_device": str(config["browser_gpu_device"]),
+            "gpu_method": str(config["browser_gpu_method"]),
         }
 
     @staticmethod
@@ -1032,6 +1145,9 @@ class DshConfigService:
             "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
             "browser_cpus": float(config.get("browser_cpus") or 0),
             "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
+            "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
+            "browser_gpu_device": str(config.get("browser_gpu_device") or ""),
+            "browser_gpu_method": str(config.get("browser_gpu_method") or DEFAULT_BROWSER_GPU_METHOD),
             "model_sync_enabled": bool(config.get("model_sync_enabled")),
             "model_sync_interval_minutes": int(
                 config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES
@@ -1073,6 +1189,9 @@ class DshConfigService:
             "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
             "browser_cpus": float(config.get("browser_cpus") or 0),
             "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
+            "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
+            "browser_gpu_device": str(config.get("browser_gpu_device") or ""),
+            "browser_gpu_method": str(config.get("browser_gpu_method") or DEFAULT_BROWSER_GPU_METHOD),
             "model_sync_enabled": bool(config.get("model_sync_enabled")),
             "model_sync_interval_minutes": int(
                 config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES

@@ -536,7 +536,8 @@ Chromium `DownloadDirectory` managed policy 按用户生成在
 挂载 `<linux home>` 同路径读写（按 Owner 需求）和
 `$AGENT_BRIDGE_ROOT/data/browser-profiles/<user-key>/` 到 `/config`；root 运行时创建
 目录后 chown 到目标 Linux uid/gid。容器配置项（开关、镜像、空闲阈值、最大容器数 1–50
-（与端口池一致）、内存、CPU、`browser_internal_base_url`）持久化在
+（与端口池一致）、内存、CPU、`browser_internal_base_url`、`browser_gpu_mode`/
+`browser_gpu_device`/`browser_gpu_method`）持久化在
 `dsh_runtime_config` 并与现有运行配置共用 edit_token 快照；`browser_internal_base_url`
 留空时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<svc port>`（http
 模式 `http`、https 模式 `https`；回环/通配监听替换主机名）。容器兼容性（`group_key` / `linux_user` / `config_digest`（镜像/内存/CPU/内部地址/证书
@@ -575,6 +576,35 @@ HTTPS 反向代理（浏览器看到 HTTPS）不受影响，继续使用默认 h
 `Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn 信任该代理来源（默认仅信任回环；其他
 代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止不可信客户端直达服务端口），否则明文
 Origin 校验会误拒 HTTPS 页面/WS。
+
+GPU 硬件编码配置 `browser_gpu_mode`（默认 `auto`：仅在检测到 NVIDIA 设备与
+`nvidia-container-toolkit` 运行时或 CDI 规格时启用 NVENC；`off` 强制 CPU 且不接受设备值；
+`nvidia` / `vaapi` 显式选择）、`browser_gpu_device` 与 `browser_gpu_method`（`auto` /
+`gpus` / `cdi`，auto 在 Docker 优先 `--gpus`、Podman 用 CDI `--device nvidia.com/gpu=...`）
+持久化在 `dsh_runtime_config`，进入编辑令牌快照与 `config_digest`；设备字段按模式统一
+归属：`auto`/`nvidia` 只接受 NVIDIA 选择器，`vaapi` 只接受 `/dev/dri` 或
+`/dev/dri/renderD<n>`，`off` 需留空；仅切换模式且未显式提交设备时服务端自动清空不兼容
+旧设备，显式提交不兼容设备返回明确字段归属错误，前端切换模式同步清空不兼容设备。
+探测与参数规划集中在 `agent_workspace/browser_gpu.py`（按模式懒探测并缓存 15 秒，`off`
+或浏览器关闭不探测；CDI 规格按结构化 `kind`/`devices` 解析并覆盖 `*.yaml`/`*.yml`/`*.json`；
+`DockerCliBrowserRuntime.gpu_capabilities()` 提供宿主探测）。只允许 `--gpus`、
+`--device nvidia.com/gpu=...`、`--device /dev/dri...` 与 `NVIDIA_VISIBLE_DEVICES` /
+`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`（保留 `compute` 以提供 NVENC 所需的
+CUDA 驱动 `libcuda.so`，不申请 `display`/`graphics`/`ngx`），禁止 `--privileged`、挂载运行时 socket 或额外
+驱动库 bind mount；`--gpus`/CDI 由 NVIDIA 容器运行时注入所需驱动库与 `/dev/nvidia*` 节点
+（固有行为）。`auto` 不自动启用 VAAPI（Mesa 25.0.7 Radeon VPE 缺陷）。不设置
+`SELKIES_ENCODER`，保留现有 CRF/帧率/分辨率/编码器菜单与 CPU 路径环境不变；设备/运行时
+不可用时按现有 CPU 参数启动；GPU 参数下「启动容器 + 等待就绪」为同一重试单元：`run` 抛错、
+容器启动后退出或就绪超时均清理容器、撤销本次未消费的引导票据后以 `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次，
+状态记录 `gpu_effective`/`gpu_effective_method`/`gpu_effective_device`/`gpu_fallback`/
+`gpu_reason`；回退后的容器按同一请求配置复用，`_gpu_state_compatible` 在 GPU 出现/消失时
+触发重建但不重复失败重试。`availability().gpu` 区分 `plan`（下次启动计划）与 `runtime`
+（指定用户最新持久化运行态：实际生效、回退标记与原因；路由按当前登录身份读取，不跨用户），
+`/api/v1/agent-workspace/browser/status` 与设置页展示二者（设置页明确标注为当前账号最新实例，
+全量实例仍走 `/api/v1/agent-workspace/browser/runtimes`）；GPU 不可用不影响入口可用性；`BROWSER_MANAGED_CONFIG_REVISION` 递增使
+存量容器重建一次。远程容器运行时（另一台机器运行容器）目前仅有设计文档
+`docs/design/remote-browser-remote-runtime-and-gpu.html`，尚未实现，需 owner 决策连接方式、
+home 同步与端口拓扑。
 
 容器内自动登录使用进程内 `BrowserBootstrapTicketRegistry` 签发的一次性引导票据（5 分钟
 TTL、绑定业务用户与允许的工作台前缀，禁止开放重定向）；`GET /agent-browser/bootstrap`

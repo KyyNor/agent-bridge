@@ -88,6 +88,10 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     browser_memory_mb: int | None = Field(default=None, ge=256, le=65536)
     browser_cpus: float | None = Field(default=None, ge=0.1, le=64)
     browser_internal_base_url: str | None = Field(default=None, max_length=2048)
+    # 远程浏览器 GPU 硬件编码；None = 未携带，保留已保存值。
+    browser_gpu_mode: str | None = Field(default=None, max_length=16)
+    browser_gpu_device: str | None = Field(default=None, max_length=256)
+    browser_gpu_method: str | None = Field(default=None, max_length=16)
     # LiteLLM 模型目录定时同步；语义同 pi_web_command：None = 未携带保留原值。
     model_sync_enabled: bool | None = None
     model_sync_interval_minutes: int | None = Field(default=None, ge=1, le=1440)

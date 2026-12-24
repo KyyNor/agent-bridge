@@ -47,6 +47,9 @@ export interface WorkspaceRuntimeFormState {
   browser_memory_mb: number
   browser_cpus: number
   browser_internal_base_url: string
+  browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
+  browser_gpu_device: string
+  browser_gpu_method: 'auto' | 'gpus' | 'cdi'
   model_sync_enabled: boolean
   model_sync_interval_minutes: number
   rows: { key: number; id: string }[]
@@ -149,6 +152,9 @@ function createRuntimeForm(config?: DshRuntimeConfig): WorkspaceRuntimeFormState
     browser_memory_mb: fields.browser_memory_mb,
     browser_cpus: fields.browser_cpus,
     browser_internal_base_url: fields.browser_internal_base_url,
+    browser_gpu_mode: fields.browser_gpu_mode,
+    browser_gpu_device: fields.browser_gpu_device,
+    browser_gpu_method: fields.browser_gpu_method,
     model_sync_enabled: fields.model_sync_enabled,
     model_sync_interval_minutes: fields.model_sync_interval_minutes,
     rows: uniqueModels.map(model => ({ key: nextRowKey++, id: model.id })),
@@ -259,6 +265,9 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       browser_memory_mb: state.form.browser_memory_mb,
       browser_cpus: state.form.browser_cpus,
       browser_internal_base_url: state.form.browser_internal_base_url,
+      browser_gpu_mode: state.form.browser_gpu_mode,
+      browser_gpu_device: state.form.browser_gpu_device,
+      browser_gpu_method: state.form.browser_gpu_method,
       model_sync_enabled: state.form.model_sync_enabled,
       model_sync_interval_minutes: state.form.model_sync_interval_minutes,
       models: modelRows.value.map(row => ({ ...row.config })).filter(model => model.id),

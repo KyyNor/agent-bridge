@@ -42,7 +42,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         """
         terminals = getattr(service, "workspace_terminals", None)
         browser = getattr(service, "browser", None)
-        availability = browser.availability() if browser is not None else {
+        availability = browser.availability(user_id=current_actor) if browser is not None else {
             "available": False,
             "reason": "远程浏览器服务未装配",
         }
@@ -168,6 +168,9 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             browser_memory_mb=payload.browser_memory_mb,
             browser_cpus=payload.browser_cpus,
             browser_internal_base_url=payload.browser_internal_base_url,
+            browser_gpu_mode=payload.browser_gpu_mode,
+            browser_gpu_device=payload.browser_gpu_device,
+            browser_gpu_method=payload.browser_gpu_method,
             model_sync_enabled=payload.model_sync_enabled,
             model_sync_interval_minutes=payload.model_sync_interval_minutes,
             model_sync_api_key=payload.model_sync_api_key,

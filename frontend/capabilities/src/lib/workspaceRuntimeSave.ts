@@ -19,6 +19,9 @@ export interface WorkspaceRuntimeDraft {
   browser_memory_mb: number
   browser_cpus: number
   browser_internal_base_url: string
+  browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
+  browser_gpu_device: string
+  browser_gpu_method: 'auto' | 'gpus' | 'cdi'
   model_sync_enabled?: boolean
   model_sync_interval_minutes?: number
   models: WorkspaceModelConfig[]
@@ -55,6 +58,9 @@ export function buildWorkspaceRuntimeUpdate(
     browser_memory_mb: draft.browser_memory_mb,
     browser_cpus: draft.browser_cpus,
     browser_internal_base_url: draft.browser_internal_base_url.trim(),
+    browser_gpu_mode: draft.browser_gpu_mode,
+    browser_gpu_device: draft.browser_gpu_device.trim(),
+    browser_gpu_method: draft.browser_gpu_method,
     model_sync_enabled: draft.model_sync_enabled ?? false,
     model_sync_interval_minutes: draft.model_sync_interval_minutes ?? 10,
     model_sync_api_key: draft.modelSyncApiKey || null,

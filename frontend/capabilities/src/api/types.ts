@@ -1487,6 +1487,9 @@ export interface DshRuntimeConfig {
   browser_memory_mb: number
   browser_cpus: number
   browser_internal_base_url: string
+  browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
+  browser_gpu_device: string
+  browser_gpu_method: 'auto' | 'gpus' | 'cdi'
   /** LiteLLM 模型目录定时同步配置与最近执行状态。 */
   model_sync_enabled: boolean
   model_sync_interval_minutes: number
@@ -1522,6 +1525,9 @@ export interface DshRuntimeConfigUpdate {
   browser_memory_mb?: number
   browser_cpus?: number
   browser_internal_base_url?: string
+  browser_gpu_mode?: 'off' | 'auto' | 'nvidia' | 'vaapi'
+  browser_gpu_device?: string
+  browser_gpu_method?: 'auto' | 'gpus' | 'cdi'
   model_sync_enabled?: boolean
   model_sync_interval_minutes?: number
   /** 留空保持不变；显式清除需同时传 clear_model_sync_api_key。 */
@@ -1650,6 +1656,47 @@ export interface WorkspaceBrowserSession {
   started_at: string | null
   last_access_at: string | null
   idle_minutes: number | null
+}
+
+export interface WorkspaceBrowserGpuPlan {
+  mode: string
+  method: string
+  device: string
+  effective: string
+  effective_method: string
+  effective_device: string
+  hardware: boolean
+  reason: string
+}
+
+export interface WorkspaceBrowserGpuRuntime {
+  effective: string
+  effective_method: string
+  effective_device: string
+  fallback: boolean
+  reason: string
+}
+
+export interface WorkspaceBrowserGpuStatus {
+  plan: WorkspaceBrowserGpuPlan
+  runtime: WorkspaceBrowserGpuRuntime | null
+}
+
+export interface WorkspaceBrowserStatus {
+  user_id: string
+  status: string
+  agent: string | null
+  scope: string | null
+  profile_key: string | null
+  linux_user: string
+  started_at: string | null
+  last_access_at: string | null
+  idle_minutes: number | null
+  browser_url: string
+  available: boolean
+  enabled: boolean
+  unavailable_reason: string
+  gpu: WorkspaceBrowserGpuStatus
 }
 
 export interface WorkspaceRuntimeStopResult {

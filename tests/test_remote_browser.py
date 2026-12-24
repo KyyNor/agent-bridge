@@ -2988,3 +2988,656 @@ def test_config_digest_tracks_desktop_panel_env(service, linux_home, monkeypatch
         config, "http://host.docker.internal:8765", None, download_dir=download
     )
     assert changed != original
+
+
+class GpuFakeDocker(FakeDocker):
+    """可注入 GPU 探测结果与启动失败/启动后退出行为的 Docker 替身。"""
+
+    def __init__(
+        self,
+        *,
+        gpu_caps: dict | None = None,
+        fail_gpu_runs: int = 0,
+        exit_gpu_runs: int = 0,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.gpu_caps = dict(gpu_caps or {})
+        self.fail_gpu_runs = fail_gpu_runs
+        self.failed_gpu_runs = 0
+        self.exit_gpu_runs = exit_gpu_runs
+        self.exited_gpu_runs = 0
+        self.gpu_probe_calls: list[tuple[bool, bool]] = []
+
+    def gpu_capabilities(self, *, need_nvidia: bool = True, need_vaapi: bool = True) -> dict:
+        self.gpu_probe_calls.append((need_nvidia, need_vaapi))
+        caps = dict(self.gpu_caps)
+        if not need_nvidia:
+            caps.update({"nvidia_devices": False, "nvidia_runtime": False, "nvidia_cdi": False})
+        if not need_vaapi:
+            caps["vaapi_devices"] = []
+        return caps
+
+    def runtime_kind(self) -> str:
+        return self.runtime or "docker"
+
+    def run_detached(self, args: list[str], *, timeout: float = 60.0) -> str:
+        gpu_args = _has_gpu_run_args(args)
+        if self.fail_gpu_runs and gpu_args:
+            self.fail_gpu_runs -= 1
+            self.failed_gpu_runs += 1
+            raise BrowserContainerError("GPU 设备初始化失败")
+        container_id = super().run_detached(args, timeout=timeout)
+        if self.exit_gpu_runs and gpu_args:
+            self.exit_gpu_runs -= 1
+            self.exited_gpu_runs += 1
+            with self.lock:
+                self.containers[container_id]["running"] = False
+        return container_id
+
+
+def _has_gpu_run_args(args: list[str]) -> bool:
+    if "--gpus" in args:
+        return True
+    return any(
+        token.startswith("nvidia.com/gpu=") or ":/dev/dri" in token
+        for token in args
+    )
+
+
+def _save_gpu_config(
+    service,
+    *,
+    mode: str = "auto",
+    device: str = "",
+    method: str = "auto",
+    enabled: bool | None = None,
+) -> None:
+    extra = {} if enabled is None else {"browser_enabled": enabled}
+    service.dsh_configs.save_runtime_config(
+        "root",
+        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+        idle_timeout_minutes=120,
+        base_url="http://model.internal/v1",
+        available_models=["gpt-x"],
+        browser_internal_base_url="http://host.docker.internal:8765",
+        browser_gpu_mode=mode,
+        browser_gpu_device=device,
+        browser_gpu_method=method,
+        **extra,
+    )
+
+
+def test_gpu_config_api_defaults_round_trip_and_validation(browser_app) -> None:
+    app, _service, _docker, _home = browser_app
+    with TestClient(app) as client:
+        headers = {"X-Agent-Bridge-User": "root"}
+        path = "/api/v1/agent-workspace/runtime-config"
+        current = client.get(path, headers=headers).json()
+        assert current["browser_gpu_mode"] == "auto"
+        assert current["browser_gpu_device"] == ""
+        assert current["browser_gpu_method"] == "auto"
+
+        saved = client.put(
+            path,
+            headers=headers,
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+                "browser_gpu_mode": "nvidia",
+                "browser_gpu_device": "0,1",
+                "browser_gpu_method": "cdi",
+                "expected_edit_token": current["edit_token"],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        body = saved.json()
+        assert body["browser_gpu_mode"] == "nvidia"
+        assert body["browser_gpu_device"] == "0,1"
+        assert body["browser_gpu_method"] == "cdi"
+
+        # 旧客户端省略 GPU 字段时保留已保存值。
+        legacy = client.put(
+            path,
+            headers=headers,
+            json={
+                "web_command": body["web_command"],
+                "idle_timeout_minutes": body["idle_timeout_minutes"],
+                "base_url": body["base_url"],
+                "available_models": body["available_models"],
+                "expected_edit_token": body["edit_token"],
+            },
+        )
+        assert legacy.status_code == 200, legacy.text
+        assert legacy.json()["browser_gpu_mode"] == "nvidia"
+        assert legacy.json()["browser_gpu_device"] == "0,1"
+        assert legacy.json()["browser_gpu_method"] == "cdi"
+
+        for invalid in (
+            {"browser_gpu_mode": "metal"},
+            {"browser_gpu_method": "runtime"},
+            {"browser_gpu_mode": "vaapi", "browser_gpu_device": "/dev/sda"},
+            {"browser_gpu_mode": "vaapi", "browser_gpu_device": "/dev/dri/card0"},
+            {"browser_gpu_mode": "nvidia", "browser_gpu_device": "/dev/dri/renderD128"},
+            {"browser_gpu_mode": "auto", "browser_gpu_device": "/dev/dri/renderD128"},
+            {"browser_gpu_mode": "off", "browser_gpu_device": "0"},
+            {"browser_gpu_device": "-1"},
+            {"browser_gpu_device": "0 1"},
+        ):
+            current = client.get(path, headers=headers).json()
+            rejected = client.put(
+                path,
+                headers=headers,
+                json={
+                    "web_command": current["web_command"],
+                    "idle_timeout_minutes": current["idle_timeout_minutes"],
+                    "base_url": current["base_url"],
+                    "available_models": current["available_models"],
+                    "expected_edit_token": current["edit_token"],
+                    **invalid,
+                },
+            )
+            assert rejected.status_code in {400, 422}, (invalid, rejected.status_code, rejected.text)
+
+        # VAAPI 合法渲染节点路径可保存。
+        current = client.get(path, headers=headers).json()
+        vaapi = client.put(
+            path,
+            headers=headers,
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+                "browser_gpu_mode": "vaapi",
+                "browser_gpu_device": "/dev/dri/renderD128",
+                "browser_gpu_method": "auto",
+                "expected_edit_token": current["edit_token"],
+            },
+        )
+        assert vaapi.status_code == 200, vaapi.text
+        assert vaapi.json()["browser_gpu_device"] == "/dev/dri/renderD128"
+
+
+def test_gpu_mode_switch_auto_discards_incompatible_device(browser_app) -> None:
+    app, _service, _docker, _home = browser_app
+    with TestClient(app) as client:
+        headers = {"X-Agent-Bridge-User": "root"}
+        path = "/api/v1/agent-workspace/runtime-config"
+
+        def save(**fields) -> object:
+            current = client.get(path, headers=headers).json()
+            return client.put(
+                path,
+                headers=headers,
+                json={
+                    "web_command": current["web_command"],
+                    "idle_timeout_minutes": current["idle_timeout_minutes"],
+                    "base_url": current["base_url"],
+                    "available_models": current["available_models"],
+                    "expected_edit_token": current["edit_token"],
+                    **fields,
+                },
+            )
+
+        saved = save(browser_gpu_mode="nvidia", browser_gpu_device="0")
+        assert saved.status_code == 200, saved.text
+
+        # 仅切到 vaapi、未显式提交设备：旧 NVIDIA 设备自动丢弃。
+        switched = save(browser_gpu_mode="vaapi")
+        assert switched.status_code == 200, switched.text
+        assert switched.json()["browser_gpu_mode"] == "vaapi"
+        assert switched.json()["browser_gpu_device"] == ""
+
+        saved = save(browser_gpu_device="/dev/dri/renderD128")
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["browser_gpu_device"] == "/dev/dri/renderD128"
+
+        # 仅切到 auto、未显式提交设备：旧 VAAPI 路径自动丢弃，不会保存后静默回退 CPU。
+        switched = save(browser_gpu_mode="auto")
+        assert switched.status_code == 200, switched.text
+        assert switched.json()["browser_gpu_mode"] == "auto"
+        assert switched.json()["browser_gpu_device"] == ""
+
+        # auto 与 nvidia 共享 NVIDIA 选择器语义：兼容设备保留。
+        saved = save(browser_gpu_mode="auto", browser_gpu_device="0")
+        assert saved.status_code == 200, saved.text
+        switched = save(browser_gpu_mode="nvidia")
+        assert switched.status_code == 200, switched.text
+        assert switched.json()["browser_gpu_device"] == "0"
+
+        # 切到 off 自动丢弃旧设备；off 模式不允许显式设备。
+        switched = save(browser_gpu_mode="off")
+        assert switched.status_code == 200, switched.text
+        assert switched.json()["browser_gpu_device"] == ""
+
+        # 显式提交不兼容设备返回清晰字段归属错误。
+        for payload, expected in (
+            ({"browser_gpu_mode": "nvidia", "browser_gpu_device": "0"}, None),
+            ({"browser_gpu_mode": "vaapi", "browser_gpu_device": "0"}, "VAAPI"),
+            ({"browser_gpu_mode": "nvidia", "browser_gpu_device": "/dev/dri/renderD128"}, "NVIDIA"),
+            ({"browser_gpu_mode": "auto", "browser_gpu_device": "/dev/dri/renderD128"}, "auto"),
+            ({"browser_gpu_mode": "off", "browser_gpu_device": "0"}, "关闭"),
+        ):
+            response = save(**payload)
+            if expected is None:
+                assert response.status_code == 200, response.text
+            else:
+                assert response.status_code == 400, (payload, response.status_code, response.text)
+                assert expected in response.text, (payload, response.text)
+
+
+def test_gpu_config_drives_container_args_state_and_rebuild(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = GpuFakeDocker(gpu_caps={"nvidia_devices": True, "nvidia_runtime": True})
+    _install_fakes(service, home=linux_home, docker=docker)
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+
+    first = service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+    args = docker.runs[0]["args"]
+    assert args[args.index("--gpus") + 1] == "device=0"
+    assert _env_value(args, "NVIDIA_VISIBLE_DEVICES") == "0"
+    assert _env_value(args, "NVIDIA_DRIVER_CAPABILITIES") == "compute,video,utility"
+    assert "--privileged" not in args
+    assert not any("docker.sock" in token for token in args)
+    # 保留现有编码器/画质/帧率参数：GPU 模式不注入 SELKIES_ENCODER。
+    _assert_browser_stream_env(args)
+    state = service.browser._read_state("user1")
+    assert state["gpu_mode"] == "nvidia"
+    assert state["gpu_device"] == "0"
+    assert state["gpu_method"] == "auto"
+    assert state["gpu_effective"] == "nvidia"
+    assert state["gpu_effective_method"] == "gpus"
+    assert state["gpu_effective_device"] == "0"
+    assert state["gpu_fallback"] is False
+    assert first["status"] == "running"
+    availability = service.browser.availability()
+    assert availability["available"] is True
+    assert availability["gpu"]["plan"]["mode"] == "nvidia"
+    assert availability["gpu"]["plan"]["effective"] == "nvidia"
+    assert availability["gpu"]["plan"]["effective_method"] == "gpus"
+    assert availability["gpu"]["plan"]["effective_device"] == "0"
+    assert availability["gpu"]["plan"]["hardware"] is True
+    assert availability["gpu"]["runtime"] is None
+    availability_for_user = service.browser.availability(user_id="user1")
+    assert availability_for_user["gpu"]["runtime"] == {
+        "effective": "nvidia",
+        "effective_method": "gpus",
+        "effective_device": "0",
+        "fallback": False,
+        "reason": "",
+    }
+    runtime_rows = service.browser.list_runtimes("root")
+    assert runtime_rows[0]["gpu_effective"] == "nvidia"
+    assert "selkies_password" not in runtime_rows[0]
+
+    # 相同目标与配置复用容器，不重复启动。
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+
+    # 修改 GPU 设备后重建，并使用新选择器。
+    _save_gpu_config(service, mode="nvidia", device="1", method="auto")
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    assert docker.runs[1]["args"][docker.runs[1]["args"].index("--gpus") + 1] == "device=1"
+    assert service.browser._read_state("user1")["gpu_device"] == "1"
+
+
+def test_gpu_auto_detects_podman_cdi_and_vaapi_explicit(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    podman = GpuFakeDocker(
+        runtime="podman",
+        gpu_caps={"nvidia_devices": True, "nvidia_cdi": True},
+    )
+    _install_fakes(service, home=linux_home, docker=podman)
+    # 默认 auto 配置无需显式保存，自动使用 Podman CDI。
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    args = podman.runs[0]["args"]
+    assert "nvidia.com/gpu=all" in args
+    assert "--gpus" not in args
+    state = service.browser._read_state("user1")
+    assert state["container_runtime"] == "podman"
+    assert state["gpu_effective"] == "nvidia"
+    assert state["gpu_effective_method"] == "cdi"
+    assert state["gpu_effective_device"] == "all"
+
+    # VAAPI 显式模式只透传 /dev/dri；仍保持现有 CPU 流参数。
+    vaapi = GpuFakeDocker(gpu_caps={"vaapi_devices": ["/dev/dri/renderD128"]})
+    service.browser._docker = vaapi
+    vaapi.ticket_consumer = service.browser.consume_bootstrap_ticket
+    service.browser._clear_availability_cache()
+    _save_gpu_config(service, mode="vaapi", device="/dev/dri/renderD128", method="auto")
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(vaapi.runs) == 1
+    vaapi_args = vaapi.runs[0]["args"]
+    assert "/dev/dri/renderD128:/dev/dri/renderD128" in vaapi_args
+    assert _env_value(vaapi_args, "SELKIES_USE_CPU") is None
+    _assert_browser_stream_env(vaapi_args)
+    state = service.browser._read_state("user1")
+    assert state["gpu_effective"] == "vaapi"
+    assert state["gpu_effective_method"] == "device"
+    assert state["gpu_effective_device"] == "/dev/dri/renderD128"
+
+
+def test_gpu_detection_change_and_start_failure_fallback_to_cpu(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = GpuFakeDocker(gpu_caps={})
+    _install_fakes(service, home=linux_home, docker=docker)
+
+    # 无 GPU 时：自动模式按现有 CPU 参数启动，不注入额外环境变量。
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+    assert not _has_gpu_run_args(docker.runs[0]["args"])
+    assert _env_value(docker.runs[0]["args"], "SELKIES_USE_CPU") is None
+    state = service.browser._read_state("user1")
+    assert state["gpu_effective"] == "cpu"
+    assert state["gpu_fallback"] is False
+    assert "NVIDIA" in state["gpu_reason"]
+
+    # GPU 出现后：请求配置未变但生效状态不一致，自动重建为 GPU 容器。
+    docker.gpu_caps = {"nvidia_devices": True, "nvidia_runtime": True}
+    service.browser._clear_availability_cache()
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    assert docker.runs[1]["args"][docker.runs[1]["args"].index("--gpus") + 1] == "all"
+    state = service.browser._read_state("user1")
+    assert state["gpu_effective"] == "nvidia"
+    assert state["gpu_fallback"] is False
+
+    # GPU 容器启动失败：清理后以纯 CPU 参数回退重试一次并成功。
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+    docker.fail_gpu_runs = 1
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert docker.failed_gpu_runs == 1
+    assert len(docker.runs) == 3
+    fallback_args = docker.runs[-1]["args"]
+    assert not _has_gpu_run_args(fallback_args)
+    assert _env_value(fallback_args, "SELKIES_USE_CPU") == "true"
+    assert _env_value(fallback_args, "NVIDIA_VISIBLE_DEVICES") is None
+    _assert_browser_stream_env(fallback_args)
+    state = service.browser._read_state("user1")
+    assert state["gpu_effective"] == "cpu"
+    assert state["gpu_fallback"] is True
+    assert state["gpu_mode"] == "nvidia"
+    assert state["gpu_device"] == "0"
+    assert "回退 CPU" in state["gpu_reason"]
+    assert state["container_id"] == docker.runs[-1]["container_id"]
+
+    # 回退后的容器保持复用，不重复尝试失败的 GPU 启动。
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert docker.failed_gpu_runs == 1
+    assert len(docker.runs) == 3
+
+    # GPU 探测消失后，回退 CPU 状态的容器仍可复用（计划同样为 CPU）。
+    docker.gpu_caps = {}
+    service.browser._clear_availability_cache()
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 3
+
+
+def test_gpu_container_exit_after_start_falls_back_to_cpu(
+    service, linux_home, monkeypatch
+) -> None:
+    from agent_bridge.agent_workspace import browser_service as browser_module
+
+    _configure(service, home=linux_home)
+    docker = GpuFakeDocker(
+        gpu_caps={"nvidia_devices": True, "nvidia_runtime": True},
+        exit_gpu_runs=1,
+    )
+    _install_fakes(service, home=linux_home, docker=docker)
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+    # GPU 容器启动后退出：就绪探测失败，回退 CPU 后才就绪。
+    service.browser._probe_http = (
+        lambda port, state=None: bool(state and state.get("gpu_effective") == "cpu")
+    )
+    monkeypatch.setattr(browser_module.time, "sleep", lambda _seconds: None)
+
+    session = service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert session["status"] == "running"
+    assert docker.exited_gpu_runs == 1
+    assert len(docker.runs) == 2
+    first_id = docker.runs[0]["container_id"]
+    second_id = docker.runs[1]["container_id"]
+    assert first_id in docker.removed
+    assert docker.containers[first_id]["running"] is False
+    assert docker.containers[second_id]["running"] is True
+    fallback_args = docker.runs[1]["args"]
+    assert not _has_gpu_run_args(fallback_args)
+    assert _env_value(fallback_args, "SELKIES_USE_CPU") == "true"
+    assert _env_value(fallback_args, "NVIDIA_VISIBLE_DEVICES") is None
+    _assert_browser_stream_env(fallback_args)
+    state = service.browser._read_state("user1")
+    assert state["gpu_mode"] == "nvidia"
+    assert state["gpu_device"] == "0"
+    assert state["gpu_effective"] == "cpu"
+    assert state["gpu_effective_method"] == ""
+    assert state["gpu_effective_device"] == ""
+    assert state["gpu_fallback"] is True
+    assert "未就绪" in state["gpu_reason"]
+    assert "回退 CPU" in state["gpu_reason"]
+    assert state["container_id"] == second_id
+    # availability 同时区分下次启动计划与最新运行态回退。
+    availability = service.browser.availability(user_id="user1")
+    assert availability["gpu"]["plan"]["hardware"] is True
+    assert availability["gpu"]["plan"]["effective"] == "nvidia"
+    assert availability["gpu"]["runtime"]["effective"] == "cpu"
+    assert availability["gpu"]["runtime"]["fallback"] is True
+    assert "未就绪" in availability["gpu"]["runtime"]["reason"]
+
+
+@pytest.mark.parametrize("failure_mode", ["run-error", "exit-after-start"])
+def test_gpu_fallback_revokes_failed_attempt_bootstrap_ticket(
+    service, linux_home, monkeypatch, failure_mode
+) -> None:
+    from agent_bridge.agent_workspace import browser_service as browser_module
+
+    _configure(service, home=linux_home)
+    docker = GpuFakeDocker(
+        gpu_caps={"nvidia_devices": True, "nvidia_runtime": True},
+        fail_gpu_runs=1 if failure_mode == "run-error" else 0,
+        exit_gpu_runs=1 if failure_mode == "exit-after-start" else 0,
+    )
+    _install_fakes(service, home=linux_home, docker=docker)
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+    if failure_mode == "exit-after-start":
+        service.browser._probe_http = (
+            lambda port, state=None: bool(state and state.get("gpu_effective") == "cpu")
+        )
+        monkeypatch.setattr(browser_module.time, "sleep", lambda _seconds: None)
+
+    issued: list[str] = []
+    revoked: list[str] = []
+    original_issue = service.browser._tickets.issue
+    original_revoke = service.browser._tickets.revoke
+
+    def record_issue(*args, **kwargs):
+        token = original_issue(*args, **kwargs)
+        issued.append(token)
+        return token
+
+    def record_revoke(token: str) -> None:
+        revoked.append(token)
+        original_revoke(token)
+
+    monkeypatch.setattr(service.browser._tickets, "issue", record_issue)
+    monkeypatch.setattr(service.browser._tickets, "revoke", record_revoke)
+
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(issued) == 2
+    # 首轮失败尝试的引导票据显式撤销，不会留到 TTL 过期；重试签发并使用新票据。
+    assert issued[0] in revoked
+    assert issued[1] not in revoked
+    assert issued[0] != issued[1]
+    assert service.browser.consume_bootstrap_ticket(issued[0]) is None
+    assert service.browser.consume_bootstrap_ticket(issued[1]) is not None
+
+
+def test_gpu_readiness_timeout_falls_back_to_cpu(
+    service, linux_home, monkeypatch
+) -> None:
+    from agent_bridge.agent_workspace import browser_service as browser_module
+
+    _configure(service, home=linux_home)
+    docker = GpuFakeDocker(gpu_caps={"nvidia_devices": True, "nvidia_runtime": True})
+    _install_fakes(service, home=linux_home, docker=docker)
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+    monkeypatch.setattr(browser_module, "BROWSER_STARTUP_TIMEOUT_SECONDS", 0.05)
+    # 容器存活但就绪探测一直失败；CPU 回退后立即就绪。
+    service.browser._probe_http = (
+        lambda port, state=None: bool(state and state.get("gpu_effective") == "cpu")
+    )
+
+    session = service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert session["status"] == "running"
+    assert len(docker.runs) == 2
+    first_id = docker.runs[0]["container_id"]
+    second_id = docker.runs[1]["container_id"]
+    assert first_id in docker.removed
+    assert docker.containers[first_id]["running"] is False
+    fallback_args = docker.runs[1]["args"]
+    assert not _has_gpu_run_args(fallback_args)
+    assert _env_value(fallback_args, "SELKIES_USE_CPU") == "true"
+    state = service.browser._read_state("user1")
+    assert state["gpu_effective"] == "cpu"
+    assert state["gpu_fallback"] is True
+    assert "未就绪" in state["gpu_reason"]
+    assert state["container_id"] == second_id
+
+
+def test_gpu_off_and_disabled_browser_skip_host_probe(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = GpuFakeDocker(
+        gpu_caps={
+            "nvidia_devices": True,
+            "nvidia_runtime": True,
+            "vaapi_devices": ["/dev/dri/renderD128"],
+        }
+    )
+    _install_fakes(service, home=linux_home, docker=docker)
+    _save_gpu_config(service, mode="off", device="", method="auto")
+
+    availability = service.browser.availability()
+    assert availability["gpu"]["plan"]["effective"] == "cpu"
+    assert "关闭" in availability["gpu"]["plan"]["reason"]
+    assert docker.gpu_probe_calls == []
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert docker.gpu_probe_calls == []
+    assert not _has_gpu_run_args(docker.runs[0]["args"])
+
+    # 移除旧容器与状态后切换到 VAAPI：只探测 /dev/dri，不触碰 NVIDIA/Docker 运行时。
+    docker.gpu_probe_calls.clear()
+    service.browser._stop_user_container("user1", strict=False)
+    _save_gpu_config(service, mode="vaapi", device="", method="auto")
+    service.browser._clear_availability_cache()
+    availability = service.browser.availability()
+    assert docker.gpu_probe_calls == [(False, True)]
+    assert availability["gpu"]["plan"]["effective"] == "vaapi"
+    assert availability["gpu"]["plan"]["effective_device"] == "/dev/dri"
+
+    # auto/nvidia：只探测 NVIDIA 设备与运行时，不扫描 /dev/dri。
+    docker.gpu_probe_calls.clear()
+    _save_gpu_config(service, mode="auto", device="", method="auto")
+    service.browser._clear_availability_cache()
+    availability = service.browser.availability()
+    assert docker.gpu_probe_calls == [(True, False)]
+    assert availability["gpu"]["plan"]["effective"] == "nvidia"
+
+    # 浏览器关闭时即使配置为 auto 也不执行宿主探测。
+    docker.gpu_probe_calls.clear()
+    _save_gpu_config(service, mode="auto", device="", method="auto", enabled=False)
+    service.browser._clear_availability_cache()
+    availability = service.browser.availability()
+    assert availability["enabled"] is False
+    assert availability["gpu"]["plan"]["effective"] == "cpu"
+    assert "关闭" in availability["gpu"]["plan"]["reason"]
+    assert docker.gpu_probe_calls == []
+
+
+def test_browser_status_api_exposes_gpu_plan_and_non_empty_runtime(browser_app) -> None:
+    app, service, _docker, home = browser_app
+    docker = GpuFakeDocker(
+        gpu_caps={"nvidia_devices": True, "nvidia_runtime": True},
+        fail_gpu_runs=1,
+    )
+    _install_fakes(service, home=home, docker=docker)
+    _save_gpu_config(service, mode="nvidia", device="0", method="auto")
+
+    with TestClient(app) as client:
+        service.browser.ensure_session(
+            "user1", user_name="用户一", agent="dsh", scope="personal",
+            profile_key=None, target_path="/agent-workspace/",
+        )
+        # 当前用户读取到自己最新实例的 GPU 回退运行态。
+        response = client.get(
+            "/api/v1/agent-workspace/browser/status",
+            headers={"X-Agent-Bridge-User": "user1"},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["gpu"]["plan"]["mode"] == "nvidia"
+        assert body["gpu"]["plan"]["effective"] == "nvidia"
+        assert body["gpu"]["plan"]["hardware"] is True
+        assert body["gpu"]["runtime"] == {
+            "effective": "cpu",
+            "effective_method": "",
+            "effective_device": "",
+            "fallback": True,
+            "reason": body["gpu"]["runtime"]["reason"],
+        }
+        assert "回退 CPU" in body["gpu"]["runtime"]["reason"]
+
+        # 状态按当前登录身份隔离：管理员/其他身份只看到自己的运行态，不串入 user1 的回退记录。
+        admin_response = client.get(
+            "/api/v1/agent-workspace/browser/status",
+            headers={"X-Agent-Bridge-User": "root"},
+        )
+        assert admin_response.status_code == 200, admin_response.text
+        admin_body = admin_response.json()
+        assert admin_body["gpu"]["plan"]["mode"] == "nvidia"
+        assert admin_body["gpu"]["runtime"] is None

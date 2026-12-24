@@ -52,6 +52,8 @@ test('直达页在浏览器模式启动会话后跳转 Selkies 页面', () => {
   assert.match(types, /supports_browser\?: boolean/)
   assert.match(types, /browser_unavailable_reason\?: string/)
   assert.match(types, /interface WorkspaceBrowserSession/)
+  assert.match(types, /interface WorkspaceBrowserStatus/)
+  assert.match(types, /interface WorkspaceBrowserGpuStatus/)
 })
 
 test('系统管理页提供远程浏览器容器配置项', () => {
@@ -64,6 +66,15 @@ test('系统管理页提供远程浏览器容器配置项', () => {
     /browser_memory_mb/,
     /browser_cpus/,
     /browser_internal_base_url/,
+    /browser_gpu_mode/,
+    /browser_gpu_device/,
+    /browser_gpu_method/,
+    /normalizeBrowserGpuDevice/,
+    /browserGpuPlanText/,
+    /browserGpuRuntimeText/,
+    /getBrowserStatus/,
+    /compute,video,utility/,
+    /当前账号/,
     /远程浏览器/,
   ]) {
     assert.match(config, pattern)
