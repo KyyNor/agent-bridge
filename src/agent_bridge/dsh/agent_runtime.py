@@ -16,10 +16,11 @@ from __future__ import annotations
 import logging
 import os
 import shlex
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from agent_bridge.core.config import managed_subprocess_trust_env
 from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh import injection
 from agent_bridge.agent_workspace import ai_vision
@@ -50,6 +51,8 @@ class DshAgentExecutionBinding:
     # 模型接入的 ``--patch`` 条目（llm-pi-ai 供应商 + 默认模型），由 adapter
     # 与 acp 路由行一并写入 run 目录的覆盖文件。
     model_overlay: tuple[dict[str, Any], ...] = ()
+    #: HTTPS 直连模式下注入的证书信任环境变量（仅未显式设置的键）。
+    trust_env: dict[str, str] = field(default_factory=dict)
 
     def process_env(self) -> dict[str, str]:
         """构造 ACP 进程的环境变量覆盖（不含 os.environ 基底）。"""
@@ -59,6 +62,7 @@ class DshAgentExecutionBinding:
             "LOGNAME": self.identity.user,
             "DSH_HOME": str(self.dsh_home),
         }
+        env.update(self.trust_env)
         env.update(self.api_key_env)
         return env
 
@@ -77,11 +81,12 @@ class DshAgentRuntimeResolver:
 
     def __init__(
         self, *, configs: Any, access: Any, passwd_lookup: Any = None, config_reader: Any = None,
-        launcher: Any = None,
+        launcher: Any = None, paths: Any = None,
     ) -> None:
         self._configs = configs
         self._access = access
         self._passwd_lookup = passwd_lookup
+        self._paths = paths
         # 读取 DSH 生效配置的入口（默认 ``dsh --dump-config``），测试可替换。
         self._config_reader = config_reader
         # AI Vision 接入使用的降权命令执行器（默认 PopenDshLauncher）。
@@ -134,6 +139,7 @@ class DshAgentRuntimeResolver:
             identity=identity,
             api_key_env=injection.managed_api_key_env_value(str(binding.get("api_key") or "")),
             base_url=base_url,
+            trust_env=managed_subprocess_trust_env(self._paths),
         )
         overlay = injection.resolve_model_overlay(
             dsh_home=dsh_home,

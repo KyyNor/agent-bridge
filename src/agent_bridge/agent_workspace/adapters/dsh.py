@@ -36,6 +36,7 @@ from agent_bridge.agent_workspace.launcher import (
 )
 from agent_bridge.agent_workspace.cookies import dsh_session_cookie_name
 from agent_bridge.agent_workspace.scopes import WORKSPACE_SCOPE_SHARED
+from agent_bridge.core.config import managed_subprocess_trust_env
 from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh import injection
 from agent_bridge.dsh import plugins
@@ -105,12 +106,14 @@ class DshWorkspaceAdapter:
         passwd_lookup=None,
         mcp_url: str,
         memory=None,
+        paths=None,
     ) -> None:
         self._configs = configs
         self._launcher = launcher
         self._passwd_lookup = passwd_lookup
         self.mcp_url = mcp_url
         self._memory = memory
+        self._paths = paths
 
     def supports_scope(self, scope: str) -> bool:
         return True
@@ -272,6 +275,7 @@ class DshWorkspaceAdapter:
         env["USER"] = identity.user
         env["LOGNAME"] = identity.user
         env["DSH_HOME"] = str(config_dir)
+        env.update(managed_subprocess_trust_env(self._paths, base_env=env))
         return env
 
     def _run_dsh_plugin_command(
@@ -850,6 +854,8 @@ class DshWorkspaceAdapter:
         env["DSH_HOME"] = str(config_dir)
         env[process_tree.RUNTIME_MARK_ENV] = mark
         env.update(injection.managed_api_key_env_value(str(binding.get("api_key") or "")))
+        # HTTPS 直连模式下让 DSH 的 MCP 客户端（Node）等子进程信任本机证书。
+        env.update(managed_subprocess_trust_env(self._paths, base_env=env))
         return env
 
 

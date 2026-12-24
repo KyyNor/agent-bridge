@@ -64,6 +64,7 @@ class OrcaRuntimeService(WorkspaceRuntimeService):
             launcher=launcher,
             mcp_url=resolved_mcp_url,
             memory=memory,
+            paths=paths,
         )
         super().__init__(
             adapter=adapter,

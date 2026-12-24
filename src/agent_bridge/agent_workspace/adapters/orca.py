@@ -50,6 +50,7 @@ from agent_bridge.agent_workspace.adapter import WorkspaceLaunchPlan
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
 from agent_bridge.agent_workspace.launcher import LinuxIdentity, ensure_user_config_dir
 from agent_bridge.agent_workspace.orca_versions import normalize_orca_command
+from agent_bridge.core.config import managed_subprocess_trust_env
 from agent_bridge.core.domain import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -409,11 +410,12 @@ class OrcaWorkspaceAdapter:
     stop_grace_seconds = ORCA_STOP_GRACE_SECONDS
     probe_path = "/"
 
-    def __init__(self, *, configs, launcher=None, mcp_url: str = "", memory=None) -> None:
+    def __init__(self, *, configs, launcher=None, mcp_url: str = "", memory=None, paths=None) -> None:
         self._configs = configs
         self._launcher = launcher
         self.mcp_url = mcp_url
         self._memory = memory
+        self._paths = paths
 
     def supports_scope(self, scope: str) -> bool:
         # 与 DSH/Pi 同一信任模型：个人按业务用户隔离配置目录，共享按 Linux 用户。
@@ -633,8 +635,8 @@ class OrcaWorkspaceAdapter:
             raise ValidationError(f"Orca 启动命令模板不合法：{template!r}")
         return command
 
-    @staticmethod
     def _build_env(
+        self,
         identity: LinuxIdentity,
         config_dir: Path,
         *,
@@ -650,6 +652,8 @@ class OrcaWorkspaceAdapter:
         env["ORCA_USER_DATA_PATH"] = str(config_dir)
         env["ORCA_USER_DATA"] = str(config_dir)
         env[process_tree.ORCA_RUNTIME_MARK_ENV] = mark
+        # HTTPS 直连模式下让 Orca 及其派生的 Pi/DSH/OpenCode 子进程信任本机证书。
+        env.update(managed_subprocess_trust_env(self._paths, base_env=env))
         return env
 
 

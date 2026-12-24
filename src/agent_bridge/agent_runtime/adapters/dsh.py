@@ -779,7 +779,7 @@ class _DshRun:
     ) -> _AcpJsonRpc:
         from agent_bridge.agent_workspace.launcher import demotion_kwargs
 
-        env = {**os.environ, **binding.process_env()}
+        env = {**os.environ, **self.request.trust_env, **binding.process_env()}
         process = await asyncio.create_subprocess_exec(
             binding.command,
             "--profile",

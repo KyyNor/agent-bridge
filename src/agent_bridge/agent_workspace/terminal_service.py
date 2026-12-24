@@ -15,7 +15,8 @@ class TerminalRuntimeService(WorkspaceRuntimeService):
                  mcp_url=None, memory=None):
         launcher = launcher or PopenDshLauncher()
         resolved_mcp_url = mcp_url or local_mcp_url(paths)
-        adapter = adapter_type(configs=configs, launcher=launcher, mcp_url=resolved_mcp_url, memory=memory)
+        adapter = adapter_type(configs=configs, launcher=launcher, mcp_url=resolved_mcp_url, memory=memory,
+                               paths=paths)
         super().__init__(adapter=adapter, paths=paths, configs=configs, access=access, admins=admins,
                          launcher=launcher, passwd_lookup=passwd_lookup, mcp_url=resolved_mcp_url,
                          state_dir_name=adapter.slug + "-terminal-runtimes")

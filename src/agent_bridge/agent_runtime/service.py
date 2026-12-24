@@ -48,7 +48,7 @@ from agent_bridge.agent_runtime.trace import (
     ToolTimingTracker,
     externalize_event_payloads,
 )
-from agent_bridge.core.config import local_mcp_url
+from agent_bridge.core.config import local_mcp_url, managed_subprocess_trust_env
 from agent_bridge.core.ids import new_run_id
 from agent_bridge.core.domain import AgentBridgeError, ConflictError, NotFound, ValidationError
 
@@ -324,6 +324,7 @@ class AgentService:
                     owner_group_key=owner_group_key,
                 ),
                 on_native_message=on_message,
+                trust_env=managed_subprocess_trust_env(self.paths),
             )
             if self.control_registry.is_stop_requested(run_key):
                 raise AgentRunStopped

@@ -109,6 +109,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
             passwd_lookup=passwd_lookup,
             mcp_url=resolved_mcp_url,
             memory=memory,
+            paths=paths,
         )
         super().__init__(
             adapter=adapter,

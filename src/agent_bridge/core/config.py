@@ -8,6 +8,7 @@ import sqlite3
 import ssl
 import stat
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -430,6 +431,45 @@ def local_server_base_url(paths: AgentBridgePaths | None = None) -> str:
 
 def local_mcp_url(paths: AgentBridgePaths | None = None) -> str:
     return f"{local_server_base_url(paths)}/mcp"
+
+
+#: HTTPS 直连模式下为受管子进程注入的证书信任环境变量。
+#:
+#: - ``NODE_EXTRA_CA_CERTS``：Node/DSH/Pi MCP 客户端追加信任配置的证书链；
+#: - ``SSL_CERT_FILE``：Python/OpenSSL、curl 等按标准 CA 文件读取（脚本运行等）；
+#: - ``REQUESTS_CA_BUNDLE``：requests 库使用的 CA 包路径。
+#:
+#: 三者都指向 ``server.toml`` 的 ``ssl_certfile``，仅追加信任，绝不设置
+#: ``NODE_TLS_REJECT_UNAUTHORIZED=0`` 等关闭校验的开关。
+MANAGED_SUBPROCESS_CA_ENV_VARS = (
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+)
+
+
+def managed_subprocess_trust_env(
+    paths: AgentBridgePaths | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """HTTPS 直连模式下受管子进程默认继承的证书信任环境变量。
+
+    仅在 ``server.toml`` 为 ``mode = "https"`` 且配置了 ``ssl_certfile`` 时返回
+    非空结果；http 模式、未配置或配置不存在时返回空字典。只注入调用方环境未
+    显式设置的变量（已有非空值一律保留），返回的文件路径与 ``ssl_certfile``
+    一致，支持 PEM 多证书链。
+    """
+    config = load_optional_server_config(paths)
+    if config is None or not config.is_https or not config.ssl_certfile:
+        return {}
+    caller_env = os.environ if base_env is None else base_env
+    certfile = config.ssl_certfile
+    return {
+        name: certfile
+        for name in MANAGED_SUBPROCESS_CA_ENV_VARS
+        if not str(caller_env.get(name) or "").strip()
+    }
 
 
 # 容量单位 → 字节数（十进制 KB/MB/GB 与二进制 KiB/MiB/GiB 均支持）

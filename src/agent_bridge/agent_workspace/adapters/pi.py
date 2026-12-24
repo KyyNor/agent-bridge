@@ -46,6 +46,7 @@ from agent_bridge.agent_workspace.launcher import (
     LinuxIdentity,
     ensure_user_config_dir,
 )
+from agent_bridge.core.config import managed_subprocess_trust_env
 from agent_bridge.core.domain import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -106,11 +107,12 @@ class PiWorkspaceAdapter:
     #: AI Vision 接入作用域：Web 与终端使用不同的隔离配置目录与标记名。
     ai_vision_block_key = "web"
 
-    def __init__(self, *, configs, launcher=None, mcp_url: str, memory=None) -> None:
+    def __init__(self, *, configs, launcher=None, mcp_url: str, memory=None, paths=None) -> None:
         self._configs = configs
         self._launcher = launcher
         self.mcp_url = mcp_url
         self._memory = memory
+        self._paths = paths
         # (上游 target, 密码摘要) → (会话 Cookie 值, 换取时刻)。代理对每个请求都
         # 需要上游会话；逐请求 POST /api/web-auth 会给每个静态资源、API、SSE
         # 请求叠加一次阻塞登录，并让 pi-web 不断新建会话。
@@ -386,8 +388,8 @@ class PiWorkspaceAdapter:
             raise ValidationError(f"Pi 启动命令模板不合法：{template!r}")
         return command
 
-    @staticmethod
     def _build_env(
+        self,
         identity: LinuxIdentity,
         config_dir: Path,
         binding: dict[str, Any],
@@ -425,6 +427,8 @@ class PiWorkspaceAdapter:
             env[pi_injection.PI_CAPABILITY_ENV] = token
         else:
             env.pop(pi_injection.PI_CAPABILITY_ENV, None)
+        # HTTPS 直连模式下让 pi-web 及其 MCP 客户端信任本机证书。
+        env.update(managed_subprocess_trust_env(self._paths, base_env=env))
         return env, password
 
 
