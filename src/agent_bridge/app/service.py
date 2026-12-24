@@ -297,7 +297,7 @@ class AgentBridgeService:
         # 工作台 Agent 运行时分发表：slug → runtime 服务（装配完成后填充）。
         self._workspace_by_slug: dict[str, Any] = {}
         self.dsh_agent_runtime = DshAgentRuntimeResolver(
-            configs=self.dsh_configs, access=self.access
+            configs=self.dsh_configs, access=self.access, paths=paths
         )
         agent_runtime_config = load_agent_runtime_config(paths)
         self.agents = AgentService(

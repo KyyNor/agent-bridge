@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,6 +39,8 @@ class JsonlCliProcess:
             kwargs["cwd"] = self.cwd
         if self.stdin is not None:
             kwargs["stdin"] = self.stdin
+        if self.request.trust_env:
+            kwargs["env"] = {**os.environ, **self.request.trust_env}
         self._process = await asyncio.create_subprocess_exec(*self.args, **kwargs)
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 

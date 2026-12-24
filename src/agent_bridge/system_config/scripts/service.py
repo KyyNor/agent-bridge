@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
 import subprocess
 import sys
@@ -17,7 +19,12 @@ from jsonschema.exceptions import SchemaError
 from agent_bridge.access_control.resources import ScopedResourceType
 from agent_bridge.access_control.service import AccessControlService, ResourceScope
 from agent_bridge.automation.workflows.validation import WORKFLOW_VALIDATION_INPUT_SCHEMA
-from agent_bridge.core.config import AgentBridgePaths, load_server_config
+from agent_bridge.core.config import (
+    MANAGED_SUBPROCESS_CA_ENV_VARS,
+    AgentBridgePaths,
+    load_server_config,
+    managed_subprocess_trust_env,
+)
 from agent_bridge.core.domain import NotFound, ValidationError, require_admin_user
 from agent_bridge.core.editing import attach_edit_token, require_edit_token
 from agent_bridge.core.diff import text_diff
@@ -25,6 +32,8 @@ from agent_bridge.storage.sqlite import SQLiteStore
 from agent_bridge.system_config.scripts.runtime_support import render_runner, render_runtime_helper
 from agent_bridge.system_config.scripts.syntax import check_python_syntax
 
+
+logger = logging.getLogger(__name__)
 
 SCRIPT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 OWNER_TYPES = {"workflow", "skill", "profile", "system"}
@@ -875,8 +884,20 @@ class ScriptService:
             base_url = f"{config.scheme}://127.0.0.1:{config.port}"
         except Exception:
             base_url = ""
+        # 证书信任注入失败不能连带清空有效的 AGENT_BRIDGE_API_BASE。
+        try:
+            trust_env = managed_subprocess_trust_env(self.paths)
+        except Exception as exc:
+            logger.warning(
+                "脚本运行环境证书信任注入失败，保留 AGENT_BRIDGE_API_BASE 但跳过证书变量 "
+                "root=%s 原因=%s: %s",
+                self.paths.root,
+                type(exc).__name__,
+                exc,
+            )
+            trust_env = {}
         workflow = envelope.get("workflow") if isinstance(envelope.get("workflow"), dict) else {}
-        return {
+        env = {
             "AGENT_BRIDGE_API_BASE": base_url,
             "AGENT_BRIDGE_USER": actor,
             "AGENT_BRIDGE_PROFILE": str(envelope.get("profile_key") or ""),
@@ -886,3 +907,10 @@ class ScriptService:
             "AGENT_BRIDGE_WORKFLOW_CAPABILITY": workflow_capability_token or "",
             "PYTHONIOENCODING": "utf-8",
         }
+        # 调用方已显式提供的证书信任变量原样透传；未显式设置时按 HTTPS 模式注入。
+        for name in MANAGED_SUBPROCESS_CA_ENV_VARS:
+            value = os.environ.get(name)
+            if value and value.strip():
+                env[name] = value
+        env.update(trust_env)
+        return env

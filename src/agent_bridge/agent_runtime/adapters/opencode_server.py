@@ -28,6 +28,7 @@ class OpenCodeServerProcess:
     command: str = "opencode"
     hostname: str = "127.0.0.1"
     startup_timeout: float = 20.0
+    trust_env: dict[str, str] = field(default_factory=dict)
     _process: asyncio.subprocess.Process | None = field(default=None, init=False)
     _client: httpx.AsyncClient | None = field(default=None, init=False)
     _stdout_task: asyncio.Task[None] | None = field(default=None, init=False)
@@ -42,6 +43,9 @@ class OpenCodeServerProcess:
         if self._process is not None:
             raise RuntimeError("OpenCode server 已经启动")
         self._ready = asyncio.Event()
+        kwargs: dict[str, Any] = {}
+        if self.trust_env:
+            kwargs["env"] = {**os.environ, **self.trust_env}
         try:
             self._process = await asyncio.create_subprocess_exec(
                 self.command,
@@ -54,6 +58,7 @@ class OpenCodeServerProcess:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **kwargs,
             )
         except OSError as exc:
             raise OpenCodeServerError(f"启动 OpenCode server 失败: {exc}") from exc

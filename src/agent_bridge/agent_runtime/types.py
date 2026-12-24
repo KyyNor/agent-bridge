@@ -44,6 +44,8 @@ class CodingAgentRequest:
     # Compatibility hook for callers that still inspect the native SDK/CLI
     # stream. AgentService itself must not depend on the native message shape.
     on_native_message: Callable[[Any], None] | None = None
+    #: 受管子进程的证书信任环境变量（HTTPS 直连模式），仅包含未显式设置的键。
+    trust_env: dict[str, str] = field(default_factory=dict)
 
     def with_model(self, model: str) -> "CodingAgentRequest":
         return CodingAgentRequest(
@@ -61,6 +63,7 @@ class CodingAgentRequest:
             max_budget_usd=self.max_budget_usd,
             run_context=self.run_context,
             on_native_message=self.on_native_message,
+            trust_env=dict(self.trust_env),
         )
 
 

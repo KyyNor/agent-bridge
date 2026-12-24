@@ -36,6 +36,8 @@ class _OpenCodeRun:
     async def updates(self) -> AsyncIterator[CodingAgentUpdate]:
         directory = str(self.request.cwd.resolve())
         server = OpenCodeServerProcess(command=self.command)
+        # 使用属性赋值而非构造参数，保持对既有测试替身构造签名的兼容。
+        server.trust_env = dict(self.request.trust_env)
         self._server = server
         stream_task: asyncio.Task[None] | None = None
         try:
