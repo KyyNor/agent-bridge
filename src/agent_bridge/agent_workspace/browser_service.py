@@ -69,7 +69,7 @@ DEFAULT_BROWSER_IMAGE = "lscr.io/linuxserver/chromium:version-4e17f678"
 DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES = 30
 DEFAULT_BROWSER_MAX_CONTAINERS = 10
 DEFAULT_BROWSER_MEMORY_MB = 2048
-DEFAULT_BROWSER_CPUS = 2.0
+DEFAULT_BROWSER_CPUS = 2
 # 固定资源边界：官方要求 --shm-size=1gb；Chromium 多进程需要足够 pids 上限。
 BROWSER_PIDS_LIMIT = 2048
 # 容器只把 Selkies 端口发布到 127.0.0.1 的动态端口池；并发上限与端口池一致。
@@ -101,9 +101,6 @@ BROWSER_CHROMIUM_LOCALE_FLAGS = "--lang=zh-CN --accept-lang=zh-CN,zh"
 BROWSER_STREAM_ENV: tuple[tuple[str, str], ...] = (
     ("SELKIES_VIDEO_CRF", "40,5-50"),
     ("SELKIES_FRAMERATE", "20,8-240"),
-    ("SELKIES_MANUAL_WIDTH", "1600"),
-    ("SELKIES_MANUAL_HEIGHT", "900"),
-    ("SELKIES_MANUAL_RESOLUTION", "true"),
     ("SELKIES_AUDIO_ENABLED", "false|locked"),
     ("SELKIES_MICROPHONE_ENABLED", "false|locked"),
     ("NO_WEBCAM", "true"),
@@ -122,6 +119,40 @@ BROWSER_STREAM_ENV: tuple[tuple[str, str], ...] = (
     ("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false"),
     ("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS", "false"),
 )
+# 远程浏览器画面分辨率：按业务用户偏好保存，默认保持固定 1600x900 手动分辨率。
+# `auto` 关闭 Selkies 手动锁定（SELKIES_MANUAL_RESOLUTION=false），宽高仍保留 1600x900
+# 作为初始兜底，随后由 Selkies 跟随客户端窗口动态调整。
+BROWSER_RESOLUTION_AUTO = "auto"
+BROWSER_RESOLUTION_PRESETS: tuple[str, ...] = ("1280x720", "1600x900", "1920x1080")
+DEFAULT_BROWSER_RESOLUTION = "1600x900"
+BROWSER_RESOLUTION_OPTIONS: tuple[str, ...] = (BROWSER_RESOLUTION_AUTO, *BROWSER_RESOLUTION_PRESETS)
+BROWSER_RESOLUTION_FALLBACK_WIDTH = 1600
+BROWSER_RESOLUTION_FALLBACK_HEIGHT = 900
+
+
+def normalize_browser_resolution(value: Any) -> str:
+    """校验远程浏览器分辨率偏好：auto 或受支持的固定宽高。"""
+    cleaned = str(value or "").strip().lower()
+    if cleaned not in BROWSER_RESOLUTION_OPTIONS:
+        raise ValidationError("远程浏览器分辨率必须是 auto、1280x720、1600x900 或 1920x1080")
+    return cleaned
+
+
+def browser_resolution_env(resolution: str | None = None) -> tuple[tuple[str, str], ...]:
+    """生成 Selkies 分辨率环境变量；auto 仅关闭手动锁定并保留初始宽高兜底。"""
+    normalized = normalize_browser_resolution(resolution or DEFAULT_BROWSER_RESOLUTION)
+    if normalized == BROWSER_RESOLUTION_AUTO:
+        width = str(BROWSER_RESOLUTION_FALLBACK_WIDTH)
+        height = str(BROWSER_RESOLUTION_FALLBACK_HEIGHT)
+        manual = "false"
+    else:
+        width, height = normalized.split("x", 1)
+        manual = "true"
+    return (
+        ("SELKIES_MANUAL_WIDTH", width),
+        ("SELKIES_MANUAL_HEIGHT", height),
+        ("SELKIES_MANUAL_RESOLUTION", manual),
+    )
 # 容器内 Chromium 启动参数：避免 `/config` 持久化后上次未优雅退出弹出 crash restore
 # 气泡挡住工作台页面，并默认使用中文界面。
 BROWSER_CHROMIUM_STARTUP_FLAGS = (
@@ -159,7 +190,7 @@ BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
 BROWSER_POLICY_STATE_SUBDIR = "policies"
 # 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径、GPU 透传或
 # 挂载变更时递增，使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
-BROWSER_MANAGED_CONFIG_REVISION = 4
+BROWSER_MANAGED_CONFIG_REVISION = 5
 # 窗口切换：Selkies 2.3.1 自带窗口管理器与桌面壳（selkies-desktop）。以桌面壳模式启动
 # 后在画面顶部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
 # 不提供最小化/关闭按钮；rc.xml 挂载到镜像读取的 XDG 配置路径，保持窗口最大化、
@@ -1314,12 +1345,14 @@ class BrowserContainerService:
         internal_base = self._internal_base_url(config)
         chrome_spki = self._chrome_cert_spki(internal_base)
         gpu_plan = self._gpu_plan(config)
+        resolution = self._configs.browser_resolution_for_user(normalized_user)
         config_digest = self._config_digest(
             config,
             internal_base,
             chrome_spki,
             download_dir=download_dir,
             gpu_plan=gpu_plan,
+            resolution=resolution,
         )
 
         user_lock = self._user_lock(normalized_user)
@@ -1411,6 +1444,7 @@ class BrowserContainerService:
                         config_digest=config_digest,
                         chrome_spki=chrome_spki,
                         gpu_plan=gpu_plan,
+                        resolution=resolution,
                     )
                 except Exception:
                     self._remove_download_policy(normalized_user)
@@ -1651,8 +1685,12 @@ class BrowserContainerService:
         *,
         download_dir: Path,
         gpu_plan: dict[str, Any] | None = None,
+        resolution: str | None = None,
     ) -> str:
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
+        normalized_resolution = normalize_browser_resolution(
+            resolution or DEFAULT_BROWSER_RESOLUTION
+        )
         gpu = (
             gpu_requested_fields(config)
             if gpu_plan is None
@@ -1665,7 +1703,7 @@ class BrowserContainerService:
         payload = {
             "image": image,
             "memory_mb": int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB),
-            "cpus": float(config.get("cpus") or DEFAULT_BROWSER_CPUS),
+            "cpus": int(config.get("cpus") or DEFAULT_BROWSER_CPUS),
             "internal_base_url": internal_base,
             "cert_spki_sha256": chrome_spki,
             "managed_config_revision": BROWSER_MANAGED_CONFIG_REVISION,
@@ -1677,6 +1715,9 @@ class BrowserContainerService:
             # GPU 请求配置纳入 digest；实际生效/回退由 _gpu_state_compatible 判断，
             # 使 GPU 启动失败后的 CPU 回退容器能稳定复用而不反复重建。
             "gpu": gpu,
+            # 用户分辨率偏好纳入 digest：偏好变化后下次进入必须重建容器，
+            # 容器运行期间不热改分辨率。
+            "resolution": normalized_resolution,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -1853,6 +1894,7 @@ class BrowserContainerService:
         config_digest: str,
         chrome_spki: str | None = None,
         gpu_plan: dict[str, Any] | None = None,
+        resolution: str = DEFAULT_BROWSER_RESOLUTION,
     ) -> dict[str, Any]:
         total_started = time.monotonic()
         gpu_mode = config.get("gpu_mode") or DEFAULT_BROWSER_GPU_MODE
@@ -1865,7 +1907,7 @@ class BrowserContainerService:
         )
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
-        cpus = float(config.get("cpus") or DEFAULT_BROWSER_CPUS)
+        cpus = int(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         config_dir = self._profile_dir(user_id)
         with self._lock:
             self._autostart_suppressed_until.pop(user_id, None)
@@ -1900,6 +1942,7 @@ class BrowserContainerService:
             "download_dir": str(download_dir),
             "download_policy_dir": str(policy_dir),
             "file_manager_path": str(download_dir),
+            "resolution": normalize_browser_resolution(resolution),
             "selkies_password": password,
             "status": "starting",
             "started_at": now,
@@ -1959,6 +2002,7 @@ class BrowserContainerService:
                     config=config,
                     chrome_spki=chrome_spki,
                     gpu_plan=attempt_plan,
+                    resolution=resolution,
                 )
                 logger.info(
                     "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s download_dir=%s gpu_mode=%s gpu_effective=%s gpu_method=%s gpu_device=%s",
@@ -2114,9 +2158,10 @@ class BrowserContainerService:
         config: dict[str, Any],
         chrome_spki: str | None = None,
         gpu_plan: dict[str, Any] | None = None,
+        resolution: str = DEFAULT_BROWSER_RESOLUTION,
     ) -> list[str]:
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
-        cpus = float(config.get("cpus") or DEFAULT_BROWSER_CPUS)
+        cpus = int(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         root_label = self._root_label()
         gpu_run_args = list(gpu_plan.get("run_args") or []) if gpu_plan else []
         gpu_env = [
@@ -2195,6 +2240,11 @@ class BrowserContainerService:
             *[
                 token
                 for name, value in BROWSER_STREAM_ENV
+                for token in ("--env", f"{name}={value}")
+            ],
+            *[
+                token
+                for name, value in browser_resolution_env(resolution)
                 for token in ("--env", f"{name}={value}")
             ],
             *[

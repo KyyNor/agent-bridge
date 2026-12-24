@@ -1658,6 +1658,15 @@ export interface WorkspaceBrowserSession {
   idle_minutes: number | null
 }
 
+export type WorkspaceBrowserResolution = 'auto' | '1280x720' | '1600x900' | '1920x1080'
+
+export interface WorkspaceBrowserPreferences {
+  resolution: WorkspaceBrowserResolution
+  options: WorkspaceBrowserResolution[]
+  default_resolution: WorkspaceBrowserResolution
+  updated_at?: string
+}
+
 export interface WorkspaceBrowserGpuPlan {
   mode: string
   method: string

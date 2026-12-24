@@ -98,6 +98,31 @@ class DshConfigRepository:
             cursor = conn.execute("DELETE FROM dsh_group_configs WHERE group_key = ?", (group_key,))
             return cursor.rowcount > 0
 
+    # -- 远程浏览器用户级偏好 --
+
+    def get_browser_resolution(self, user_id: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT resolution FROM browser_user_preferences WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return str(row["resolution"]) if row is not None else None
+
+    def save_browser_resolution(self, user_id: str, resolution: str) -> dict[str, Any]:
+        updated_at = utc_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO browser_user_preferences (user_id, resolution, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                  resolution = excluded.resolution,
+                  updated_at = excluded.updated_at
+                """,
+                (user_id, resolution, updated_at),
+            )
+        return {"user_id": user_id, "resolution": resolution, "updated_at": updated_at}
+
     # -- 全局运行配置（启动命令 / 空闲阈值 / 公共模型接入） --
 
     def get_runtime_config(self) -> dict[str, Any]:
@@ -143,7 +168,7 @@ class DshConfigRepository:
                 "browser_idle_timeout_minutes": 30,
                 "browser_max_containers": 10,
                 "browser_memory_mb": 2048,
-                "browser_cpus": 2.0,
+                "browser_cpus": 2,
                 "browser_internal_base_url": "",
                 "browser_gpu_mode": "auto",
                 "browser_gpu_device": "",
@@ -201,7 +226,7 @@ class DshConfigRepository:
         browser_idle_timeout_minutes: int = 30,
         browser_max_containers: int = 10,
         browser_memory_mb: int = 2048,
-        browser_cpus: float = 2.0,
+        browser_cpus: int = 2,
         browser_internal_base_url: str = "",
         browser_gpu_mode: str = "auto",
         browser_gpu_device: str = "",

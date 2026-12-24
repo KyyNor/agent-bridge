@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 from typing import Any
@@ -28,12 +29,15 @@ from agent_bridge.agent_workspace.browser_gpu import (
     normalize_gpu_mode_input,
 )
 from agent_bridge.agent_workspace.browser_service import (
+    BROWSER_RESOLUTION_OPTIONS,
     DEFAULT_BROWSER_CPUS,
     DEFAULT_BROWSER_IMAGE,
     DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES,
     DEFAULT_BROWSER_MAX_CONTAINERS,
     DEFAULT_BROWSER_MEMORY_MB,
+    DEFAULT_BROWSER_RESOLUTION,
     MAX_BROWSER_CONTAINERS,
+    normalize_browser_resolution,
 )
 from agent_bridge.agent_workspace.orca_versions import (
     DEFAULT_ORCA_SERVE_COMMAND,
@@ -209,25 +213,60 @@ def normalize_browser_max_containers(value: Any) -> int:
     return limit
 
 
+BROWSER_MEMORY_MIN_MB = 256
+BROWSER_MEMORY_MAX_MB = 65536
+BROWSER_CPU_MIN = 1
+BROWSER_CPU_MAX = 64
+
+
 def normalize_browser_memory_mb(value: Any) -> int:
+    """校验远程浏览器内存上限（MB 整数，256–65536）。"""
+    if isinstance(value, bool):
+        raise ValidationError("远程浏览器内存上限必须是整数 MB")
     try:
-        memory = int(value)
+        numeric = float(value)
     except (TypeError, ValueError) as exc:
         raise ValidationError("远程浏览器内存上限必须是整数 MB") from exc
-    if isinstance(value, bool) or not 256 <= memory <= 65536:
-        raise ValidationError("远程浏览器内存上限必须在 256-65536 MB 之间")
+    if not math.isfinite(numeric) or not numeric.is_integer():
+        raise ValidationError("远程浏览器内存上限必须是整数 MB")
+    memory = int(numeric)
+    if not BROWSER_MEMORY_MIN_MB <= memory <= BROWSER_MEMORY_MAX_MB:
+        raise ValidationError(
+            f"远程浏览器内存上限必须在 {BROWSER_MEMORY_MIN_MB}-{BROWSER_MEMORY_MAX_MB} MB 之间"
+        )
     return memory
 
 
-def normalize_browser_cpus(value: Any) -> float:
+def normalize_browser_cpus(value: Any) -> int:
+    """校验远程浏览器 CPU 上限：只允许 1–64 的整数，拒绝小数。"""
     if isinstance(value, bool):
-        raise ValidationError("远程浏览器 CPU 上限必须是数字")
+        raise ValidationError("远程浏览器 CPU 上限必须是整数")
     try:
-        cpus = float(value)
+        numeric = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValidationError("远程浏览器 CPU 上限必须是数字") from exc
-    if cpus != cpus or cpus < 0.1 or cpus > 64:
-        raise ValidationError("远程浏览器 CPU 上限必须在 0.1-64 之间")
+        raise ValidationError("远程浏览器 CPU 上限必须是整数") from exc
+    if not math.isfinite(numeric) or not numeric.is_integer():
+        raise ValidationError("远程浏览器 CPU 上限必须是整数，不接受小数")
+    cpus = int(numeric)
+    if not BROWSER_CPU_MIN <= cpus <= BROWSER_CPU_MAX:
+        raise ValidationError(
+            f"远程浏览器 CPU 上限必须在 {BROWSER_CPU_MIN}-{BROWSER_CPU_MAX} 之间"
+        )
+    return cpus
+
+
+def _saved_browser_cpus(raw: Any) -> int:
+    """读取已保存 CPU 上限：旧版本小数或非法值回退默认，避免阻断已有部署。"""
+    try:
+        numeric = float(raw or 0)
+    except (TypeError, ValueError):
+        return DEFAULT_BROWSER_CPUS
+    if not math.isfinite(numeric) or not numeric.is_integer():
+        logger.warning("已保存的远程浏览器 CPU 上限不是整数，回退默认值 value=%s", raw)
+        return DEFAULT_BROWSER_CPUS
+    cpus = int(numeric)
+    if not BROWSER_CPU_MIN <= cpus <= BROWSER_CPU_MAX:
+        return DEFAULT_BROWSER_CPUS
     return cpus
 
 
@@ -464,6 +503,45 @@ class DshConfigService:
         """注册运行配置保存后的回调，用于刷新模型同步等调度器。"""
         self._runtime_config_saved_hook = callback
 
+    # -- 远程浏览器用户级偏好 --
+
+    def browser_resolution_for_user(self, user_id: str) -> str:
+        """读取业务用户的远程浏览器分辨率偏好；未保存或非法旧值回落默认 1600x900。"""
+        raw = self._repo.get_browser_resolution(user_id)
+        if not raw:
+            return DEFAULT_BROWSER_RESOLUTION
+        try:
+            return normalize_browser_resolution(raw)
+        except ValidationError:
+            logger.warning(
+                "已保存的远程浏览器分辨率偏好非法，回退默认值 user=%s value=%s",
+                user_id,
+                raw,
+            )
+            return DEFAULT_BROWSER_RESOLUTION
+
+    def get_browser_preferences(self, actor: str) -> dict[str, Any]:
+        """返回当前用户的远程浏览器偏好与可选分辨率。"""
+        return {
+            "resolution": self.browser_resolution_for_user(actor),
+            "options": list(BROWSER_RESOLUTION_OPTIONS),
+            "default_resolution": DEFAULT_BROWSER_RESOLUTION,
+        }
+
+    def save_browser_preferences(self, actor: str, resolution: str) -> dict[str, Any]:
+        """保存当前用户的远程浏览器分辨率偏好（只影响该用户自己的容器）。"""
+        cleaned = normalize_browser_resolution(resolution)
+        saved = self._repo.save_browser_resolution(actor, cleaned)
+        logger.info(
+            "远程浏览器分辨率偏好已保存 user=%s resolution=%s",
+            actor,
+            cleaned,
+        )
+        return {
+            **self.get_browser_preferences(actor),
+            "updated_at": saved.get("updated_at"),
+        }
+
     # -- 组级配置 --
 
     def list_group_configs(self, actor: str) -> list[dict[str, Any]]:
@@ -624,7 +702,7 @@ class DshConfigService:
         browser_idle_timeout_minutes: int | None = None,
         browser_max_containers: int | None = None,
         browser_memory_mb: int | None = None,
-        browser_cpus: float | None = None,
+        browser_cpus: int | None = None,
         browser_internal_base_url: str | None = None,
         browser_gpu_mode: str | None = None,
         browser_gpu_device: str | None = None,
@@ -1051,12 +1129,7 @@ class DshConfigService:
             browser_memory = 0
         if browser_memory <= 0:
             browser_memory = DEFAULT_BROWSER_MEMORY_MB
-        try:
-            browser_cpus_value = float(raw.get("browser_cpus") or 0)
-        except (TypeError, ValueError):
-            browser_cpus_value = 0.0
-        if browser_cpus_value <= 0:
-            browser_cpus_value = DEFAULT_BROWSER_CPUS
+        browser_cpus_value = _saved_browser_cpus(raw.get("browser_cpus"))
         return {
             "web_command": command,
             "pi_web_command": pi_command,
@@ -1109,7 +1182,7 @@ class DshConfigService:
             "idle_timeout_minutes": int(config["browser_idle_timeout_minutes"]),
             "max_containers": int(config["browser_max_containers"]),
             "memory_mb": int(config["browser_memory_mb"]),
-            "cpus": float(config["browser_cpus"]),
+            "cpus": int(config["browser_cpus"]),
             "internal_base_url": str(config["browser_internal_base_url"]),
             "gpu_mode": str(config["browser_gpu_mode"]),
             "gpu_device": str(config["browser_gpu_device"]),
@@ -1143,7 +1216,7 @@ class DshConfigService:
             "browser_idle_timeout_minutes": int(config.get("browser_idle_timeout_minutes") or 0),
             "browser_max_containers": int(config.get("browser_max_containers") or 0),
             "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
-            "browser_cpus": float(config.get("browser_cpus") or 0),
+            "browser_cpus": int(config.get("browser_cpus") or 0),
             "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
             "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
             "browser_gpu_device": str(config.get("browser_gpu_device") or ""),
@@ -1187,7 +1260,7 @@ class DshConfigService:
             "browser_idle_timeout_minutes": int(config.get("browser_idle_timeout_minutes") or 0),
             "browser_max_containers": int(config.get("browser_max_containers") or 0),
             "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
-            "browser_cpus": float(config.get("browser_cpus") or 0),
+            "browser_cpus": int(config.get("browser_cpus") or 0),
             "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
             "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
             "browser_gpu_device": str(config.get("browser_gpu_device") or ""),

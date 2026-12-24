@@ -21,6 +21,7 @@ import {
   workspaceRuntimeDirtyKey,
   type WorkspaceRuntimeDraft,
 } from '../../../lib/workspaceRuntimeSave'
+import { browserResourcesError } from '../../../lib/workspaceBrowserResources'
 
 export interface WorkspaceModelRow {
   key: number
@@ -236,9 +237,12 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       && state.form.model_sync_interval_minutes >= 1
       && state.form.model_sync_interval_minutes <= 1440,
   )
+  const browserResourcesValid = computed(
+    () => !browserResourcesError(state.form.browser_memory_mb, state.form.browser_cpus),
+  )
   const runtimeValid = computed(
     () => Boolean(state.runtimeConfig) && idleTimeoutValid.value && !modelListError.value
-      && aiVisionValid.value && modelSyncIntervalValid.value,
+      && aiVisionValid.value && modelSyncIntervalValid.value && browserResourcesValid.value,
   )
   const configuredGroupKeys = computed(() => new Set(state.groupConfigs.map(item => item.group_key)))
   const availableGroupOptions = computed(() =>

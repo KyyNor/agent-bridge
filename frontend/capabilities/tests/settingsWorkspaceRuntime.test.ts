@@ -20,6 +20,12 @@ import {
   workflowRunCountText,
 } from '../src/lib/schedulerStatus.ts'
 import type { AgentRuntimeConfig, SchedulerStatus } from '../src/api/types.ts'
+import {
+  browserCpusError,
+  browserMemoryError,
+  browserMemoryGb,
+  browserMemoryMbFromGb,
+} from '../src/lib/workspaceBrowserResources.ts'
 
 const model: WorkspaceModelConfig = {
   id: 'deepseek-v4',
@@ -151,4 +157,23 @@ test('调度状态展示 helper 保持运行状态与进度文案', () => {
   } as unknown as SchedulerStatus
   assert.equal(runningWorkflowText(status), 'demo ×2')
   assert.equal(workflowRunCountText(status), 'demo 3/5')
+})
+
+
+test('远程浏览器管理员资源：内存按 GB 小数展示换算，CPU 只允许整数', () => {
+  assert.equal(browserMemoryGb(1536), 1.5)
+  assert.equal(browserMemoryGb(2048), 2)
+  assert.equal(browserMemoryGb(4608), 4.5)
+  assert.equal(browserMemoryMbFromGb(1.5), 1536)
+  assert.equal(browserMemoryMbFromGb(4.5), 4608)
+  assert.equal(browserMemoryError(1536), '')
+  assert.equal(browserMemoryError(256), '')
+  assert.equal(browserMemoryError(65536), '')
+  assert.match(browserMemoryError(128), /0\.25–64 GB/)
+  assert.match(browserMemoryError(70000), /0\.25–64 GB/)
+  assert.equal(browserCpusError(2), '')
+  assert.equal(browserCpusError(64), '')
+  assert.match(browserCpusError(1.5), /整数/)
+  assert.match(browserCpusError(0), /1–64/)
+  assert.match(browserCpusError(65), /1–64/)
 })

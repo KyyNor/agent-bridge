@@ -238,8 +238,9 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
 
 - 每个业务用户至多一个容器，按需启动、空闲回收（默认 30 分钟）、服务启动清理遗留
   受管容器、退出时回收；镜像、空闲时长、最大并发容器数（1–50，与本地端口池一致）、
-  内存/CPU 上限、GPU 模式/设备/透传方式、开关与容器内访问地址都在「系统设置 › Agent
-  工作台 › 远程浏览器」配置。
+  内存上限（管理界面按 GB 输入/展示，允许小数如 1.5、4.5，范围 0.25–64 GB，后端换算为
+  整数 MB 保存）、CPU 上限（只接受 1–64 的整数，拒绝小数）、GPU 模式/设备/透传方式、
+  开关与容器内访问地址都在「系统设置 › Agent 工作台 › 远程浏览器」配置。
 - **GPU 硬件编码（可选）**：`dsh_runtime_config` 新增 `browser_gpu_mode`（默认 `auto`：
   仅在检测到 NVIDIA 设备与 `nvidia-container-toolkit` 运行时/CDI 规格时启用 NVENC；
   `off` 仅 CPU 且不接受设备值；`nvidia` 显式 NVIDIA；`vaapi` 显式透传 `/dev/dri`）、
@@ -340,14 +341,18 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `BROWSER_STREAM_ENV`）：`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`
   （Selkies 2.3.1 的 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，允许用户在
   侧栏「视频设置」中调整并立即生效，设置按浏览器 localStorage 持久化；不设置
-  `SELKIES_ENCODER`，保留镜像默认编码器菜单）。分辨率通过
-  `SELKIES_MANUAL_WIDTH=1600`、`SELKIES_MANUAL_HEIGHT=900`、
-  `SELKIES_MANUAL_RESOLUTION=true` 固定为 1600×900；Selkies 2.3.1 的手动分辨率配置会
-  将 `manual_resolution` 标记为 `locked=true` 并隐藏/忽略侧栏分辨率调整（服务端日志会
-  忽略客户端改回动态分辨率的请求），因此**侧栏屏幕设置无法调整分辨率**。若去掉手动
-  分辨率参数，Selkies 会按浏览器窗口动态调整分辨率并开放侧栏分辨率控件，但默认不再是
-  固定 1600×900（服务端默认 1920×1080，随后跟随客户端窗口大小）；当前选择保留固定的
-  1600×900 默认画面。同时关闭音频、麦克风、摄像头与
+  `SELKIES_ENCODER`，保留镜像默认编码器菜单）。**分辨率按业务用户偏好设置**：入口
+  「远程浏览器」按钮右侧紧贴一个分段齿轮设置按钮，打开面板可选择「自适应」、「1280×720」、
+  「1600×900（默认）」或「1920×1080」；偏好通过 `GET/PUT
+  /api/v1/agent-workspace/browser/preferences` 保存在服务端 `browser_user_preferences`
+  表，按当前登录用户隔离、跨设备一致，只影响该用户自己的浏览器容器。固定分辨率写入
+  `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT` 且 `SELKIES_MANUAL_RESOLUTION=true`
+  （Selkies 2.3.1 会令 `manual_resolution.locked=true`，**侧栏屏幕设置无法调整分辨率**）；
+  「自适应」写 `SELKIES_MANUAL_RESOLUTION=false` 并保留 1600×900 作为初始兜底，由 Selkies
+  跟随客户端浏览器窗口动态调整。分辨率偏好纳入容器 `config_digest`，容器运行期间不热改：
+  保存后显示“下次启动生效（将重建浏览器容器）”，再次进入远程浏览器时若已有容器与当前偏好
+  不一致会停止旧容器并重建，已挂载的 home 与 `/config` 数据保留；首次使用默认仍为固定
+  1600×900。同时关闭音频、麦克风、摄像头与
   游戏手柄：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
   `NO_WEBCAM=true`、`SELKIES_WEBCAM_ENABLED=false|locked`、`NO_GAMEPAD=true`、
   `SELKIES_GAMEPAD_ENABLED=false|locked`。**同用户多页面共享**：保留
@@ -407,8 +412,9 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   启动到新目标并在消费票据后完成切换；若 exec 启动失败、超时/异常、或票据在超时内未被
   消费（Chromium 崩溃/卡死、锁残留、显示异常等），服务会撤销未消费票据、不更新目标
   状态并回落到回收并重建容器。容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问
-  地址、小组归属/映射 Linux 用户、下载目录/受管浏览器规则版本或 https 证书 SPKI 变化、
-  容器已停止或 Selkies 不健康、正在停止/回收时仍先回收旧容器再重建；仅空闲阈值变化不会重建。**旧应用窗口影响**：切换
+  地址、小组归属/映射 Linux 用户、用户分辨率偏好、下载目录/受管浏览器规则版本或 https
+  证书 SPKI 变化、容器已停止或 Selkies 不健康、正在停止/回收时仍先回收旧容器再重建；
+  仅空闲阈值变化不会重建。**旧应用窗口影响**：切换
   目标不会关闭旧的无边框应用窗口，旧工作台页面仍在同一 Chromium 中运行，其后台请求可能继续刷新
   旧工作台 runtime 的活跃时间，甚至把已停止的旧 runtime 按需拉起；需要时请手动关闭旧
   应用窗口或停止对应 runtime。`browser/stop` 仍明确停止容器并保留停止期间的 runtime

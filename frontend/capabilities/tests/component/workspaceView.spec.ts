@@ -76,6 +76,16 @@ describe('WorkspaceView 组件渲染', () => {
     setBrowserContext('https://bridge.example/workspace', true)
     vi.spyOn(api, 'listWorkspaceAgents').mockResolvedValue(defaultAgents())
     vi.spyOn(api, 'listProfiles').mockResolvedValue([])
+    vi.spyOn(api, 'getBrowserPreferences').mockResolvedValue({
+      resolution: '1600x900',
+      options: ['auto', '1280x720', '1600x900', '1920x1080'],
+      default_resolution: '1600x900',
+    })
+    vi.spyOn(api, 'saveBrowserPreferences').mockImplementation(async resolution => ({
+      resolution,
+      options: ['auto', '1280x720', '1600x900', '1920x1080'],
+      default_resolution: '1600x900',
+    }))
     vi.spyOn(api, 'getDshRuntimeStatus').mockResolvedValue({
       agent: 'dsh',
       user_id: 'user-1',
@@ -107,6 +117,33 @@ describe('WorkspaceView 组件渲染', () => {
     expect(wrapper.find('#workspace-web-unavailable').text()).toContain('网页终端')
     expect(wrapper.find('#workspace-web-unavailable').text()).toContain('远程浏览器')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('远程浏览器按钮右侧设置段打开分辨率面板并按账号保存偏好', async () => {
+    const wrapper = await mountView()
+    const browserButton = modeButton(wrapper, '远程浏览器')
+    const settingsButton = wrapper.find('button[aria-label="远程浏览器设置"]')
+    expect(settingsButton.exists()).toBe(true)
+    expect(settingsButton.attributes('aria-haspopup')).toBe('dialog')
+    expect(browserButton.attributes('aria-pressed')).toBe('true')
+    // 设置段紧贴浏览器按钮，位于同一分段胶囊容器内。
+    expect(browserButton.element.parentElement?.contains(settingsButton.element)).toBe(true)
+
+    await settingsButton.trigger('click')
+    const dialog = wrapper.find('[role="dialog"][aria-label="远程浏览器分辨率设置"]')
+    expect(dialog.exists()).toBe(true)
+    const radios = dialog.findAll('input[type="radio"]')
+    expect(radios.map(item => item.attributes('value'))).toEqual(['auto', '1280x720', '1600x900', '1920x1080'])
+    expect((radios[2].element as HTMLInputElement).checked).toBe(true)
+    expect(dialog.text()).toContain('自适应')
+    expect(dialog.text()).toContain('下次启动')
+    expect(dialog.text()).toContain('重建')
+
+    await radios[0].setValue(true)
+    await flushPromises()
+    expect(api.saveBrowserPreferences).toHaveBeenCalledWith('auto')
+    expect(dialog.text()).toContain('已保存')
+    expect((radios[0].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('远程浏览器后端不可用时默认回退网页终端并展示远程浏览器原因', async () => {

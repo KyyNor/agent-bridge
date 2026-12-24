@@ -41,6 +41,10 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_PROXY_PREFIX,
     BROWSER_STREAM_ENV,
     BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS,
+    BROWSER_RESOLUTION_OPTIONS,
+    DEFAULT_BROWSER_RESOLUTION,
+    browser_resolution_env,
+    normalize_browser_resolution,
     BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS,
     BROWSER_WM_RC_FILENAME,
     BROWSER_WM_RC_MOUNTS,
@@ -252,9 +256,6 @@ def _env_value(args: list[str], name: str) -> str | None:
 _EXPECTED_BROWSER_STREAM_ENV = {
     "SELKIES_VIDEO_CRF": "40,5-50",
     "SELKIES_FRAMERATE": "20,8-240",
-    "SELKIES_MANUAL_WIDTH": "1600",
-    "SELKIES_MANUAL_HEIGHT": "900",
-    "SELKIES_MANUAL_RESOLUTION": "true",
     "SELKIES_AUDIO_ENABLED": "false|locked",
     "SELKIES_MICROPHONE_ENABLED": "false|locked",
     "NO_WEBCAM": "true",
@@ -287,9 +288,15 @@ def _assert_chromeless_env(args: list[str]) -> None:
     assert _env_value(args, "SELKIES_WM_DECORATIONS") is None
 
 
-def _assert_browser_stream_env(args: list[str]) -> None:
+def _assert_browser_stream_env(
+    args: list[str],
+    *,
+    resolution: str = DEFAULT_BROWSER_RESOLUTION,
+) -> None:
     assert dict(BROWSER_STREAM_ENV) == _EXPECTED_BROWSER_STREAM_ENV
     for name, value in _EXPECTED_BROWSER_STREAM_ENV.items():
+        assert _env_value(args, name) == value, name
+    for name, value in browser_resolution_env(resolution):
         assert _env_value(args, name) == value, name
     # 编码器保持镜像默认菜单；文件传输与剪贴板不被关闭。
     assert _env_value(args, "SELKIES_ENCODER") is None
@@ -450,7 +457,7 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     # 资源限制与安全边界
     assert _arg_after(args, "--shm-size") == "1gb"
     assert _arg_after(args, "--memory") == "2048m"
-    assert _arg_after(args, "--cpus") == "2.0"
+    assert _arg_after(args, "--cpus") == "2"
     assert _arg_after(args, "--pids-limit") == "2048"
     assert _arg_after(args, "--security-opt") == "no-new-privileges"
     assert "--privileged" not in args
@@ -1407,7 +1414,7 @@ def test_config_change_and_disable_rebuild_or_reject_existing_container(service,
         available_models=["gpt-x"],
         browser_internal_base_url="http://host.docker.internal:8765",
         browser_memory_mb=1024,
-        browser_cpus=1.5,
+        browser_cpus=3,
     )
     service.browser.ensure_session(
         "user1", user_name="用户一", agent="dsh", scope="personal",
@@ -1415,7 +1422,7 @@ def test_config_change_and_disable_rebuild_or_reject_existing_container(service,
     )
     assert len(docker.runs) == 2
     assert _arg_after(docker.runs[1]["args"], "--memory") == "1024m"
-    assert _arg_after(docker.runs[1]["args"], "--cpus") == "1.5"
+    assert _arg_after(docker.runs[1]["args"], "--cpus") == "3"
     assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
 
     # 组级 Linux 用户变化后也必须重建容器
@@ -1990,8 +1997,8 @@ def test_browser_config_api_round_trip_and_validation(browser_app) -> None:
                 "browser_image": "lscr.io/linuxserver/chromium:version-4e17f678",
                 "browser_idle_timeout_minutes": 20,
                 "browser_max_containers": 4,
-                "browser_memory_mb": 1024,
-                "browser_cpus": 1.5,
+                "browser_memory_mb": 1536,
+                "browser_cpus": 3,
                 "browser_internal_base_url": "http://host.docker.internal:8765",
                 "expected_edit_token": current["edit_token"],
             },
@@ -2001,8 +2008,8 @@ def test_browser_config_api_round_trip_and_validation(browser_app) -> None:
         assert body["browser_image"] == "lscr.io/linuxserver/chromium:version-4e17f678"
         assert body["browser_idle_timeout_minutes"] == 20
         assert body["browser_max_containers"] == 4
-        assert body["browser_memory_mb"] == 1024
-        assert body["browser_cpus"] == 1.5
+        assert body["browser_memory_mb"] == 1536
+        assert body["browser_cpus"] == 3
         assert body["browser_internal_base_url"] == "http://host.docker.internal:8765"
         # 旧客户端不携带 browser 字段时保留已保存值
         current = client.get(path, headers=headers).json()
@@ -2025,7 +2032,11 @@ def test_browser_config_api_round_trip_and_validation(browser_app) -> None:
             {"browser_idle_timeout_minutes": 0},
             {"browser_max_containers": 51},
             {"browser_memory_mb": 128},
+            {"browser_memory_mb": 1536.5},
+            {"browser_memory_mb": 65537},
             {"browser_cpus": 0},
+            {"browser_cpus": 1.5},
+            {"browser_cpus": 65},
             {"browser_internal_base_url": "ftp://example.com"},
         ):
             current = client.get(path, headers=headers).json()
@@ -3641,3 +3652,186 @@ def test_browser_status_api_exposes_gpu_plan_and_non_empty_runtime(browser_app) 
         admin_body = admin_response.json()
         assert admin_body["gpu"]["plan"]["mode"] == "nvidia"
         assert admin_body["gpu"]["runtime"] is None
+
+
+def test_browser_resolution_helper_and_stream_env() -> None:
+    assert BROWSER_RESOLUTION_OPTIONS == ("auto", "1280x720", "1600x900", "1920x1080")
+    assert DEFAULT_BROWSER_RESOLUTION == "1600x900"
+    assert normalize_browser_resolution(" 1920X1080 ") == "1920x1080"
+    assert normalize_browser_resolution("auto") == "auto"
+    with pytest.raises(ValidationError):
+        normalize_browser_resolution("2560x1440")
+    with pytest.raises(ValidationError):
+        normalize_browser_resolution("")
+
+    assert dict(browser_resolution_env()) == {
+        "SELKIES_MANUAL_WIDTH": "1600",
+        "SELKIES_MANUAL_HEIGHT": "900",
+        "SELKIES_MANUAL_RESOLUTION": "true",
+    }
+    assert dict(browser_resolution_env("1280x720")) == {
+        "SELKIES_MANUAL_WIDTH": "1280",
+        "SELKIES_MANUAL_HEIGHT": "720",
+        "SELKIES_MANUAL_RESOLUTION": "true",
+    }
+    # auto 关闭手动锁定并保留 1600x900 作为初始兜底。
+    assert dict(browser_resolution_env("auto")) == {
+        "SELKIES_MANUAL_WIDTH": "1600",
+        "SELKIES_MANUAL_HEIGHT": "900",
+        "SELKIES_MANUAL_RESOLUTION": "false",
+    }
+
+
+def test_browser_preferences_api_defaults_round_trip_and_isolation(browser_app) -> None:
+    app, _service, _docker, _home = browser_app
+    with TestClient(app, base_url="http://localhost") as client:
+        path = "/api/v1/agent-workspace/browser/preferences"
+        assert client.get(path).status_code == 401
+
+        user1_headers = {"X-Agent-Bridge-User": "user1"}
+        user2_headers = {"X-Agent-Bridge-User": "user2"}
+        initial = client.get(path, headers=user1_headers)
+        assert initial.status_code == 200, initial.text
+        assert initial.json() == {
+            "resolution": "1600x900",
+            "options": ["auto", "1280x720", "1600x900", "1920x1080"],
+            "default_resolution": "1600x900",
+        }
+
+        cross = client.put(
+            path,
+            headers={**user1_headers, "Origin": "https://evil.example"},
+            json={"resolution": "1920x1080"},
+        )
+        assert cross.status_code == 403
+
+        saved = client.put(path, headers=user1_headers, json={"resolution": "1920x1080"})
+        assert saved.status_code == 200, saved.text
+        body = saved.json()
+        assert body["resolution"] == "1920x1080"
+        assert body["updated_at"]
+        assert client.get(path, headers=user1_headers).json()["resolution"] == "1920x1080"
+        # 其他用户保持默认，互不影响。
+        assert client.get(path, headers=user2_headers).json()["resolution"] == "1600x900"
+
+        auto = client.put(path, headers=user1_headers, json={"resolution": "auto"})
+        assert auto.status_code == 200, auto.text
+        assert auto.json()["resolution"] == "auto"
+
+        rejected = client.put(path, headers=user1_headers, json={"resolution": "2560x1440"})
+        assert rejected.status_code == 400
+        assert "分辨率" in rejected.json()["detail"]
+
+
+def test_browser_resolution_preference_rebuilds_container_and_applies_env(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+    first = docker.runs[0]
+    _assert_browser_stream_env(first["args"], resolution="1600x900")
+    assert service.browser._read_state("user1")["resolution"] == "1600x900"
+
+    # 偏好变化纳入 config_digest：下次进入必须停止旧容器并重建。
+    service.dsh_configs.save_browser_preferences("user1", "1920x1080")
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    second = docker.runs[1]
+    _assert_browser_stream_env(second["args"], resolution="1920x1080")
+    assert docker.containers[first["container_id"]]["running"] is False
+    assert service.browser._read_state("user1")["resolution"] == "1920x1080"
+
+    # 偏好未变化时继续复用存量容器，不重复重建。
+    service.dsh_configs.save_browser_preferences("user1", "1920x1080")
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    assert docker.containers[second["container_id"]]["running"] is True
+
+    # 切换自适应：重建并关闭 Selkies 手动分辨率锁定。
+    service.dsh_configs.save_browser_preferences("user1", "auto")
+    service.browser.ensure_session(
+        "user1", user_name="用户一", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 3
+    _assert_browser_stream_env(docker.runs[2]["args"], resolution="auto")
+    assert docker.containers[second["container_id"]]["running"] is False
+    assert service.browser._read_state("user1")["resolution"] == "auto"
+
+    # 其他用户仍使用默认 1600x900。
+    service.browser.ensure_session(
+        "user2", user_name="用户二", agent="dsh", scope="personal",
+        profile_key=None, target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 4
+    _assert_browser_stream_env(docker.runs[3]["args"], resolution="1600x900")
+
+
+def test_browser_resolution_is_part_of_config_digest(service, linux_home) -> None:
+    _configure(service, home=linux_home)
+    config = service.browser._config()
+    download = browser_download_dir(linux_home, "user1")
+    base = service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        download_dir=download,
+        resolution="1600x900",
+    )
+    assert base == service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        download_dir=download,
+    )
+    assert base != service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        download_dir=download,
+        resolution="auto",
+    )
+    assert base != service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        download_dir=download,
+        resolution="1920x1080",
+    )
+
+
+def test_browser_resource_normalizers_cpu_integer_and_memory_gb_decimals() -> None:
+    from agent_bridge.dsh.config import (
+        _saved_browser_cpus,
+        normalize_browser_cpus,
+        normalize_browser_memory_mb,
+    )
+
+    # 界面按 GB 输入小数并换算成 MB：1.5 GB = 1536 MB，4.5 GB = 4608 MB。
+    assert normalize_browser_memory_mb(1536) == 1536
+    assert normalize_browser_memory_mb(4608) == 4608
+    assert normalize_browser_memory_mb(256) == 256
+    assert normalize_browser_memory_mb(65536) == 65536
+    for bad_memory in (255, 65537, 1536.5, True, "abc"):
+        with pytest.raises(ValidationError):
+            normalize_browser_memory_mb(bad_memory)
+
+    assert normalize_browser_cpus(2) == 2
+    assert normalize_browser_cpus(2.0) == 2
+    assert normalize_browser_cpus(64) == 64
+    for bad_cpus in (0, 65, 1.5, True, "1.5"):
+        with pytest.raises(ValidationError):
+            normalize_browser_cpus(bad_cpus)
+    # 旧版本可能存过小数 CPU；读取时回退默认值而不是阻断启动。
+    assert _saved_browser_cpus(1.5) == 2
+    assert _saved_browser_cpus(3.0) == 3

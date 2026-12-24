@@ -27,7 +27,10 @@ from agent_bridge.api.routes.workspace_terminal import (
     require_same_origin,
     upstream_close_code,
 )
-from agent_bridge.api.schemas import WorkspaceBrowserSessionRequest
+from agent_bridge.api.schemas import (
+    WorkspaceBrowserPreferencesRequest,
+    WorkspaceBrowserSessionRequest,
+)
 from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable, ValidationError
 from agent_bridge.core.timeutil import utc_now
 from agent_bridge.server_runtime.server_process import WS_MAX_MESSAGE_BYTES
@@ -236,6 +239,22 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
             "profile_key": authorized.get("profile_key"),
             "workspace_url": target_path,
         }
+
+    @router.get("/api/v1/agent-workspace/browser/preferences")
+    def get_browser_preferences(current_actor: str = Depends(actor)) -> dict:
+        return service.dsh_configs.get_browser_preferences(current_actor)
+
+    @router.put("/api/v1/agent-workspace/browser/preferences")
+    def save_browser_preferences(
+        payload: WorkspaceBrowserPreferencesRequest,
+        request: Request,
+        current_actor: str = Depends(actor),
+    ) -> dict:
+        require_same_origin(request)
+        return service.dsh_configs.save_browser_preferences(
+            current_actor,
+            payload.resolution,
+        )
 
     @router.get("/api/v1/agent-workspace/browser/status")
     def browser_status(current_actor: str = Depends(actor)) -> dict:

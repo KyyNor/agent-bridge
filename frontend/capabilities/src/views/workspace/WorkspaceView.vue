@@ -37,6 +37,7 @@ import { Card, CardContent } from '../../components/ui/card'
 import StatusBadge from '../../components/StatusBadge.vue'
 import ErrorState from '../../components/ui/feedback/ErrorState.vue'
 import WorkspaceOptionGrid from '../../components/dsh/WorkspaceOptionGrid.vue'
+import WorkspaceBrowserModeControl from '../../components/dsh/WorkspaceBrowserModeControl.vue'
 
 /** 选择卡片的数据形状：与 WorkspaceOptionGrid 的泛型 props 对应。 */
 type Option<T extends string> = {
@@ -349,16 +350,25 @@ async function stopRuntime() {
           <fieldset class="min-w-0">
             <legend class="mb-2 text-sm font-medium">界面</legend>
             <div class="flex flex-wrap items-center gap-2">
-              <Button
-                v-for="option in modeButtons"
-                :key="option.value"
-                variant="outline"
-                :aria-pressed="hasAvailableMode && mode === option.value"
-                class="aria-pressed:border-primary aria-pressed:bg-primary/5"
-                :disabled="option.disabled"
-                :aria-describedby="option.disabled ? option.hintId : undefined"
-                @click="mode = option.value"
-              >{{ option.label }}</Button>
+              <template v-for="option in modeButtons" :key="option.value">
+                <WorkspaceBrowserModeControl
+                  v-if="option.value === 'browser'"
+                  :label="option.label"
+                  :active="hasAvailableMode && mode === option.value"
+                  :disabled="option.disabled"
+                  :described-by="option.disabled ? option.hintId : undefined"
+                  @select="mode = option.value"
+                />
+                <Button
+                  v-else
+                  variant="outline"
+                  :aria-pressed="hasAvailableMode && mode === option.value"
+                  class="aria-pressed:border-primary aria-pressed:bg-primary/5"
+                  :disabled="option.disabled"
+                  :aria-describedby="option.disabled ? option.hintId : undefined"
+                  @click="mode = option.value"
+                >{{ option.label }}</Button>
+              </template>
               <p
                 v-for="option in modeHints"
                 :key="option.hintId"
@@ -367,7 +377,7 @@ async function stopRuntime() {
               >{{ option.hint }}</p>
             </div>
             <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
-            <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。</p>
+            <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。点击「远程浏览器」右侧齿轮可设置分辨率（按账号保存，下次启动生效）。</p>
           </fieldset>
         </div>
 
