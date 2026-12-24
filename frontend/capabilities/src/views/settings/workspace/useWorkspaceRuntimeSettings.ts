@@ -21,7 +21,7 @@ import {
   workspaceRuntimeDirtyKey,
   type WorkspaceRuntimeDraft,
 } from '../../../lib/workspaceRuntimeSave'
-import { browserResourcesError } from '../../../lib/workspaceBrowserResources'
+import { browserRemoteResourcesError, browserResourcesError } from '../../../lib/workspaceBrowserResources'
 
 export interface WorkspaceModelRow {
   key: number
@@ -51,6 +51,16 @@ export interface WorkspaceRuntimeFormState {
   browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
   browser_gpu_device: string
   browser_gpu_method: 'auto' | 'gpus' | 'cdi'
+  browser_remote_ssh_target: string
+  browser_remote_ssh_port: number
+  browser_remote_ssh_key_path: string
+  clear_browser_remote_ssh_key_path: boolean
+  browser_remote_data_root: string
+  browser_remote_home_root: string
+  browser_remote_port_pool: string
+  browser_remote_cpus: number
+  browser_remote_memory_mb: number
+  browser_remote_internal_base_url: string
   model_sync_enabled: boolean
   model_sync_interval_minutes: number
   rows: { key: number; id: string }[]
@@ -156,6 +166,16 @@ function createRuntimeForm(config?: DshRuntimeConfig): WorkspaceRuntimeFormState
     browser_gpu_mode: fields.browser_gpu_mode,
     browser_gpu_device: fields.browser_gpu_device,
     browser_gpu_method: fields.browser_gpu_method,
+    browser_remote_ssh_target: fields.browser_remote_ssh_target,
+    browser_remote_ssh_port: fields.browser_remote_ssh_port,
+    browser_remote_ssh_key_path: fields.browser_remote_ssh_key_path,
+    clear_browser_remote_ssh_key_path: fields.clear_browser_remote_ssh_key_path,
+    browser_remote_data_root: fields.browser_remote_data_root,
+    browser_remote_home_root: fields.browser_remote_home_root,
+    browser_remote_port_pool: fields.browser_remote_port_pool,
+    browser_remote_cpus: fields.browser_remote_cpus,
+    browser_remote_memory_mb: fields.browser_remote_memory_mb,
+    browser_remote_internal_base_url: fields.browser_remote_internal_base_url,
     model_sync_enabled: fields.model_sync_enabled,
     model_sync_interval_minutes: fields.model_sync_interval_minutes,
     rows: uniqueModels.map(model => ({ key: nextRowKey++, id: model.id })),
@@ -240,9 +260,18 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
   const browserResourcesValid = computed(
     () => !browserResourcesError(state.form.browser_memory_mb, state.form.browser_cpus),
   )
+  const browserRemoteValid = computed(
+    () => !browserRemoteResourcesError(
+      state.form.browser_remote_memory_mb,
+      state.form.browser_remote_cpus,
+      state.form.browser_remote_ssh_port,
+      state.form.browser_remote_port_pool,
+    ),
+  )
   const runtimeValid = computed(
     () => Boolean(state.runtimeConfig) && idleTimeoutValid.value && !modelListError.value
-      && aiVisionValid.value && modelSyncIntervalValid.value && browserResourcesValid.value,
+      && aiVisionValid.value && modelSyncIntervalValid.value && browserResourcesValid.value
+      && browserRemoteValid.value,
   )
   const configuredGroupKeys = computed(() => new Set(state.groupConfigs.map(item => item.group_key)))
   const availableGroupOptions = computed(() =>
@@ -272,6 +301,16 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       browser_gpu_mode: state.form.browser_gpu_mode,
       browser_gpu_device: state.form.browser_gpu_device,
       browser_gpu_method: state.form.browser_gpu_method,
+      browser_remote_ssh_target: state.form.browser_remote_ssh_target,
+      browser_remote_ssh_port: state.form.browser_remote_ssh_port,
+      browser_remote_ssh_key_path: state.form.browser_remote_ssh_key_path,
+      clear_browser_remote_ssh_key_path: state.form.clear_browser_remote_ssh_key_path,
+      browser_remote_data_root: state.form.browser_remote_data_root,
+      browser_remote_home_root: state.form.browser_remote_home_root,
+      browser_remote_port_pool: state.form.browser_remote_port_pool,
+      browser_remote_cpus: state.form.browser_remote_cpus,
+      browser_remote_memory_mb: state.form.browser_remote_memory_mb,
+      browser_remote_internal_base_url: state.form.browser_remote_internal_base_url,
       model_sync_enabled: state.form.model_sync_enabled,
       model_sync_interval_minutes: state.form.model_sync_interval_minutes,
       models: modelRows.value.map(row => ({ ...row.config })).filter(model => model.id),

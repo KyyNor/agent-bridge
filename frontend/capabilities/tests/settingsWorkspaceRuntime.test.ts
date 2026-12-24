@@ -25,6 +25,9 @@ import {
   browserMemoryError,
   browserMemoryGb,
   browserMemoryMbFromGb,
+  browserPortPoolError,
+  browserRemoteResourcesError,
+  browserSshPortError,
 } from '../src/lib/workspaceBrowserResources.ts'
 
 const model: WorkspaceModelConfig = {
@@ -57,6 +60,16 @@ function draft(overrides: Partial<WorkspaceRuntimeDraft> = {}): WorkspaceRuntime
     browser_gpu_mode: 'nvidia',
     browser_gpu_device: ' 0,1 ',
     browser_gpu_method: 'cdi',
+    browser_remote_ssh_target: ' root@remote.example ',
+    browser_remote_ssh_port: 2222,
+    browser_remote_ssh_key_path: ' /root/.ssh/key ',
+    clear_browser_remote_ssh_key_path: false,
+    browser_remote_data_root: ' /var/lib/ab-remote ',
+    browser_remote_home_root: ' /mnt/nfs/home ',
+    browser_remote_port_pool: ' 58900-58949 ',
+    browser_remote_cpus: 6,
+    browser_remote_memory_mb: 10240,
+    browser_remote_internal_base_url: ' http://10.0.0.1:8765 ',
     model_sync_enabled: true,
     model_sync_interval_minutes: 15,
     models: [model, { id: '', context_window: 0, max_tokens: 0, supports_vision: false }],
@@ -78,6 +91,16 @@ test('工作台运行配置保存载荷保留全部字段、裁剪文本并过�
   assert.equal(payload.browser_gpu_mode, 'nvidia')
   assert.equal(payload.browser_gpu_device, '0,1')
   assert.equal(payload.browser_gpu_method, 'cdi')
+  assert.equal(payload.browser_remote_ssh_target, 'root@remote.example')
+  assert.equal(payload.browser_remote_ssh_port, 2222)
+  assert.equal(payload.browser_remote_ssh_key_path, '/root/.ssh/key')
+  assert.equal(payload.clear_browser_remote_ssh_key_path, false)
+  assert.equal(payload.browser_remote_data_root, '/var/lib/ab-remote')
+  assert.equal(payload.browser_remote_home_root, '/mnt/nfs/home')
+  assert.equal(payload.browser_remote_port_pool, '58900-58949')
+  assert.equal(payload.browser_remote_cpus, 6)
+  assert.equal(payload.browser_remote_memory_mb, 10240)
+  assert.equal(payload.browser_remote_internal_base_url, 'http://10.0.0.1:8765')
   assert.equal(payload.ai_vision_password, null)
   assert.equal(payload.clear_ai_vision_password, false)
   assert.equal(payload.model_sync_enabled, true)
@@ -97,6 +120,20 @@ test('工作台运行配置脏检查包含本次密码与清除开关、忽略�
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_mode: 'off' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_device: '0' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_method: 'gpus' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_ssh_target: 'root@other' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_ssh_port: 2200 })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_ssh_key_path: '/other/key' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ clear_browser_remote_ssh_key_path: true })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_data_root: '/var/lib/other' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_home_root: '/mnt/other' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_port_pool: '58910-58919' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_cpus: 8 })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_memory_mb: 12288 })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_internal_base_url: 'http://10.0.0.2:8765' })))
+  // 空白私钥输入发送 null（保留已保存路径），显式清除才发 true。
+  const emptyKey = buildWorkspaceRuntimeUpdate(draft({ browser_remote_ssh_key_path: '   ' }), null)
+  assert.equal(emptyKey.browser_remote_ssh_key_path, null)
+  assert.equal(emptyKey.clear_browser_remote_ssh_key_path, false)
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ model_sync_enabled: false })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ model_sync_interval_minutes: 30 })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ modelSyncApiKey: 'sync-secret' })))
@@ -176,4 +213,20 @@ test('远程浏览器管理员资源：内存按 GB 小数展示换算，CPU 只
   assert.match(browserCpusError(1.5), /整数/)
   assert.match(browserCpusError(0), /1–64/)
   assert.match(browserCpusError(65), /1–64/)
+})
+
+
+test('远端资源与 SSH 端口/端口池校验', () => {
+  assert.equal(browserSshPortError(22), '')
+  assert.match(browserSshPortError(0), /1–65535/)
+  assert.match(browserSshPortError(22.5), /整数/)
+  assert.equal(browserPortPoolError('58900-58949'), '')
+  assert.match(browserPortPoolError('58900'), /start-end/)
+  assert.match(browserPortPoolError('50000-60000'), /50/)
+  assert.match(browserPortPoolError('65535-1024'), /起始/)
+  assert.match(browserPortPoolError('80-90'), /1024/)
+  assert.equal(browserRemoteResourcesError(8192, 4, 22, '58900-58949'), '')
+  assert.match(browserRemoteResourcesError(8192.5, 4, 22, '58900-58949'), /整数 MB/)
+  assert.match(browserRemoteResourcesError(8192, 2.5, 22, '58900-58949'), /整数/)
+  assert.match(browserRemoteResourcesError(8192, 4, 70000, '58900-58949'), /SSH 端口/)
 })

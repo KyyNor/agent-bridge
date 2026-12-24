@@ -633,6 +633,15 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
   browser_gpu_mode TEXT NOT NULL DEFAULT 'auto',
   browser_gpu_device TEXT NOT NULL DEFAULT '',
   browser_gpu_method TEXT NOT NULL DEFAULT 'auto',
+  browser_remote_ssh_target TEXT NOT NULL DEFAULT '',
+  browser_remote_ssh_port INTEGER NOT NULL DEFAULT 22,
+  browser_remote_ssh_key_path TEXT NOT NULL DEFAULT '',
+  browser_remote_data_root TEXT NOT NULL DEFAULT '/var/lib/agent-bridge/browser',
+  browser_remote_home_root TEXT NOT NULL DEFAULT '',
+  browser_remote_port_pool TEXT NOT NULL DEFAULT '58900-58949',
+  browser_remote_cpus INTEGER NOT NULL DEFAULT 4,
+  browser_remote_memory_mb INTEGER NOT NULL DEFAULT 8192,
+  browser_remote_internal_base_url TEXT NOT NULL DEFAULT '',
   model_sync_enabled INTEGER NOT NULL DEFAULT 0,
   model_sync_interval_minutes INTEGER NOT NULL DEFAULT 10,
   model_sync_api_key TEXT NOT NULL DEFAULT '',
@@ -645,6 +654,7 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
 CREATE TABLE IF NOT EXISTS browser_user_preferences (
   user_id TEXT PRIMARY KEY,
   resolution TEXT NOT NULL DEFAULT '1600x900',
+  runtime_location TEXT NOT NULL DEFAULT 'local',
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS model_evaluation_runs (

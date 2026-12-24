@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import shlex
 import subprocess
 import threading
 import time
@@ -64,6 +65,23 @@ from agent_bridge.agent_workspace.browser_service import (
 )
 from agent_bridge.core.logging import redact_ticket_query
 from agent_bridge.core.domain import BackendUnavailable, ValidationError
+from agent_bridge.agent_workspace.browser_remote import (
+    RemoteBrowserConfig,
+    RemoteCommandError,
+    RemoteCommandResult,
+    SSHBrowserRuntime,
+    SSHTransport,
+    normalize_browser_runtime_location,
+    normalize_remote_cpus,
+    normalize_remote_internal_base_url,
+    normalize_remote_memory_mb,
+    normalize_remote_port_pool,
+    normalize_remote_root_path,
+    normalize_remote_ssh_key_path,
+    normalize_remote_ssh_port,
+    normalize_remote_ssh_target,
+    remote_cpu_gpu_plan,
+)
 
 
 _THREAD_WAIT_TIMEOUT = 10.0
@@ -3692,11 +3710,15 @@ def test_browser_preferences_api_defaults_round_trip_and_isolation(browser_app) 
         user2_headers = {"X-Agent-Bridge-User": "user2"}
         initial = client.get(path, headers=user1_headers)
         assert initial.status_code == 200, initial.text
-        assert initial.json() == {
-            "resolution": "1600x900",
-            "options": ["auto", "1280x720", "1600x900", "1920x1080"],
-            "default_resolution": "1600x900",
-        }
+        initial_body = initial.json()
+        assert initial_body["resolution"] == "1600x900"
+        assert initial_body["options"] == ["auto", "1280x720", "1600x900", "1920x1080"]
+        assert initial_body["default_resolution"] == "1600x900"
+        assert initial_body["runtime_location"] == "local"
+        assert initial_body["runtime_options"] == ["local", "remote"]
+        assert initial_body["default_runtime_location"] == "local"
+        assert initial_body["remote_configured"] is False
+        assert "尚未配置" in initial_body["remote_unavailable_reason"]
 
         cross = client.put(
             path,
@@ -3835,3 +3857,1057 @@ def test_browser_resource_normalizers_cpu_integer_and_memory_gb_decimals() -> No
     # 旧版本可能存过小数 CPU；读取时回退默认值而不是阻断启动。
     assert _saved_browser_cpus(1.5) == 2
     assert _saved_browser_cpus(3.0) == 3
+
+
+# ---------------------------------------------------------------------------
+# 远程容器运行时（阶段 A：SSH 全远端操作 + 本地端口转发 + CPU 软件编码）
+# ---------------------------------------------------------------------------
+
+REMOTE_SSH_TARGET = "root@remote.example"
+REMOTE_SSH_PORT = 2222
+REMOTE_KEY_PATH = "/root/.ssh/agent_bridge_remote"
+REMOTE_DATA_ROOT = "/var/lib/ab-remote"
+REMOTE_HOME_ROOT = "/mnt/nfs/home"
+REMOTE_PORT_POOL = "58900-58901"
+REMOTE_INTERNAL_BASE = "http://10.0.0.1:8765"
+
+
+class FakeTunnelHandle:
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.alive = True
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def terminate(self) -> None:
+        self.alive = False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return True
+
+    def kill(self) -> None:
+        self.alive = False
+
+
+class FakeSSHTransport:
+    """记录远端命令/脚本/隧道调用的 SSH 传输层替身。"""
+
+    def __init__(self, *, image_present: bool = True, runtime: str = "docker") -> None:
+        self.available = True
+        self.image_present = image_present
+        self.runtime = runtime
+        self.commands: list[dict] = []
+        self.runs: list[dict] = []
+        self.exec_calls: list[list[str]] = []
+        self.containers: dict[str, dict] = {}
+        self.networks: set[str] = set()
+        self.tunnel_calls: list[dict] = []
+        self.tunnels: dict[int, FakeTunnelHandle] = {}
+        self._next_pid = 9000
+        self.script_reject = False
+        self.tunnel_error: Exception | None = None
+
+    def run_remote(self, command: str, *, input_text=None, timeout=None) -> RemoteCommandResult:
+        self.commands.append({"command": command, "input": input_text, "timeout": timeout})
+        if not self.available:
+            return RemoteCommandResult(255, "", "ssh: connect to host remote.example failed")
+        if command.startswith("sh -c 'if command -v docker"):
+            return RemoteCommandResult(0, f"{self.runtime}\n", "")
+        if command.startswith("set -eu"):
+            if self.script_reject:
+                return RemoteCommandResult(23, "", "symlink segment")
+            return RemoteCommandResult(0, "", "")
+        if command.startswith("rm -f") or command.startswith("rm -rf"):
+            return RemoteCommandResult(0, "", "")
+        tokens = shlex.split(command)
+        if tokens and tokens[0] in {"docker", "podman"}:
+            return self._handle_cli(tokens[0], tokens[1:])
+        return RemoteCommandResult(0, "", "")
+
+    def _handle_cli(self, cli: str, args: list[str]) -> RemoteCommandResult:
+        if args[:1] == ["version"]:
+            if self.runtime == "podman":
+                return RemoteCommandResult(0, "4.9.3\n", "")
+            return RemoteCommandResult(0, "29.0.0\n", "")
+        if args[:1] == ["image"]:
+            return RemoteCommandResult(0 if self.image_present else 1, "", "" if self.image_present else "No such image")
+        if args[:2] == ["network", "inspect"]:
+            name = args[-1]
+            if name in self.networks:
+                if "-f" in args:
+                    return RemoteCommandResult(0, "false\n", "")
+                return RemoteCommandResult(0, "", "")
+            return RemoteCommandResult(1, "", "Error: No such network")
+        if args[:2] == ["network", "create"]:
+            self.networks.add(args[-1])
+            return RemoteCommandResult(0, "net-id\n", "")
+        if args[:1] == ["run"]:
+            run_args = args[2:] if args[:2] == ["run", "-d"] else args[1:]
+            name = _arg_after(run_args, "--name") or ""
+            labels = []
+            for i, token in enumerate(run_args):
+                if token == "--label" and i + 1 < len(run_args):
+                    labels.append(run_args[i + 1])
+            container_id = f"remote-cid-{len(self.runs) + 1}"
+            self.runs.append({"container_id": container_id, "args": list(run_args)})
+            self.containers[container_id] = {
+                "running": True,
+                "name": name,
+                "labels": labels,
+                "args": list(run_args),
+            }
+            return RemoteCommandResult(0, container_id + "\n", "")
+        if args[:1] == ["inspect"]:
+            ref = args[-1]
+            container = self._find(ref)
+            if container is None:
+                return RemoteCommandResult(1, "", "Error: No such container")
+            return RemoteCommandResult(0, "true\n" if container["running"] else "false\n", "")
+        if args[:1] == ["ps"]:
+            wanted = [
+                args[i + 1][len("label="):]
+                for i, token in enumerate(args)
+                if token == "--filter" and i + 1 < len(args) and args[i + 1].startswith("label=")
+            ]
+            ids = []
+            for container_id, container in self.containers.items():
+                if not container["running"]:
+                    continue
+                if all(item in container["labels"] for item in wanted):
+                    ids.append(container_id)
+            return RemoteCommandResult(0, "\n".join(ids), "")
+        if args[:1] == ["rm"]:
+            ref = args[-1]
+            container = self._find(ref)
+            if container is None:
+                return RemoteCommandResult(1, "", "Error: No such container")
+            container["running"] = False
+            container_id = next(k for k, v in self.containers.items() if v is container)
+            self.containers.pop(container_id)
+            return RemoteCommandResult(0, "", "")
+        if args[:1] == ["stop"]:
+            return RemoteCommandResult(0, "", "")
+        if args[:1] == ["logs"]:
+            return RemoteCommandResult(0, "ready\n", "")
+        if args[:1] == ["exec"]:
+            self.exec_calls.append(args)
+            return RemoteCommandResult(0, "", "")
+        return RemoteCommandResult(0, "", "")
+
+    def _find(self, ref: str):
+        if ref in self.containers:
+            return self.containers[ref]
+        for container in self.containers.values():
+            if container.get("name") == ref:
+                return container
+        return None
+
+    def start_tunnel(self, local_port: int, remote_port: int) -> FakeTunnelHandle:
+        if not self.available:
+            raise RemoteCommandError("ssh: connect to host remote.example failed")
+        if self.tunnel_error is not None:
+            raise self.tunnel_error
+        pid = self._next_pid
+        self._next_pid += 1
+        handle = FakeTunnelHandle(pid)
+        self.tunnels[pid] = handle
+        self.tunnel_calls.append({
+            "local_port": local_port,
+            "remote_port": remote_port,
+            "pid": pid,
+        })
+        return handle
+
+    def cli_commands(self, prefix: str) -> list[list[str]]:
+        result = []
+        for item in self.commands:
+            command = item["command"]
+            if command.startswith(prefix):
+                result.append(shlex.split(command))
+        return result
+
+    def scripts(self) -> list[dict]:
+        return [
+            item for item in self.commands
+            if item["command"].startswith("set -eu")
+        ]
+
+
+def _configure_remote(service, *, home: Path, linux_user: str = "linuxgroup", **overrides) -> None:
+    service.access.upsert_group(actor="root", group_key="groupa", name="A 组")
+    for user_id in ("user1", "user2"):
+        service.access.create_user(actor="root", user_id=user_id)
+        service.access.set_user_group(actor="root", user_id=user_id, group_key="groupa")
+    remote_fields = {
+        "browser_remote_ssh_target": REMOTE_SSH_TARGET,
+        "browser_remote_ssh_port": REMOTE_SSH_PORT,
+        "browser_remote_ssh_key_path": REMOTE_KEY_PATH,
+        "browser_remote_data_root": REMOTE_DATA_ROOT,
+        "browser_remote_home_root": REMOTE_HOME_ROOT,
+        "browser_remote_port_pool": REMOTE_PORT_POOL,
+        "browser_remote_cpus": 6,
+        "browser_remote_memory_mb": 10240,
+        "browser_remote_internal_base_url": REMOTE_INTERNAL_BASE,
+    }
+    remote_fields.update(overrides)
+    service.dsh_configs.save_runtime_config(
+        "root",
+        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+        idle_timeout_minutes=120,
+        base_url="http://model.internal/v1",
+        available_models=["gpt-x"],
+        browser_internal_base_url="http://host.docker.internal:8765",
+        **remote_fields,
+    )
+    service.dsh_configs.save_group_config(
+        "root",
+        group_key="groupa",
+        linux_user=linux_user,
+        default_model="gpt-x",
+        api_key="sk-secret",
+    )
+    service.dsh_configs.save_browser_preferences(
+        "user1", resolution="1600x900", runtime_location="remote"
+    )
+
+
+def _install_remote_fakes(
+    service, *, home: Path, transport: FakeSSHTransport | None = None
+) -> FakeSSHTransport:
+    fake_transport = transport or FakeSSHTransport()
+    runtimes: list[SSHBrowserRuntime] = []
+
+    def factory(remote_config):
+        runtime = SSHBrowserRuntime(remote_config, transport=fake_transport)
+        runtimes.append(runtime)
+        return runtime
+
+    service.browser._remote_runtime_factory = factory
+    service.browser._remote_runtime_instances.clear()
+    service.browser._passwd_lookup = _make_passwd_lookup(home)
+    service.browser._probe_http = lambda port, state=None: True
+    service.browser._clear_availability_cache()
+    return fake_transport
+
+
+def _mount_for(args: list[str], target_suffix: str) -> str:
+    needle = f",dst={target_suffix}"
+    for index, token in enumerate(args):
+        if token == "--mount" and index + 1 < len(args):
+            value = args[index + 1]
+            if needle in value:
+                return value
+    raise AssertionError(f"未找到挂载 {target_suffix}: {args}")
+
+
+def test_remote_runtime_helpers_normalizers_and_ssh_options(tmp_path) -> None:
+    assert normalize_browser_runtime_location("remote") == "remote"
+    assert normalize_browser_runtime_location(" local ") == "local"
+    with pytest.raises(ValidationError):
+        normalize_browser_runtime_location("cloud")
+
+    assert normalize_remote_ssh_target(" root@192.168.1.10 ") == "root@192.168.1.10"
+    assert normalize_remote_ssh_target("") == ""
+    for bad in ("root", "root@", "-oProxyCommand=evil", "root@host name", "a@b@c"):
+        with pytest.raises(ValidationError):
+            normalize_remote_ssh_target(bad)
+    assert normalize_remote_ssh_port(2222) == 2222
+    for bad_port in (0, 65536, 1.5, True, "abc"):
+        with pytest.raises(ValidationError):
+            normalize_remote_ssh_port(bad_port)
+    assert normalize_remote_ssh_key_path("/root/.ssh/key") == "/root/.ssh/key"
+    for bad_key in ("relative/key", "/root/../key", "/root/key with space", "/root/key\n"):
+        with pytest.raises(ValidationError):
+            normalize_remote_ssh_key_path(bad_key)
+    assert normalize_remote_root_path("/mnt/nfs/home/", label="home", allow_empty=True) == "/mnt/nfs/home"
+    for bad_root in ("/", "/var/../etc", "relative", "/var/ bad"):
+        with pytest.raises(ValidationError):
+            normalize_remote_root_path(bad_root, label="root", allow_empty=False)
+    assert normalize_remote_port_pool(" 58900-58949 ") == "58900-58949"
+    assert normalize_remote_port_pool("") == "58900-58949"
+    for bad_pool in ("58900", "65535-1024", "80-90", "50000-60000"):
+        with pytest.raises(ValidationError):
+            normalize_remote_port_pool(bad_pool)
+    assert normalize_remote_cpus(4) == 4
+    with pytest.raises(ValidationError):
+        normalize_remote_cpus(2.5)
+    assert normalize_remote_memory_mb(8192) == 8192
+    with pytest.raises(ValidationError):
+        normalize_remote_memory_mb(8192.5)
+    assert normalize_remote_internal_base_url(" http://10.0.0.1:8765/ ") == "http://10.0.0.1:8765"
+    with pytest.raises(ValidationError):
+        normalize_remote_internal_base_url("ftp://example.com")
+
+    config = RemoteBrowserConfig(
+        ssh_target=REMOTE_SSH_TARGET,
+        ssh_port=REMOTE_SSH_PORT,
+        ssh_key_path=REMOTE_KEY_PATH,
+        data_root=REMOTE_DATA_ROOT,
+        home_root=REMOTE_HOME_ROOT,
+        port_pool_start=58900,
+        port_pool_end=58901,
+        cpus=6,
+        memory_mb=10240,
+        internal_base_url=REMOTE_INTERNAL_BASE,
+        known_hosts_path=str(tmp_path / "known_hosts"),
+    )
+    ssh = SSHTransport(config)
+    base = ssh._base_args()
+    assert "BatchMode=yes" in base
+    assert "StrictHostKeyChecking=accept-new" in base
+    assert f"UserKnownHostsFile={config.known_hosts_path}" in base
+    assert "IdentitiesOnly=yes" in base
+    assert "-i" in base and REMOTE_KEY_PATH in base
+    assert "-p" in base and str(REMOTE_SSH_PORT) in base
+    assert base[-1] == REMOTE_SSH_TARGET
+    assert REMOTE_KEY_PATH not in config.sanitize(f"Identity file {REMOTE_KEY_PATH} not accessible")
+    assert "[ssh-key]" in config.sanitize(f"Identity file {REMOTE_KEY_PATH} not accessible")
+
+
+def test_remote_runtime_podman_unit_and_cpu_only() -> None:
+    config = RemoteBrowserConfig(
+        ssh_target=REMOTE_SSH_TARGET,
+        ssh_port=REMOTE_SSH_PORT,
+        ssh_key_path=REMOTE_KEY_PATH,
+        data_root=REMOTE_DATA_ROOT,
+        home_root=REMOTE_HOME_ROOT,
+        port_pool_start=58900,
+        port_pool_end=58901,
+        cpus=6,
+        memory_mb=10240,
+        internal_base_url=REMOTE_INTERNAL_BASE,
+        known_hosts_path="/tmp/known_hosts",
+    )
+    transport = FakeSSHTransport(runtime="podman")
+    runtime = SSHBrowserRuntime(config, transport=transport)
+    status = runtime.status()
+    assert status["available"] is True
+    assert status["runtime"] == "podman"
+    assert status["network_isolation"] == "basic_auth_only"
+    assert "remote.example" in str(status["message"])
+    runtime.ensure_network("remote-net", labels={"k": "v"})
+    create_commands = transport.cli_commands("podman network create")
+    assert create_commands and "--driver" in create_commands[0]
+    assert "com.docker.network.bridge.enable_icc=false" not in create_commands[0]
+    # 阶段 A 不探测远端 GPU，也不生成 GPU 参数。
+    assert runtime.gpu_capabilities() == {
+        "nvidia_devices": False,
+        "nvidia_runtime": False,
+        "nvidia_cdi": False,
+        "vaapi_devices": [],
+    }
+    assert not any(
+        marker in item["command"]
+        for item in transport.commands
+        for marker in ("nvidia", "/dev/dri", "gpu")
+    )
+    assert remote_cpu_gpu_plan()["effective"] == "cpu"
+    assert "阶段 A" in remote_cpu_gpu_plan()["reason"]
+
+    runtime.run_detached(["--name", "c1", "image"])
+    assert runtime.inspect_running("c1") is True
+    assert runtime.remove("c1") is True
+    assert runtime.inspect_running("c1") is False
+    assert transport.cli_commands("podman stop")
+    assert transport.cli_commands("podman rm -f")
+
+    transport.script_reject = True
+    with pytest.raises(RemoteCommandError) as excinfo:
+        runtime.ensure_subdir(REMOTE_DATA_ROOT, ["profiles", "u"], uid=1000, gid=1000)
+    assert excinfo.value.unsafe is True
+
+
+def test_remote_config_api_validation_and_key_path_redaction(browser_app) -> None:
+    app, service, _docker, _home = browser_app
+    with TestClient(app, base_url="http://localhost") as client:
+        headers = {"X-Agent-Bridge-User": "root"}
+        path = "/api/v1/agent-workspace/runtime-config"
+        current = client.get(path, headers=headers).json()
+        assert current["browser_remote_ssh_target"] == ""
+        assert current["browser_remote_ssh_port"] == 22
+        assert current["browser_remote_data_root"] == "/var/lib/agent-bridge/browser"
+        assert current["browser_remote_port_pool"] == "58900-58949"
+        assert current["browser_remote_cpus"] == 4
+        assert current["browser_remote_memory_mb"] == 8192
+        assert current["browser_remote_ssh_key_path_set"] is False
+        assert current["browser_remote_configured"] is False
+        assert "browser_remote_ssh_key_path" not in current
+
+        saved = client.put(
+            path,
+            headers=headers,
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+                "browser_remote_ssh_target": REMOTE_SSH_TARGET,
+                "browser_remote_ssh_port": REMOTE_SSH_PORT,
+                "browser_remote_ssh_key_path": REMOTE_KEY_PATH,
+                "browser_remote_data_root": REMOTE_DATA_ROOT,
+                "browser_remote_home_root": REMOTE_HOME_ROOT,
+                "browser_remote_port_pool": REMOTE_PORT_POOL,
+                "browser_remote_cpus": 6,
+                "browser_remote_memory_mb": 10240,
+                "browser_remote_internal_base_url": REMOTE_INTERNAL_BASE,
+                "expected_edit_token": current["edit_token"],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        body = saved.json()
+        assert body["browser_remote_ssh_target"] == REMOTE_SSH_TARGET
+        assert body["browser_remote_ssh_port"] == REMOTE_SSH_PORT
+        assert body["browser_remote_ssh_key_path_set"] is True
+        assert body["browser_remote_configured"] is True
+        assert body["browser_remote_data_root"] == REMOTE_DATA_ROOT
+        assert body["browser_remote_home_root"] == REMOTE_HOME_ROOT
+        assert body["browser_remote_port_pool"] == REMOTE_PORT_POOL
+        assert body["browser_remote_cpus"] == 6
+        assert body["browser_remote_memory_mb"] == 10240
+        assert body["browser_remote_internal_base_url"] == REMOTE_INTERNAL_BASE
+        assert REMOTE_KEY_PATH not in saved.text
+        assert "browser_remote_ssh_key_path" not in body
+
+        # 旧客户端省略远程字段保留已保存值，不泄露私钥路径。
+        current = client.get(path, headers=headers).json()
+        legacy = client.put(
+            path,
+            headers=headers,
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+                "expected_edit_token": current["edit_token"],
+            },
+        )
+        assert legacy.status_code == 200, legacy.text
+        assert legacy.json()["browser_remote_ssh_target"] == REMOTE_SSH_TARGET
+        assert legacy.json()["browser_remote_ssh_key_path_set"] is True
+        assert REMOTE_KEY_PATH not in legacy.text
+
+        # 显式清除私钥路径（与设置互斥）。
+        current = client.get(path, headers=headers).json()
+        conflict = client.put(
+            path,
+            headers=headers,
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+                "browser_remote_ssh_key_path": REMOTE_KEY_PATH,
+                "clear_browser_remote_ssh_key_path": True,
+                "expected_edit_token": current["edit_token"],
+            },
+        )
+        assert conflict.status_code == 400
+        current = client.get(path, headers=headers).json()
+        cleared = client.put(
+            path,
+            headers=headers,
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+                "clear_browser_remote_ssh_key_path": True,
+                "expected_edit_token": current["edit_token"],
+            },
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["browser_remote_ssh_key_path_set"] is False
+        assert cleared.json()["browser_remote_configured"] is False
+
+        for invalid in (
+            {"browser_remote_ssh_target": "root"},
+            {"browser_remote_ssh_port": 0},
+            {"browser_remote_ssh_key_path": "relative/key"},
+            {"browser_remote_data_root": "/"},
+            {"browser_remote_home_root": "relative/home"},
+            {"browser_remote_port_pool": "58900"},
+            {"browser_remote_port_pool": "50000-60000"},
+            {"browser_remote_cpus": 4.5},
+            {"browser_remote_memory_mb": 8192.5},
+            {"browser_remote_internal_base_url": "ftp://remote"},
+        ):
+            current = client.get(path, headers=headers).json()
+            rejected = client.put(
+                path,
+                headers=headers,
+                json={
+                    "web_command": current["web_command"],
+                    "idle_timeout_minutes": current["idle_timeout_minutes"],
+                    "base_url": current["base_url"],
+                    "available_models": current["available_models"],
+                    "expected_edit_token": current["edit_token"],
+                    **invalid,
+                },
+            )
+            assert rejected.status_code in {400, 422}, (invalid, rejected.status_code, rejected.text)
+
+        # 非管理员不能修改远程配置或读取远程状态摘要。
+        non_admin = client.put(
+            path,
+            headers={"X-Agent-Bridge-User": "user1"},
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+            },
+        )
+        assert non_admin.status_code in {401, 403}
+        assert client.get(
+            "/api/v1/agent-workspace/browser/remote-status",
+            headers={"X-Agent-Bridge-User": "user1"},
+        ).status_code in {401, 403}
+
+
+def test_remote_preferences_require_configuration_and_default_is_local(browser_app) -> None:
+    app, service, docker, home = browser_app
+    transport = _install_remote_fakes(service, home=home)
+    with TestClient(app, base_url="http://localhost") as client:
+        headers = {"X-Agent-Bridge-User": "user1"}
+        prefs = client.get("/api/v1/agent-workspace/browser/preferences", headers=headers)
+        assert prefs.status_code == 200
+        body = prefs.json()
+        assert body["runtime_location"] == "local"
+        assert body["remote_configured"] is False
+        rejected = client.put(
+            "/api/v1/agent-workspace/browser/preferences",
+            headers=headers,
+            json={"runtime_location": "remote"},
+        )
+        assert rejected.status_code == 400
+        assert "尚未配置" in rejected.json()["detail"]
+    # 默认本地行为不变：走本地 Docker CLI，不触碰 SSH。
+    assert service.dsh_configs.browser_runtime_for_user("user1") == "local"
+    assert transport.commands == []
+    assert docker.runs == []
+
+
+def test_remote_session_launches_container_stages_files_and_tunnels(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+
+    payload = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert payload["runtime_location"] == "remote"
+    assert docker.runs == [], "远程会话不得调用本地容器 CLI"
+    assert len(transport.runs) == 1
+    args = transport.runs[0]["args"]
+
+    # 资源来自远端配置，不是本地 2C/2G。
+    assert _arg_after(args, "--memory") == "10240m"
+    assert _arg_after(args, "--cpus") == "6"
+    # 远端 Selkies 端口发布到远端回环；本地隧道端口另从本地隧道池分配。
+    state = service.browser._read_state("user1")
+    assert state["runtime_kind"] == "remote"
+    assert state["remote_port"] == 58900
+    assert 49900 <= state["port"] < 49950
+    assert _arg_after(args, "-p") == "127.0.0.1:58900:3000"
+    assert _env_value(args, "SELKIES_ALLOWED_ORIGINS") == f"http://127.0.0.1:{state['port']}"
+
+    # home 挂载源 = 远端 home 根路径 + /linux_user，容器内仍挂到本机 identity.home。
+    assert _mount_for(args, str(linux_home)) == (
+        f"type=bind,src={REMOTE_HOME_ROOT}/linuxgroup,dst={linux_home}"
+    )
+    user_key = _user_path_key("user1")
+    assert _mount_for(args, "/config") == (
+        f"type=bind,src={REMOTE_DATA_ROOT}/profiles/{user_key},dst=/config"
+    )
+    assert _mount_for(args, BROWSER_CHROMIUM_POLICY_MOUNT_DIR) == (
+        f"type=bind,src={REMOTE_DATA_ROOT}/policies/{user_key},dst={BROWSER_CHROMIUM_POLICY_MOUNT_DIR},readonly"
+    )
+    assert _mount_for(args, "/run/agent-bridge-selkies-password") == (
+        f"type=bind,src={REMOTE_DATA_ROOT}/secrets/{user_key}.selkies-password,"
+        "dst=/run/agent-bridge-selkies-password,readonly"
+    )
+    for target in BROWSER_WM_RC_MOUNTS:
+        assert _mount_for(args, target) == (
+            f"type=bind,src={REMOTE_DATA_ROOT}/wm-rc.xml,dst={target},readonly"
+        )
+    assert _env_value(args, "SELKIES_FILE_MANAGER_PATH") == str(linux_home / "user1" / "Downloads")
+
+    # 引导 URL 使用远端显式 internal base URL，不回落 host.docker.internal。
+    chrome_cli = _env_value(args, "CHROME_CLI")
+    assert chrome_cli is not None
+    assert _chrome_cli_url(chrome_cli).startswith(
+        f"{REMOTE_INTERNAL_BASE}{BROWSER_BOOTSTRAP_PATH}?ticket="
+    )
+    assert "--add-host" not in args
+    # 安全边界与阶段 A CPU-only。
+    assert "--privileged" not in args
+    assert not any("docker.sock" in token for token in args)
+    assert "--gpus" not in args
+    assert "--device" not in args
+    assert "SELKIES_USE_CPU" not in " ".join(args)
+    assert state["gpu_effective"] == "cpu"
+    assert "阶段 A" in state["gpu_reason"]
+
+    # 远端受管文件：策略 0600、密钥 0600、wm-rc 0644、目录 0700，属主为映射 uid/gid。
+    scripts = transport.scripts()
+    policy_path = f"{REMOTE_DATA_ROOT}/policies/{user_key}/{BROWSER_DOWNLOAD_POLICY_FILENAME}"
+    policy_script = next(
+        (item for item in scripts if policy_path in item["command"]), None
+    )
+    assert policy_script is not None
+    assert "chmod 600" in policy_script["command"]
+    assert f"chown {os.getuid()}:{os.getgid()}" in policy_script["command"]
+    assert json.loads(policy_script["input"]) == {
+        "DownloadDirectory": str(linux_home / "user1" / "Downloads")
+    }
+    secret_path = f"{REMOTE_DATA_ROOT}/secrets/{user_key}.selkies-password"
+    secret_script = next(
+        (item for item in scripts if secret_path in item["command"]), None
+    )
+    assert secret_script is not None
+    assert "chmod 600" in secret_script["command"]
+    assert secret_script["input"] == state["selkies_password"]
+    wm_script = next(
+        (item for item in scripts if f"{REMOTE_DATA_ROOT}/wm-rc.xml" in item["command"]), None
+    )
+    assert wm_script is not None
+    assert "chmod 644" in wm_script["command"]
+    assert "<openbox_config" in wm_script["input"]
+    download_dir_script = next(
+        (
+            item for item in scripts
+            if "seg=linuxgroup" in item["command"]
+            and "seg=user1" in item["command"]
+            and "seg=Downloads" in item["command"]
+            and "chmod 700" in item["command"]
+        ),
+        None,
+    )
+    assert download_dir_script is not None
+    assert REMOTE_HOME_ROOT in download_dir_script["command"]
+
+    # SSH 本地端口转发：local -> remote，状态记录 pid；代理仍连本机回环。
+    assert len(transport.tunnel_calls) == 1
+    tunnel = transport.tunnel_calls[0]
+    assert tunnel["local_port"] == state["port"]
+    assert tunnel["remote_port"] == 58900
+    assert state["tunnel_pid"] == tunnel["pid"]
+    proxy = service.browser.require_proxy_target("user1")
+    assert proxy is not None
+    assert proxy["target"] == f"http://127.0.0.1:{state['port']}"
+    assert proxy["authorization"].startswith("Basic ")
+    assert service.browser.status("user1")["status"] == "running"
+    assert service.browser.status("user1")["runtime_location"] == "remote"
+
+    # 管理端状态列表不泄露 Selkies 密钥与 SSH 私钥路径。
+    listed = service.browser.list_runtimes("root")
+    assert len(listed) == 1
+    assert listed[0]["runtime_kind"] == "remote"
+    assert listed[0]["selkies_auth_enabled"] is True
+    dumped = json.dumps(listed, ensure_ascii=False)
+    assert "selkies_password" not in dumped
+    assert REMOTE_KEY_PATH not in dumped
+    assert "remote_key_path" not in dumped
+
+
+def test_remote_runtime_switch_rebuilds_and_isolates_users(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    # 先把 user1 改回本地，验证默认/本地与远程切换会停止旧运行时容器并重建。
+    service.dsh_configs.save_browser_preferences(
+        "user1", resolution="1600x900", runtime_location="local"
+    )
+    docker = _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+    local_cid = docker.runs[0]["container_id"]
+    assert service.browser._read_state("user1")["runtime_kind"] == "local"
+    assert transport.runs == []
+
+    # 切换运行位置 -> 停止本地旧容器并在远端重建。
+    service.dsh_configs.save_browser_preferences(
+        "user1", runtime_location="remote"
+    )
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert docker.containers[local_cid]["running"] is False
+    assert len(transport.runs) == 1
+    first_remote_cid = transport.runs[0]["container_id"]
+    assert service.browser._read_state("user1")["runtime_kind"] == "remote"
+
+    # 与 user1 隔离：user2 保持本地，走本地 Docker，不触碰 SSH 隧道。
+    service.browser.ensure_session(
+        "user2",
+        user_name="用户二",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 2
+    assert service.browser._read_state("user2")["runtime_kind"] == "local"
+    assert service.browser._read_state("user2")["port"] != 58900
+    assert len(transport.runs) == 1
+
+    # 分辨率变化：远程旧容器被停止并按新分辨率重建（端口/隧道重建）。
+    service.dsh_configs.save_browser_preferences("user1", resolution="1920x1080")
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(transport.runs) == 2
+    second_remote_cid = transport.runs[1]["container_id"]
+    assert first_remote_cid not in transport.containers
+    _assert_browser_stream_env(transport.runs[1]["args"], resolution="1920x1080")
+    assert transport.tunnels[transport.tunnel_calls[0]["pid"]].alive is False
+    assert len(transport.tunnel_calls) == 2
+
+    # 管理员修改远端 CPU/内存 -> digest 变化，下次进入重建并使用新资源。
+    current = service.dsh_configs.get_runtime_config("root")
+    service.dsh_configs.save_runtime_config(
+        "root",
+        web_command=current["web_command"],
+        idle_timeout_minutes=current["idle_timeout_minutes"],
+        base_url=current["base_url"],
+        available_models=current["available_models"],
+        browser_remote_cpus=8,
+        browser_remote_memory_mb=12288,
+        expected_edit_token=current["edit_token"],
+    )
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(transport.runs) == 3
+    third_args = transport.runs[2]["args"]
+    assert _arg_after(third_args, "--cpus") == "8"
+    assert _arg_after(third_args, "--memory") == "12288m"
+    assert second_remote_cid not in transport.containers
+
+    # 切回本地：停止远端容器并重建本地容器，远端状态不再混用。
+    service.dsh_configs.save_browser_preferences(
+        "user1", runtime_location="local"
+    )
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 3
+    assert transport.runs[2]["container_id"] not in transport.containers
+    assert service.browser._read_state("user1")["runtime_kind"] == "local"
+    assert service.browser._read_state("user1")["cpus"] == 2
+    assert service.browser._read_state("user1")["memory_mb"] == 2048
+
+
+def test_remote_digest_tracks_runtime_remote_config_and_resolution(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    config = service.browser._config()
+    remote_config = service.browser._remote_config(config)
+    assert remote_config is not None
+    download = browser_download_dir(linux_home, "user1")
+    base = service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        download_dir=download,
+        runtime_location="remote",
+        remote_config=remote_config,
+    )
+    assert base == service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        download_dir=download,
+        runtime_location="remote",
+        remote_config=remote_config,
+    )
+    local = service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        download_dir=download,
+        runtime_location="local",
+        remote_config=remote_config,
+    )
+    assert base != local
+    assert base != service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        download_dir=download,
+        resolution="auto",
+        runtime_location="remote",
+        remote_config=remote_config,
+    )
+    changed = RemoteBrowserConfig(
+        ssh_target=REMOTE_SSH_TARGET,
+        ssh_port=REMOTE_SSH_PORT,
+        ssh_key_path=REMOTE_KEY_PATH,
+        data_root=REMOTE_DATA_ROOT,
+        home_root="/mnt/other-home",
+        port_pool_start=58900,
+        port_pool_end=58901,
+        cpus=8,
+        memory_mb=10240,
+        internal_base_url=REMOTE_INTERNAL_BASE,
+        known_hosts_path=remote_config.known_hosts_path,
+    )
+    assert base != service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        download_dir=download,
+        runtime_location="remote",
+        remote_config=changed,
+    )
+
+
+def test_remote_unreachable_preserves_state_reconnects_and_stop_all_isolation(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(transport.runs) == 1
+    state = service.browser._read_state("user1")
+    first_pid = state["tunnel_pid"]
+
+    # 隧道进程意外退出：代理访问会重连本地端口转发并更新状态。
+    transport.tunnels[first_pid].alive = False
+    proxy = service.browser.require_proxy_target("user1")
+    assert proxy is not None
+    assert len(transport.tunnel_calls) == 2
+    state = service.browser._read_state("user1")
+    assert state["tunnel_pid"] == transport.tunnel_calls[1]["pid"]
+    assert state["tunnel_pid"] != first_pid
+
+    # 远端不可达：可用性明确报错，不删除状态，不误动本地与其他用户容器。
+    transport.available = False
+    service.browser._clear_availability_cache()
+    availability = service.browser.availability(user_id="user1")
+    assert availability["runtime_location"] == "remote"
+    assert availability["available"] is False
+    assert "远程" in availability["reason"]
+    with pytest.raises(BackendUnavailable):
+        service.browser.ensure_session(
+            "user1",
+            user_name="用户一",
+            agent="dsh",
+            scope="personal",
+            profile_key=None,
+            target_path="/agent-workspace/",
+        )
+    assert service.browser._read_state("user1") is not None
+    with service.browser._lock:
+        service.browser._target_cache.clear()
+    assert service.browser.require_proxy_target("user1") is None
+    assert service.browser._read_state("user1") is not None
+    stopped = service.browser.stop_user_session("user1")
+    assert stopped["stopped"] is False
+    assert service.browser._read_state("user1") is not None
+
+    # 另一个用户使用本地运行时；stop_all 只清理本地状态，远端不可达时保留其状态。
+    service.dsh_configs.save_browser_preferences(
+        "user2", runtime_location="local"
+    )
+    service.browser.ensure_session(
+        "user2",
+        user_name="用户二",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(docker.runs) == 1
+    assert service.browser._read_state("user2") is not None
+    service.browser.stop_all()
+    assert service.browser._read_state("user2") is None
+    assert service.browser._read_state("user1") is not None
+    assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
+
+    # 远端恢复后复用原状态/容器并重建隧道，不重复启动容器。
+    transport.available = True
+    service.browser._clear_availability_cache()
+    service.browser._autostart_suppressed_until.clear()
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert len(transport.runs) == 1
+    assert len(transport.tunnel_calls) == 3
+    assert service.browser._read_state("user1")["status"] == "running"
+
+
+def test_remote_recover_cleans_containers_files_state_and_tunnels(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    service.dsh_configs.save_browser_preferences(
+        "user2", resolution="1600x900", runtime_location="remote"
+    )
+    _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    for user_id, user_name in (("user1", "用户一"), ("user2", "用户二")):
+        service.browser.ensure_session(
+            user_id,
+            user_name=user_name,
+            agent="dsh",
+            scope="personal",
+            profile_key=None,
+            target_path="/agent-workspace/",
+        )
+    assert len(transport.runs) == 2
+    assert {call["remote_port"] for call in transport.tunnel_calls} == {58900, 58901}
+    tunnel_pids = [call["pid"] for call in transport.tunnel_calls]
+    result = service.browser.recover()
+    assert result == {"stopped": 2, "cleaned": 2}
+    assert transport.containers == {}
+    assert service.browser._read_state("user1") is None
+    assert service.browser._read_state("user2") is None
+    assert all(not transport.tunnels[pid].alive for pid in tunnel_pids)
+    cleanup_scripts = [
+        item["command"] for item in transport.scripts()
+        if "rm -f" in item["command"] or "rm -rf" in item["command"]
+    ]
+    assert any("selkies-password" in script for script in cleanup_scripts)
+    assert any("policies/" in script for script in cleanup_scripts)
+    # 启动恢复后再次 recover 不触发任何容器命令。
+    before = len(transport.commands)
+    assert service.browser.recover() == {"stopped": 0, "cleaned": 0}
+    assert len(transport.commands) == before
+
+
+def test_remote_unsafe_path_validation_rejects_and_cleans_state(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    transport.script_reject = True
+    with pytest.raises(ValidationError) as excinfo:
+        service.browser.ensure_session(
+            "user1",
+            user_name="用户一",
+            agent="dsh",
+            scope="personal",
+            profile_key=None,
+            target_path="/agent-workspace/",
+        )
+    assert "不安全" in str(excinfo.value)
+    assert transport.runs == []
+    assert service.browser._read_state("user1") is None
+
+
+def test_remote_status_api_requires_admin_and_hides_key_path(
+    browser_app
+) -> None:
+    app, service, _docker, home = browser_app
+    transport = _install_remote_fakes(service, home=home)
+    with TestClient(app, base_url="http://localhost") as client:
+        root_headers = {"X-Agent-Bridge-User": "root"}
+        unconfigured = client.get(
+            "/api/v1/agent-workspace/browser/remote-status", headers=root_headers
+        )
+        assert unconfigured.status_code == 200, unconfigured.text
+        assert unconfigured.json()["configured"] is False
+        assert unconfigured.json()["available"] is False
+
+        current = client.get(
+            "/api/v1/agent-workspace/runtime-config", headers=root_headers
+        ).json()
+        saved = client.put(
+            "/api/v1/agent-workspace/runtime-config",
+            headers=root_headers,
+            json={
+                "web_command": current["web_command"],
+                "idle_timeout_minutes": current["idle_timeout_minutes"],
+                "base_url": current["base_url"],
+                "available_models": current["available_models"],
+                "browser_remote_ssh_target": REMOTE_SSH_TARGET,
+                "browser_remote_ssh_port": REMOTE_SSH_PORT,
+                "browser_remote_ssh_key_path": REMOTE_KEY_PATH,
+                "browser_remote_data_root": REMOTE_DATA_ROOT,
+                "browser_remote_home_root": REMOTE_HOME_ROOT,
+                "browser_remote_port_pool": REMOTE_PORT_POOL,
+                "browser_remote_cpus": 6,
+                "browser_remote_memory_mb": 10240,
+                "browser_remote_internal_base_url": REMOTE_INTERNAL_BASE,
+                "expected_edit_token": current["edit_token"],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        status = client.get(
+            "/api/v1/agent-workspace/browser/remote-status", headers=root_headers
+        )
+        assert status.status_code == 200, status.text
+        body = status.json()
+        assert body["configured"] is True
+        assert body["available"] is True
+        assert body["reason"] == ""
+        assert body["ssh_target"] == REMOTE_SSH_TARGET
+        assert body["ssh_port"] == REMOTE_SSH_PORT
+        assert body["cpus"] == 6
+        assert body["memory_mb"] == 10240
+        assert body["runtime"]["runtime"] == "docker"
+        assert REMOTE_KEY_PATH not in status.text
+        assert "ssh_key_path" not in body
+
+        transport.available = False
+        failed = client.get(
+            "/api/v1/agent-workspace/browser/remote-status", headers=root_headers
+        )
+        assert failed.status_code == 200, failed.text
+        assert failed.json()["configured"] is True
+        assert failed.json()["available"] is False
+        assert "远程 Docker 不可用" in failed.json()["reason"]
+        assert REMOTE_KEY_PATH not in failed.text

@@ -377,7 +377,7 @@ async function stopRuntime() {
               >{{ option.hint }}</p>
             </div>
             <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
-            <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。点击「远程浏览器」右侧齿轮可设置分辨率（按账号保存，下次启动生效）。</p>
+            <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。点击「远程浏览器」右侧齿轮可设置运行位置（本地 / 远程）与分辨率（按账号保存，下次启动生效）。</p>
           </fieldset>
         </div>
 

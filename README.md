@@ -277,8 +277,48 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   可访问、容器内驱动支持。实测参考（`docs/design/remote-browser-remote-runtime-and-gpu.html`）：
   同机 NVENC 把编码进程 CPU 从约 19.4% 降到 4.7%（DSH 场景总 CPU 23.3% → 17.1%），显存增量
   约 299 MB；同卡大模型推理影响为低个位数百分比～噪声级，但仍建议每会话预留约 0.5 GB
-  显存并优先核显 VAAPI/第二块 GPU，同时留意 GeForce 并发 NVENC 会话上限。远程容器运行时
-  （另一台机器运行容器）目前仅有设计文档，尚未实现。
+  显存并优先核显 VAAPI/第二块 GPU，同时留意 GeForce 并发 NVENC 会话上限。GPU 透传只作用于
+  本地运行时；远程运行时阶段 A 仅支持 CPU 软件编码，不传 GPU 参数也不探测远端 GPU。
+- **远程容器运行时（阶段 A：CPU 软件编码 + SSH 全远端操作）**：默认所有用户运行位置为
+  `local`（本地运行时行为不变）。管理员在「系统设置 › Agent 工作台 › 远程浏览器」的「远程
+  运行时」分组配置 `browser_remote_ssh_target`（`root@host`）、`browser_remote_ssh_port`
+  （默认 22）、`browser_remote_ssh_key_path`（仅保存路径，只写不回显；API 仅返回
+  `browser_remote_ssh_key_path_set`，不进入日志/前端/实例列表）、`browser_remote_data_root`
+  （默认 `/var/lib/agent-bridge/browser`）、`browser_remote_home_root`、
+  `browser_remote_port_pool`（默认 `58900-58949`）、`browser_remote_cpus`（默认 4，整数）、
+  `browser_remote_memory_mb`（界面按 GB 小数展示/输入，默认 8192 MB）与
+  `browser_remote_internal_base_url`（远端必填，绝不回落 `host.docker.internal`）；写入
+  严格校验并纳入编辑令牌快照，读取对非法旧值宽松回落。远程配置不完整时用户端「远程」选项
+  禁用并显示原因，保持本地；`GET /api/v1/agent-workspace/browser/remote-status`（仅管理员）
+  返回远程配置/运行时/镜像状态摘要（不含私钥路径）。
+  用户级运行位置偏好保存在 `browser_user_preferences.runtime_location`（默认 `local`），与
+  分辨率共用 `GET/PUT /api/v1/agent-workspace/browser/preferences`；入口浏览器按钮右侧设置
+  面板提供「运行位置：本地 / 远程」与分辨率，保存后下次启动生效；远程未配置时拒绝保存
+  `remote`，已保存但管理员后来移除配置时自动回落本地且不阻断本地使用。运行位置、远程配置、
+  分辨率、资源与内部访问地址纳入 `config_digest`；切换运行位置会停止旧运行时中的容器并在
+  目标运行时重建，不迁移容器数据（本地 `/config` 与远端数据根分别持久化）；不同运行位置
+  状态互不混用。远端不可达时明确报错（会话启动/状态返回原因，代理返回不可用）并保留本地
+  状态文件、隧道记录与其他用户容器；`recover()` / `stop_all()` 仅在确认远端删除成功后移除
+  对应状态。
+  SSH 连接使用 `BatchMode=yes`、`StrictHostKeyChecking=accept-new`、持久
+  `run/browser-remote/known_hosts`（首次记录 host key，之后严格校验）、`IdentitiesOnly=yes`、
+  私钥路径、端口与连接/命令超时；远端 `docker`/`podman` 生命周期（run/inspect/rm/ps/list/
+  logs/exec/network/image）及受管文件写入全部经 SSH 执行。容器挂载源为
+  `<remote_home_root>/<linux_user>` 映射到容器内本机 `identity.home`；远端数据根下按用户
+  路径键保存 `profiles/<key>`（`/config`）、`policies/<key>`（目录 0700、策略文件 0600）、
+  `secrets/<key>.selkies-password`（0600，仅本次启动有效）与 `wm-rc.xml`（0644），均以映射
+  uid/gid 原子写入；远端目录逐段用 shell `-L` 校验拒绝软链/非目录/越界（等价检查；远端
+  主机管理员与共享文件系统仍属受信边界）。远端 Selkies 端口发布到远端 `127.0.0.1:<远端
+  端口池端口>`，服务为每个运行容器维护本机 SSH 本地转发
+  `ssh -N -L 127.0.0.1:<本地隧道端口>:127.0.0.1:<远端端口>`（本地端口池
+  `49900-49949`，与本地容器端口池隔离），隧道意外退出时代理访问会重连并更新状态；状态
+  记录 `runtime_kind`/`runtime_endpoint`/`remote_port`/`tunnel_pid` 等，`Port` 指向本地
+  隧道端口，现有 `/agent-browser/` 代理、同源校验与 Selkies Basic Auth 逻辑不变，容器
+  `SELKIES_ALLOWED_ORIGINS` 使用本地隧道端口。远端模式不添加 `--add-host
+  host.docker.internal`，容器引导 URL 使用远端内部访问地址；禁止 `--privileged`、
+  `--network host`、挂载 docker.sock、放宽 TLS 校验或仅按根标签之外的条件清理远端容器。
+  已知未覆盖：未在真实远端 SSH 主机/Docker/Podman 上端到端实测，当前离线测试使用 fake SSH
+  传输层覆盖命令、受管文件、隧道、探测、切换与降级；远端 GPU 透传留待阶段 B。
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带

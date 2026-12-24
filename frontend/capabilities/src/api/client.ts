@@ -140,7 +140,8 @@ import type {
   WorkspaceRuntimeStopResult,
   WorkspaceBrowserSession,
   WorkspaceBrowserPreferences,
-  WorkspaceBrowserResolution,
+  WorkspaceBrowserPreferencesUpdate,
+  WorkspaceBrowserRemoteStatus,
   WorkspaceBrowserStatus,
 } from './types'
 import { reportAuthenticationRequired } from '../lib/accessFeedback'
@@ -581,8 +582,10 @@ export const api = {
     get<WorkspaceBrowserStatus>('/agent-workspace/browser/status'),
   getBrowserPreferences: () =>
     get<WorkspaceBrowserPreferences>('/agent-workspace/browser/preferences'),
-  saveBrowserPreferences: (resolution: WorkspaceBrowserResolution) =>
-    put<WorkspaceBrowserPreferences>('/agent-workspace/browser/preferences', { resolution }),
+  saveBrowserPreferences: (updates: WorkspaceBrowserPreferencesUpdate) =>
+    put<WorkspaceBrowserPreferences>('/agent-workspace/browser/preferences', updates),
+  getBrowserRemoteStatus: () =>
+    get<WorkspaceBrowserRemoteStatus>('/agent-workspace/browser/remote-status'),
   browseTerminalDirectories: (agent: WorkspaceAgent, path?: string) =>
     get<TerminalDirectoryListing>(`/agent-workspace/terminal/${agent}/directories${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   startTerminal: (agent: WorkspaceAgent, directory: string, profileKey: string | null) =>

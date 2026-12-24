@@ -501,6 +501,16 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "browser_gpu_mode": "TEXT NOT NULL DEFAULT 'auto'",
             "browser_gpu_device": "TEXT NOT NULL DEFAULT ''",
             "browser_gpu_method": "TEXT NOT NULL DEFAULT 'auto'",
+            # 远程浏览器远程容器运行时（SSH 全远端操作；阶段 A 仅 CPU）。
+            "browser_remote_ssh_target": "TEXT NOT NULL DEFAULT ''",
+            "browser_remote_ssh_port": "INTEGER NOT NULL DEFAULT 22",
+            "browser_remote_ssh_key_path": "TEXT NOT NULL DEFAULT ''",
+            "browser_remote_data_root": "TEXT NOT NULL DEFAULT '/var/lib/agent-bridge/browser'",
+            "browser_remote_home_root": "TEXT NOT NULL DEFAULT ''",
+            "browser_remote_port_pool": "TEXT NOT NULL DEFAULT '58900-58949'",
+            "browser_remote_cpus": "INTEGER NOT NULL DEFAULT 4",
+            "browser_remote_memory_mb": "INTEGER NOT NULL DEFAULT 8192",
+            "browser_remote_internal_base_url": "TEXT NOT NULL DEFAULT ''",
             # LiteLLM 模型目录定时同步配置与最近执行状态。
             "model_sync_enabled": "INTEGER NOT NULL DEFAULT 0",
             "model_sync_interval_minutes": "INTEGER NOT NULL DEFAULT 10",
@@ -510,6 +520,11 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "model_sync_last_error": "TEXT NOT NULL DEFAULT ''",
             "model_sync_last_summary_json": "TEXT NOT NULL DEFAULT '{}'",
         },
+    )
+    store._ensure_columns(
+        conn,
+        "browser_user_preferences",
+        {"runtime_location": "TEXT NOT NULL DEFAULT 'local'"},
     )
     store._ensure_columns(conn, "dsh_group_configs", {"default_model": "TEXT NOT NULL DEFAULT ''"})
     _backfill_dsh_public_llm_config(conn)

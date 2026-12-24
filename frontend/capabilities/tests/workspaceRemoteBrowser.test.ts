@@ -76,6 +76,19 @@ test('系统管理页提供远程浏览器容器配置项', () => {
     /compute,video,utility/,
     /当前账号/,
     /远程浏览器/,
+    /browser_remote_ssh_target/,
+    /browser_remote_ssh_port/,
+    /browser_remote_ssh_key_path/,
+    /browser_remote_data_root/,
+    /browser_remote_home_root/,
+    /browser_remote_port_pool/,
+    /browser_remote_cpus/,
+    /browser_remote_memory_mb/,
+    /browser_remote_internal_base_url/,
+    /getBrowserRemoteStatus/,
+    /阶段 A 仅 CPU/,
+    /本地运行时/,
+    /远程运行时/,
   ]) {
     assert.match(config, pattern)
   }
@@ -107,11 +120,17 @@ test('远程浏览器用户分辨率设置：分段齿轮按钮、四个选项�
   assert.match(control, /aria-label="远程浏览器设置"/)
   assert.match(control, /Settings/)
   assert.match(control, /BROWSER_RESOLUTION_OPTIONS/)
+  assert.match(control, /BROWSER_RUNTIME_LOCATION_OPTIONS/)
   assert.match(control, /下次启动/)
   assert.match(control, /重建/)
+  assert.match(control, /不迁移容器数据/)
   assert.match(control, /api\.getBrowserPreferences/)
   assert.match(control, /api\.saveBrowserPreferences/)
+  assert.match(control, /remote_configured/)
+  assert.match(control, /remote_unavailable_reason/)
+  assert.match(control, /运行位置/)
   assert.match(client, /\/agent-workspace\/browser\/preferences/)
+  assert.match(client, /\/agent-workspace\/browser\/remote-status/)
 })
 
 test('管理员远程浏览器资源：内存按 GB 小数、CPU 整数', () => {
