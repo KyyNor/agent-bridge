@@ -129,6 +129,7 @@ import type {
   DshRuntimeConfigUpdate,
   WorkspaceModelFetchRequest,
   WorkspaceModelFetchResult,
+  WorkspaceModelSyncResult,
   DshRuntimeStatus,
   TerminalDirectoryListing,
   DshWorkspaceAuthorization,
@@ -537,6 +538,8 @@ export const api = {
     put<DshRuntimeConfig>('/agent-workspace/runtime-config', config),
   fetchDshRuntimeModels: (payload: WorkspaceModelFetchRequest) =>
     post<WorkspaceModelFetchResult>('/agent-workspace/runtime-config/models', payload),
+  syncDshRuntimeModels: () =>
+    post<WorkspaceModelSyncResult>('/agent-workspace/runtime-config/models/sync', {}),
   listDshGroupConfigs: () =>
     get<{ configs: DshGroupConfig[] }>('/agent-workspace/group-configs').then(payload => payload.configs),
   saveDshGroupConfig: (groupKey: string, config: DshGroupConfigUpdate) =>

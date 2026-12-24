@@ -104,6 +104,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
         service.codegraph_scheduler.start()
         service.understand_scheduler.start()
         service.plugin_update_scheduler.start()
+        service.model_sync_scheduler.start()
         interrupted_uploads = service.store.recover_interrupted_document_uploads()
         if interrupted_uploads:
             logger.info("恢复待核对的文档上传任务 count=%s", interrupted_uploads)
@@ -144,6 +145,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
             ShutdownStep("codegraph_scheduler", service.codegraph_scheduler.stop),
             ShutdownStep("understand_scheduler", service.understand_scheduler.stop),
             ShutdownStep("plugin_update_scheduler", service.plugin_update_scheduler.stop),
+            ShutdownStep("model_sync_scheduler", service.model_sync_scheduler.stop),
             ShutdownStep("doc_sync_scheduler", service.doc_sync_scheduler.stop),
             ShutdownStep("workflow_scheduler", service.workflow_scheduler.stop),
             ShutdownStep("data_retention_scheduler", service.data_retention_scheduler.stop),

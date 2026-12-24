@@ -88,6 +88,12 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     browser_memory_mb: int | None = Field(default=None, ge=256, le=65536)
     browser_cpus: float | None = Field(default=None, ge=0.1, le=64)
     browser_internal_base_url: str | None = Field(default=None, max_length=2048)
+    # LiteLLM 模型目录定时同步；语义同 pi_web_command：None = 未携带保留原值。
+    model_sync_enabled: bool | None = None
+    model_sync_interval_minutes: int | None = Field(default=None, ge=1, le=1440)
+    # 专用 API Key 只写不回显；刻意不加长度/格式约束避免 422 回显密钥。
+    model_sync_api_key: str | None = None
+    clear_model_sync_api_key: bool = False
     expected_edit_token: str | None = None
 
 

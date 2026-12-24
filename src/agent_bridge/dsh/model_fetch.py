@@ -2,9 +2,10 @@
 
 主接口为 ``GET {base_url}/models``（vLLM 直通时通常带 ``max_model_len``；
 Bifrost 直通通道会透传 ``context_length`` / ``max_input_tokens``）。主接口
-缺少上下文或图片元数据时，依次尝试管理接口 ``GET /api/models/details`` 与
-单模型 ``GET {base_url}/models/{id}``；兜底查询受总时限与次数上限约束，这些
-接口不可用、鉴权失败或格式不符时静默跳过，不影响主列表结果。
+缺少上下文或图片元数据时，依次尝试 LiteLLM 详情接口 ``GET /model/info``
+（仅定时同步路径启用）、管理接口 ``GET /api/models/details`` 与单模型
+``GET {base_url}/models/{id}``；兜底查询受总时限与次数上限约束，这些接口
+不可用、鉴权失败或格式不符时静默跳过，不影响主列表结果。
 
 API Key 只用于本次请求的 Authorization 头，不写入日志、异常或返回值。
 """
@@ -55,6 +56,28 @@ class _ModelEntry:
             self.max_output_tokens = _first_positive(source, _OUTPUT_KEYS)
         if self.supports_vision is None:
             self.supports_vision = _supports_vision(source)
+
+    def apply_litellm_info(self, entry: dict[str, Any]) -> None:
+        """应用 LiteLLM ``/model/info`` 条目：元数据位于 ``model_info`` 子对象。"""
+        info = entry.get("model_info")
+        info = info if isinstance(info, dict) else {}
+        if not self.context_window:
+            window = _context_window(info) or _context_window(entry)
+            if window:
+                self.context_window = window
+                self.context_source = "model_info"
+        if not self.max_output_tokens:
+            output = _first_positive(
+                info, ("max_output_tokens", "max_completion_tokens", "max_tokens")
+            ) or _first_positive(
+                entry, ("max_output_tokens", "max_completion_tokens", "max_tokens")
+            )
+            if output:
+                self.max_output_tokens = output
+        if self.supports_vision is None:
+            vision = info.get("supports_vision")
+            if isinstance(vision, bool):
+                self.supports_vision = vision
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -162,7 +185,7 @@ def _supports_vision(entry: dict[str, Any]) -> bool | None:
 
 
 def _model_id(entry: dict[str, Any]) -> str:
-    for key in ("id", "model_id", "model", "name"):
+    for key in ("id", "model_id", "model_name", "model", "name"):
         value = entry.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
@@ -328,8 +351,8 @@ def _fetch_primary(
     return _primary_entries(payload)
 
 
-def _management_details_url(endpoint: str) -> str:
-    """保留 Base URL 的反向代理前缀，只把 OpenAI ``/v1`` 段换成管理接口。"""
+def _management_base(endpoint: str) -> str:
+    """保留 Base URL 的反向代理前缀，去掉末尾 OpenAI ``/v1`` 段。"""
     parsed = urlparse(endpoint)
     path = parsed.path.rstrip("/")
     if path.endswith("/v1"):
@@ -339,7 +362,116 @@ def _management_details_url(endpoint: str) -> str:
     else:
         prefix = path
     prefix = prefix.rstrip("/")
-    return f"{parsed.scheme}://{parsed.netloc}{prefix}/api/models/details"
+    return f"{parsed.scheme}://{parsed.netloc}{prefix}"
+
+
+def _management_details_url(endpoint: str) -> str:
+    """保留 Base URL 的反向代理前缀，只把 OpenAI ``/v1`` 段换成管理接口。"""
+    return f"{_management_base(endpoint)}/api/models/details"
+
+
+def _model_info_urls(endpoint: str) -> list[str]:
+    """LiteLLM 详情接口候选地址：优先剥掉 ``/v1``，404 时回退 ``/v1/model/info``。"""
+    urls = [f"{_management_base(endpoint)}/model/info"]
+    fallback = f"{endpoint}/model/info"
+    if fallback not in urls:
+        urls.append(fallback)
+    return urls
+
+
+def _is_meaningful(value: Any) -> bool:
+    """合并同名 deployment 时判断字段是否可覆盖缺失值。"""
+    if isinstance(value, bool):
+        return True
+    if value is None or value == "" or value == 0:
+        return False
+    if isinstance(value, (list, dict)):
+        return bool(value)
+    return True
+
+
+def _merge_info_entry(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """确定性合并同名 deployment：已有非空字段优先，缺失字段由后续条目补齐。"""
+    merged = dict(existing)
+    for key, value in incoming.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_info_entry(merged[key], value)
+        elif key not in merged or (not _is_meaningful(merged[key]) and _is_meaningful(value)):
+            merged[key] = value
+    return merged
+
+
+def _model_info_entries(payload: Any) -> dict[str, dict[str, Any]]:
+    """解析 LiteLLM ``/model/info`` 响应，按 ``model_name`` 合并多个 deployment。"""
+    raw = payload.get("data", payload) if isinstance(payload, dict) else payload
+    if not isinstance(raw, list):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        identifier = _model_id(item)
+        if not identifier:
+            continue
+        existing = result.get(identifier)
+        result[identifier] = _merge_info_entry(existing, item) if existing else dict(item)
+    return result
+
+
+def _fetch_model_info(
+    client: httpx.Client,
+    endpoint: str,
+    headers: dict[str, str],
+    *,
+    deadline: float,
+) -> dict[str, dict[str, Any]]:
+    """拉取 LiteLLM ``/model/info``；任何失败只告警并降级为空字典。"""
+    urls = _model_info_urls(endpoint)
+    for index, url in enumerate(urls):
+        timeout = _remaining_timeout(deadline)
+        if timeout <= 0:
+            logger.warning("LiteLLM /model/info 查询达到总时限，降级为 /models 元数据")
+            return {}
+        safe_url = redact_base_url(url)
+        try:
+            response = client.get(url, headers=headers, timeout=timeout)
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "LiteLLM /model/info 查询失败，降级为 /models 元数据 url=%s error=%s",
+                safe_url,
+                type(exc).__name__,
+            )
+            return {}
+        if 200 <= response.status_code < 300:
+            try:
+                payload = response.json()
+            except ValueError:
+                logger.warning(
+                    "LiteLLM /model/info 响应不是合法 JSON，降级为 /models 元数据 url=%s",
+                    safe_url,
+                )
+                return {}
+            entries = _model_info_entries(payload)
+            raw = payload.get("data", payload) if isinstance(payload, dict) else payload
+            if not isinstance(raw, list):
+                logger.warning(
+                    "LiteLLM /model/info 响应格式不符合预期，降级为 /models 元数据 url=%s",
+                    safe_url,
+                )
+                return {}
+            logger.info(
+                "LiteLLM /model/info 详情获取完成 url=%s models=%d", safe_url, len(entries)
+            )
+            return entries
+        if response.status_code == 404 and index + 1 < len(urls):
+            continue
+        logger.warning(
+            "LiteLLM /model/info 查询失败 status=%s url=%s，降级为 /models 元数据",
+            response.status_code,
+            safe_url,
+        )
+        return {}
+    return {}
 
 
 def _single_model_url(endpoint: str, model_id: str) -> str:
@@ -347,8 +479,14 @@ def _single_model_url(endpoint: str, model_id: str) -> str:
     return f"{endpoint}/models/{quote(model_id, safe='/:@-._~')}"
 
 
-def fetch_workspace_models(base_url: str, *, api_key: str = "") -> list[dict[str, Any]]:
-    """拉取端点模型列表并解析上下文长度、输出上限与图片输入元数据。"""
+def fetch_workspace_models(
+    base_url: str, *, api_key: str = "", include_model_info: bool = False
+) -> list[dict[str, Any]]:
+    """拉取端点模型列表并解析上下文长度、输出上限与图片输入元数据。
+
+    ``include_model_info`` 仅在定时同步路径启用：带 API Key 时额外读取 LiteLLM
+    ``/model/info`` 补充 ``supports_vision`` 与输出上限；失败时告警并继续降级。
+    """
     endpoint = base_url.rstrip("/")
     if not endpoint:
         raise ValidationError("请填写 Base URL，或先在运行配置中设置公共 Base URL")
@@ -362,6 +500,13 @@ def fetch_workspace_models(base_url: str, *, api_key: str = "") -> list[dict[str
         entries = [_ModelEntry(id=identifier) for identifier, _ in primary]
         for model, (_, source) in zip(entries, primary, strict=True):
             model.apply_metadata(source, source_name="models")
+
+        if include_model_info and key and entries:
+            info_entries = _fetch_model_info(client, endpoint, headers, deadline=deadline)
+            for model in entries:
+                detail = info_entries.get(model.id)
+                if detail is not None:
+                    model.apply_litellm_info(detail)
 
         if entries and any(model.context_window == 0 or model.supports_vision is None for model in entries):
             details_payload = _optional_json(

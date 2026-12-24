@@ -138,7 +138,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         payload: DshRuntimeConfigUpdateRequest,
         current_actor: str = Depends(actor),
     ) -> dict[str, Any]:
-        return service.dsh_configs.save_runtime_config(
+        saved = service.dsh_configs.save_runtime_config(
             current_actor,
             web_command=payload.web_command,
             pi_web_command=payload.pi_web_command,
@@ -168,8 +168,16 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             browser_memory_mb=payload.browser_memory_mb,
             browser_cpus=payload.browser_cpus,
             browser_internal_base_url=payload.browser_internal_base_url,
+            model_sync_enabled=payload.model_sync_enabled,
+            model_sync_interval_minutes=payload.model_sync_interval_minutes,
+            model_sync_api_key=payload.model_sync_api_key,
+            clear_model_sync_api_key=payload.clear_model_sync_api_key,
             expected_edit_token=payload.expected_edit_token,
         )
+        scheduler = getattr(service, "model_sync_scheduler", None)
+        if scheduler is not None:
+            scheduler.refresh()
+        return saved
 
     def fetch_runtime_models(
         payload: WorkspaceModelFetchRequest,
@@ -180,6 +188,13 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             base_url=payload.base_url,
             api_key=payload.api_key,
         )
+
+    def sync_runtime_models(current_actor: str = Depends(actor)) -> dict[str, Any]:
+        result = service.dsh_configs.sync_models_now(current_actor)
+        return {
+            **result,
+            "config": service.dsh_configs.get_runtime_config(current_actor),
+        }
 
     def get_pi_versions(current_actor: str = Depends(actor)) -> dict[str, Any]:
         """托管的 Pi 依赖版本清单（钉死精确版本，随 Agent Bridge 发布）。"""
@@ -201,6 +216,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         get_runtime_config=get_runtime_config,
         save_runtime_config=save_runtime_config,
         fetch_runtime_models=fetch_runtime_models,
+        sync_runtime_models=sync_runtime_models,
         get_pi_versions=get_pi_versions,
     )
 
@@ -242,6 +258,9 @@ def create_agent_workspace_routes(service, actor) -> APIRouter:
     router.add_api_route(
         "/runtime-config/models", handlers.fetch_runtime_models, methods=["POST"]
     )
+    router.add_api_route(
+        "/runtime-config/models/sync", handlers.sync_runtime_models, methods=["POST"]
+    )
     router.add_api_route("/pi-versions", handlers.get_pi_versions, methods=["GET"])
     return router
 
@@ -269,5 +288,8 @@ def create_dsh_routes(service, actor) -> APIRouter:
     router.add_api_route("/runtime-config", handlers.save_runtime_config, methods=["PUT"])
     router.add_api_route(
         "/runtime-config/models", handlers.fetch_runtime_models, methods=["POST"]
+    )
+    router.add_api_route(
+        "/runtime-config/models/sync", handlers.sync_runtime_models, methods=["POST"]
     )
     return router

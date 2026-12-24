@@ -111,6 +111,9 @@ class DshConfigRepository:
                        ai_vision_collection_mode, browser_enabled, browser_image,
                        browser_idle_timeout_minutes, browser_max_containers,
                        browser_memory_mb, browser_cpus, browser_internal_base_url,
+                       model_sync_enabled, model_sync_interval_minutes, model_sync_api_key,
+                       model_sync_last_run_at, model_sync_last_success_at,
+                       model_sync_last_error, model_sync_last_summary_json,
                        updated_at
                 FROM dsh_runtime_config WHERE id = 1
                 """
@@ -141,6 +144,13 @@ class DshConfigRepository:
                 "browser_memory_mb": 2048,
                 "browser_cpus": 2.0,
                 "browser_internal_base_url": "",
+                "model_sync_enabled": 0,
+                "model_sync_interval_minutes": 10,
+                "model_sync_api_key": "",
+                "model_sync_last_run_at": "",
+                "model_sync_last_success_at": "",
+                "model_sync_last_error": "",
+                "model_sync_last_summary": {},
                 "updated_at": None,
             }
         config = dict(row)
@@ -153,6 +163,13 @@ class DshConfigRepository:
             raise ValidationError("无法读取已保存的工作台模型配置") from exc
         if raw_models is not None and not isinstance(config["model_configs"], list):
             raise ValidationError("已保存的工作台模型配置不是列表")
+        raw_summary = config.pop("model_sync_last_summary_json", None)
+        try:
+            summary = json.loads(raw_summary) if raw_summary else {}
+        except (TypeError, ValueError):
+            logger.warning("工作台模型同步摘要读取失败，按空摘要处理 config=global")
+            summary = {}
+        config["model_sync_last_summary"] = summary if isinstance(summary, dict) else {}
         return config
 
     def save_runtime_config(
@@ -182,6 +199,9 @@ class DshConfigRepository:
         browser_memory_mb: int = 2048,
         browser_cpus: float = 2.0,
         browser_internal_base_url: str = "",
+        model_sync_enabled: bool = False,
+        model_sync_interval_minutes: int = 10,
+        model_sync_api_key: str = "",
     ) -> dict[str, Any]:
         updated_at = utc_iso()
         with self._connect() as conn:
@@ -194,9 +214,11 @@ class DshConfigRepository:
                   ai_vision_email, ai_vision_password, ai_vision_space_id,
                   ai_vision_collection_mode, browser_enabled, browser_image,
                   browser_idle_timeout_minutes, browser_max_containers,
-                  browser_memory_mb, browser_cpus, browser_internal_base_url, updated_at
+                  browser_memory_mb, browser_cpus, browser_internal_base_url,
+                  model_sync_enabled, model_sync_interval_minutes, model_sync_api_key,
+                  updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
@@ -222,6 +244,9 @@ class DshConfigRepository:
                   browser_memory_mb = excluded.browser_memory_mb,
                   browser_cpus = excluded.browser_cpus,
                   browser_internal_base_url = excluded.browser_internal_base_url,
+                  model_sync_enabled = excluded.model_sync_enabled,
+                  model_sync_interval_minutes = excluded.model_sync_interval_minutes,
+                  model_sync_api_key = excluded.model_sync_api_key,
                   updated_at = excluded.updated_at
                 """,
                 (
@@ -249,7 +274,91 @@ class DshConfigRepository:
                     browser_memory_mb,
                     browser_cpus,
                     browser_internal_base_url,
+                    1 if model_sync_enabled else 0,
+                    model_sync_interval_minutes,
+                    model_sync_api_key,
                     updated_at,
                 ),
             )
         return self.get_runtime_config()
+
+    # -- 模型目录同步：专用内部入口（绕过公开保存校验） --
+
+    def save_model_catalog(
+        self,
+        *,
+        available_models: list[str],
+        model_vision: dict[str, bool],
+        context_window: int,
+        max_tokens: int,
+        model_configs: list[WorkspaceModel],
+        default_model: str,
+    ) -> None:
+        """仅更新模型目录与全局默认模型，保留同步配置与最近状态字段。"""
+        updated_at = utc_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO dsh_runtime_config (id) VALUES (1) ON CONFLICT(id) DO NOTHING"
+            )
+            conn.execute(
+                """
+                UPDATE dsh_runtime_config
+                SET available_models_json = ?, model_vision_json = ?, context_window = ?,
+                    max_tokens = ?, model_configs_json = ?, default_model = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (
+                    json.dumps(available_models, ensure_ascii=False),
+                    json.dumps(model_vision, ensure_ascii=False, sort_keys=True),
+                    context_window,
+                    max_tokens,
+                    json.dumps(model_configs, ensure_ascii=False),
+                    default_model,
+                    updated_at,
+                ),
+            )
+
+    def clear_group_default_models(self, group_keys: list[str]) -> int:
+        """清空给定小组的默认模型，不动其他字段与 update 时间戳之外的值。"""
+        if not group_keys:
+            return 0
+        updated_at = utc_iso()
+        with self._connect() as conn:
+            cursor = conn.executemany(
+                "UPDATE dsh_group_configs SET default_model = '', updated_at = ? WHERE group_key = ?",
+                [(updated_at, group_key) for group_key in group_keys],
+            )
+            return max(cursor.rowcount or 0, 0)
+
+    def update_model_sync_status(
+        self,
+        *,
+        last_run_at: str | None = None,
+        last_success_at: str | None = None,
+        last_error: str | None = None,
+        last_summary: dict[str, Any] | None = None,
+    ) -> None:
+        """只更新同步执行状态，不触碰配置内容与 ``updated_at``。"""
+        assignments: list[str] = []
+        params: list[Any] = []
+        if last_run_at is not None:
+            assignments.append("model_sync_last_run_at = ?")
+            params.append(last_run_at)
+        if last_success_at is not None:
+            assignments.append("model_sync_last_success_at = ?")
+            params.append(last_success_at)
+        if last_error is not None:
+            assignments.append("model_sync_last_error = ?")
+            params.append(last_error)
+        if last_summary is not None:
+            assignments.append("model_sync_last_summary_json = ?")
+            params.append(json.dumps(last_summary, ensure_ascii=False, sort_keys=True))
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO dsh_runtime_config (id) VALUES (1) ON CONFLICT(id) DO NOTHING"
+            )
+            if assignments:
+                conn.execute(
+                    f"UPDATE dsh_runtime_config SET {', '.join(assignments)} WHERE id = 1",
+                    params,
+                )

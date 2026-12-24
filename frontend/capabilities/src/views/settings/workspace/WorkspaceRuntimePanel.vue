@@ -1,13 +1,18 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Trash2 } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { LoadingState } from '@/components/ui/feedback'
+import StatusBadge from '@/components/StatusBadge.vue'
 import SettingsCard from '@/components/settings/SettingsCard.vue'
 import SettingsField from '@/components/settings/SettingsField.vue'
+import { formatLocalDatetime } from '@/lib/time'
+import { modelSyncSummaryText } from '@/lib/workspaceModelConfig'
 import { useWorkspaceRuntimeContext } from './workspaceRuntimeContext'
 
 const ctx = useWorkspaceRuntimeContext()
+const syncSummaryText = computed(() => modelSyncSummaryText(ctx.state.runtimeConfig?.model_sync_last_summary))
 </script>
 
 <template>
@@ -195,6 +200,97 @@ const ctx = useWorkspaceRuntimeContext()
           </select>
         </SettingsField>
         <p v-if="ctx.modelListError" role="alert" class="text-xs text-destructive">{{ ctx.modelListError }}</p>
+      </SettingsCard>
+
+      <SettingsCard
+        anchor="workspace-model-sync"
+        title="自动同步 LiteLLM 模型"
+        description="按固定间隔调用 LiteLLM /v1/models 与 /model/info，自动刷新工作台模型目录；只影响下次启动的工作台与终端，不会重启运行中的实例。已有模型的人工配置保持不变。"
+      >
+        <label class="flex items-center gap-2 text-sm">
+          <input v-model="ctx.state.form.model_sync_enabled" type="checkbox" class="h-4 w-4">
+          启用自动同步
+        </label>
+
+        <SettingsField
+          label="同步间隔（分钟）"
+          for-id="workspace-model-sync-interval"
+          :error="ctx.modelSyncIntervalValid ? '' : '请输入 1–1440 的整数'"
+        >
+          <Input
+            id="workspace-model-sync-interval"
+            v-model.number="ctx.state.form.model_sync_interval_minutes"
+            type="number"
+            min="1"
+            max="1440"
+            step="1"
+            class="w-32 font-mono text-sm"
+          />
+          <template #hint>
+            Base URL 沿用当前生效地址（上方 Base URL 留空时继承公共模型连接）；未配置 Base URL 时跳过同步并记录错误。
+          </template>
+        </SettingsField>
+
+        <SettingsField label="专用 API Key" for-id="workspace-model-sync-key">
+          <div class="flex flex-wrap items-center gap-2">
+            <Input
+              id="workspace-model-sync-key"
+              v-model="ctx.state.modelSyncApiKey"
+              type="password"
+              autocomplete="new-password"
+              placeholder="留空保持不变"
+              class="font-mono text-xs sm:max-w-sm"
+              :disabled="ctx.state.modelSyncClearApiKey"
+            />
+            <StatusBadge
+              :status="ctx.state.runtimeConfig.model_sync_api_key_set ? 'enabled' : 'disabled'"
+              :label="ctx.state.runtimeConfig.model_sync_api_key_set ? '已配置' : '未配置'"
+            />
+            <label
+              v-if="ctx.state.runtimeConfig.model_sync_api_key_set"
+              class="flex items-center gap-1.5 text-xs text-muted-foreground"
+            >
+              <input v-model="ctx.state.modelSyncClearApiKey" type="checkbox" class="h-4 w-4">清除
+            </label>
+          </div>
+          <template #hint>
+            该 Key 同时用于 <code class="font-mono">/v1/models</code> 与 <code class="font-mono">/model/info</code>；只保存服务端且不回显。手动「从端点获取模型列表」未填 Key 时也会复用该 Key。
+          </template>
+        </SettingsField>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="ctx.state.modelSyncing || !ctx.state.runtimeConfig"
+            @click="ctx.syncModelsNow()"
+          >
+            {{ ctx.state.modelSyncing ? '同步中...' : '立即同步' }}
+          </Button>
+          <span class="text-xs text-muted-foreground">
+            同步只刷新模型去留与新增模型元数据；已有模型的上下文、输出上限与图片设置不会覆盖。
+          </span>
+        </div>
+
+        <div class="space-y-1 rounded-md border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+          <div class="flex flex-wrap items-center gap-2">
+            <span>同步状态</span>
+            <StatusBadge
+              v-if="ctx.state.runtimeConfig.model_sync_last_run_at"
+              :status="ctx.state.runtimeConfig.model_sync_last_error ? 'error' : 'success'"
+              :label="ctx.state.runtimeConfig.model_sync_last_error ? '上次失败' : '上次成功'"
+            />
+            <StatusBadge v-else status="disabled" label="尚未运行" />
+          </div>
+          <div>上次同步：{{ formatLocalDatetime(ctx.state.runtimeConfig.model_sync_last_run_at) }}</div>
+          <div>上次成功：{{ formatLocalDatetime(ctx.state.runtimeConfig.model_sync_last_success_at) }}</div>
+          <div v-if="ctx.state.runtimeConfig.model_sync_last_error" role="alert" class="text-destructive">
+            错误：{{ ctx.state.runtimeConfig.model_sync_last_error }}
+          </div>
+          <div v-if="syncSummaryText">上次变更：{{ syncSummaryText }}</div>
+          <div v-if="ctx.state.modelSyncError" role="alert" class="text-destructive">{{ ctx.state.modelSyncError }}</div>
+          <div v-else-if="ctx.state.modelSyncMessage" role="status" class="text-success">{{ ctx.state.modelSyncMessage }}</div>
+        </div>
       </SettingsCard>
 
       <SettingsCard anchor="workspace-idle" title="空闲回收">
