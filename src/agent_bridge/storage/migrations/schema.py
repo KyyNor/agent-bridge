@@ -497,6 +497,14 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "browser_memory_mb": "INTEGER NOT NULL DEFAULT 2048",
             "browser_cpus": "REAL NOT NULL DEFAULT 2.0",
             "browser_internal_base_url": "TEXT NOT NULL DEFAULT ''",
+            # LiteLLM 模型目录定时同步配置与最近执行状态。
+            "model_sync_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "model_sync_interval_minutes": "INTEGER NOT NULL DEFAULT 10",
+            "model_sync_api_key": "TEXT NOT NULL DEFAULT ''",
+            "model_sync_last_run_at": "TEXT NOT NULL DEFAULT ''",
+            "model_sync_last_success_at": "TEXT NOT NULL DEFAULT ''",
+            "model_sync_last_error": "TEXT NOT NULL DEFAULT ''",
+            "model_sync_last_summary_json": "TEXT NOT NULL DEFAULT '{}'",
         },
     )
     store._ensure_columns(conn, "dsh_group_configs", {"default_model": "TEXT NOT NULL DEFAULT ''"})

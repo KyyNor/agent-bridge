@@ -697,6 +697,30 @@ DSH 专属语义（`dsh/`）：
   图片输入只解析输入侧模态（`->` 左侧），拿不到不设置。省略 `base_url` 沿用已保存配置
   （缺省回落公共配置），显式空串直接回落公共配置；响应回显 `base_url` 与 `base_url_source`。
   前端不再手工添加模型或编辑上下文，仅编辑单次输出上限与图片输入。
+- **LiteLLM 模型目录自动同步**：`dsh_runtime_config` 新增 `model_sync_enabled`（默认 false）、
+  `model_sync_interval_minutes`（默认 10，1–1440）、`model_sync_api_key`（只写不回显，
+  响应仅返回 `model_sync_api_key_set`，`clear_model_sync_api_key` 清除，编辑令牌快照包含
+  原值）及 `model_sync_last_run_at` / `model_sync_last_success_at` / `model_sync_last_error` /
+  `model_sync_last_summary_json`（状态字段不进入编辑令牌、不刷新 `updated_at`）。`ModelSyncScheduler`
+  照 `PluginUpdateScheduler` 由 `app/service.py` 装配、启动与停止，状态并入 `get_scheduler_status()`；
+  仅开启且能解析出 Base URL 时注册 interval job（`max_instances=1` / `coalesce=True`），
+  保存配置后 `refresh()`。同步以系统身份经 `DshConfigService.run_model_sync()` 执行，
+  进程内锁防重入；专用 key 同时用于 `/v1/models` 与 `/model/info`，手动 `fetch_models`
+  未传 `api_key` 时可回落该 key。拉取复用 `dsh/model_fetch.py`（`include_model_info=True`
+  时带 key 调 `/model/info`，404 回退 `{base_url}/model/info`；失败仅告警降级；`model_info`
+  提供 `supports_vision`、`max_output_tokens` / `max_tokens` 兜底与上下文；同名 deployment
+  按非空字段确定性合并）。合并与默认回落规则在 `dsh/model_sync.py`：主列表失败（网络/超时/
+  非 2xx/坏 JSON）不改目录、只记录 `last_error`；空列表按有效结果清空目录并告警；已有模型
+  人工配置与相对顺序保持不变，删除列表外模型，新增模型输出上限常量为 65536/16384/0.125
+  （给定正值 `min(O,65536)`，否则 `clamp(floor(context_window×0.125),16384,65536)`，
+  上下文 0 为 16384），拿不到 `supports_vision` 记 false；目录确实变化才回落默认模型
+  （全局非空且失效选上下文最大、并列取靠前、空目录清空；原空保持空；小组失效默认清空），
+  无变化不写配置行。同步写库走 `DshConfigRepository.save_model_catalog` /
+  `clear_group_default_models` / `update_model_sync_status` 专用入口，禁止复用公开
+  `save_runtime_config` 的严格校验或伪造管理员 actor。管理员可经
+  `POST /api/v1/agent-workspace/runtime-config/models/sync`（别名 `/api/v1/dsh/...`）立即同步；
+  设置页提供开关、间隔、专用 Key、立即同步与状态展示。同步仅影响下次启动的 runtime，
+  不做运行中实例 digest/自动重启。
 - DSH 与 Pi 共用 `WorkspaceModel` 和逐模型声明。上限为 0 省略该键，不能改用 DSH
   `defaultContextWindow`，因为同名内置模型会抢先匹配。上限须为整数；
   `model_declaration` 对非零窗口应用最小兼容窗口抬升（见上），0 不声明。

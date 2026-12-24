@@ -10,6 +10,7 @@ import type {
 import {
   configsFromFetchedModels,
   modelConfigFor,
+  modelSyncSummaryText,
   workspaceModelFetchMessage,
   workspaceModelFetchPayload,
   workspaceModelListError,
@@ -46,6 +47,8 @@ export interface WorkspaceRuntimeFormState {
   browser_memory_mb: number
   browser_cpus: number
   browser_internal_base_url: string
+  model_sync_enabled: boolean
+  model_sync_interval_minutes: number
   rows: { key: number; id: string }[]
   settings: Map<string, WorkspaceModelConfig>
 }
@@ -64,6 +67,11 @@ export interface WorkspaceRuntimeState {
   modelFetchError: string
   modelFetchMessage: string
   modelFetchApiKey: string
+  modelSyncApiKey: string
+  modelSyncClearApiKey: boolean
+  modelSyncing: boolean
+  modelSyncError: string
+  modelSyncMessage: string
   piVersions: PiVersions | null
   piVersionsLoading: boolean
   piVersionsError: string
@@ -97,6 +105,7 @@ export interface WorkspaceRuntimeContext {
   readonly modelListError: string
   readonly defaultModelValid: boolean
   readonly aiVisionValid: boolean
+  readonly modelSyncIntervalValid: boolean
   readonly runtimeValid: boolean
   readonly runtimeDirty: boolean
   readonly availableGroupOptions: AccessGroup[]
@@ -108,6 +117,7 @@ export interface WorkspaceRuntimeContext {
   loadGroups(): Promise<void>
   removeModelRow(key: number): void
   fetchModelsFromEndpoint(): Promise<void>
+  syncModelsNow(): Promise<void>
   updateModel(model: WorkspaceModelConfig, updates: Partial<Omit<WorkspaceModelConfig, 'id'>>): void
   saveRuntimeConfig(): Promise<boolean>
   openCreateDialog(): void
@@ -139,6 +149,8 @@ function createRuntimeForm(config?: DshRuntimeConfig): WorkspaceRuntimeFormState
     browser_memory_mb: fields.browser_memory_mb,
     browser_cpus: fields.browser_cpus,
     browser_internal_base_url: fields.browser_internal_base_url,
+    model_sync_enabled: fields.model_sync_enabled,
+    model_sync_interval_minutes: fields.model_sync_interval_minutes,
     rows: uniqueModels.map(model => ({ key: nextRowKey++, id: model.id })),
     settings: new Map(uniqueModels.map(model => [model.id, model])),
   }
@@ -159,6 +171,11 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     modelFetchError: '',
     modelFetchMessage: '',
     modelFetchApiKey: '',
+    modelSyncApiKey: '',
+    modelSyncClearApiKey: false,
+    modelSyncing: false,
+    modelSyncError: '',
+    modelSyncMessage: '',
     piVersions: null,
     piVersionsLoading: true,
     piVersionsError: '',
@@ -208,8 +225,14 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       || (Boolean(state.runtimeConfig?.ai_vision_password_set) && !state.aiVisionClearPassword)
     return Boolean(form.ai_vision_url.trim() && form.ai_vision_email.trim() && passwordReady)
   })
+  const modelSyncIntervalValid = computed(
+    () => Number.isInteger(state.form.model_sync_interval_minutes)
+      && state.form.model_sync_interval_minutes >= 1
+      && state.form.model_sync_interval_minutes <= 1440,
+  )
   const runtimeValid = computed(
-    () => Boolean(state.runtimeConfig) && idleTimeoutValid.value && !modelListError.value && aiVisionValid.value,
+    () => Boolean(state.runtimeConfig) && idleTimeoutValid.value && !modelListError.value
+      && aiVisionValid.value && modelSyncIntervalValid.value,
   )
   const configuredGroupKeys = computed(() => new Set(state.groupConfigs.map(item => item.group_key)))
   const availableGroupOptions = computed(() =>
@@ -236,9 +259,13 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       browser_memory_mb: state.form.browser_memory_mb,
       browser_cpus: state.form.browser_cpus,
       browser_internal_base_url: state.form.browser_internal_base_url,
+      model_sync_enabled: state.form.model_sync_enabled,
+      model_sync_interval_minutes: state.form.model_sync_interval_minutes,
       models: modelRows.value.map(row => ({ ...row.config })).filter(model => model.id),
       aiVisionPassword: state.aiVisionPassword,
       clearAiVisionPassword: state.aiVisionClearPassword,
+      modelSyncApiKey: state.modelSyncApiKey,
+      clearModelSyncApiKey: state.modelSyncClearApiKey,
     }
   }
 
@@ -253,6 +280,10 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     state.modelFetchApiKey = ''
     state.modelFetchError = ''
     state.modelFetchMessage = ''
+    state.modelSyncApiKey = ''
+    state.modelSyncClearApiKey = false
+    state.modelSyncError = ''
+    state.modelSyncMessage = ''
     state.runtimeSaveError = ''
     state.runtimeMessage = ''
     state.baselineKey = workspaceRuntimeDirtyKey(currentDraft())
@@ -338,6 +369,43 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
 
   function updateModel(model: WorkspaceModelConfig, updates: Partial<Omit<WorkspaceModelConfig, 'id'>>) {
     state.form.settings.set(model.id, { ...model, ...updates })
+  }
+
+  async function syncModelsNow() {
+    if (state.modelSyncing) return
+    state.modelSyncing = true
+    state.modelSyncError = ''
+    state.modelSyncMessage = ''
+    try {
+      const result = await api.syncDshRuntimeModels()
+      if (result.changed) {
+        applyConfig(result.config)
+      } else if (state.runtimeConfig) {
+        state.runtimeConfig = { ...state.runtimeConfig, ...syncStatusFromConfig(result.config) }
+      }
+      if (result.status === 'succeeded') {
+        state.modelSyncMessage = result.changed
+          ? `同步完成：${modelSyncSummaryText(result.last_summary)}`
+          : '同步完成，模型目录无变化'
+      } else {
+        state.modelSyncError = result.last_error || (result.status === 'skipped' ? '同步已跳过' : '同步失败')
+      }
+    } catch (error: any) {
+      state.modelSyncError = error?.message || '立即同步失败'
+    } finally {
+      state.modelSyncing = false
+    }
+  }
+
+  function syncStatusFromConfig(config: DshRuntimeConfig) {
+    return {
+      model_sync_last_run_at: config.model_sync_last_run_at,
+      model_sync_last_success_at: config.model_sync_last_success_at,
+      model_sync_last_error: config.model_sync_last_error,
+      model_sync_last_summary: config.model_sync_last_summary,
+      model_sync_api_key_set: config.model_sync_api_key_set,
+      edit_token: config.edit_token,
+    }
   }
 
   async function saveRuntimeConfig(): Promise<boolean> {
@@ -431,6 +499,7 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     get modelListError() { return modelListError.value },
     get defaultModelValid() { return defaultModelValid.value },
     get aiVisionValid() { return aiVisionValid.value },
+    get modelSyncIntervalValid() { return modelSyncIntervalValid.value },
     get runtimeValid() { return runtimeValid.value },
     get runtimeDirty() { return runtimeDirty.value },
     get availableGroupOptions() { return availableGroupOptions.value },
@@ -442,6 +511,7 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     loadGroups,
     removeModelRow,
     fetchModelsFromEndpoint,
+    syncModelsNow,
     updateModel,
     saveRuntimeConfig,
     openCreateDialog,

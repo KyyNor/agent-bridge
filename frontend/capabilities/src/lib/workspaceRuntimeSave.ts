@@ -19,9 +19,13 @@ export interface WorkspaceRuntimeDraft {
   browser_memory_mb: number
   browser_cpus: number
   browser_internal_base_url: string
+  model_sync_enabled?: boolean
+  model_sync_interval_minutes?: number
   models: WorkspaceModelConfig[]
   aiVisionPassword: string
   clearAiVisionPassword: boolean
+  modelSyncApiKey?: string
+  clearModelSyncApiKey?: boolean
 }
 
 /** 构造工作台运行配置的整份 PUT 载荷，字段与历史行为保持一致。 */
@@ -51,6 +55,10 @@ export function buildWorkspaceRuntimeUpdate(
     browser_memory_mb: draft.browser_memory_mb,
     browser_cpus: draft.browser_cpus,
     browser_internal_base_url: draft.browser_internal_base_url.trim(),
+    model_sync_enabled: draft.model_sync_enabled ?? false,
+    model_sync_interval_minutes: draft.model_sync_interval_minutes ?? 10,
+    model_sync_api_key: draft.modelSyncApiKey || null,
+    clear_model_sync_api_key: draft.clearModelSyncApiKey ?? false,
     expected_edit_token: editToken ?? null,
   }
 }

@@ -1453,6 +1453,13 @@ export interface WorkspaceModelConfig {
   supports_vision: boolean | null
 }
 
+export interface ModelSyncSummary {
+  added?: number
+  removed?: number
+  total?: number
+  changed?: boolean
+}
+
 export interface DshRuntimeConfig {
   web_command: string
   /** Pi 工作台启动命令模板（与 DSH 的 web_command 并列，组级配置共享）。 */
@@ -1480,6 +1487,14 @@ export interface DshRuntimeConfig {
   browser_memory_mb: number
   browser_cpus: number
   browser_internal_base_url: string
+  /** LiteLLM 模型目录定时同步配置与最近执行状态。 */
+  model_sync_enabled: boolean
+  model_sync_interval_minutes: number
+  model_sync_api_key_set: boolean
+  model_sync_last_run_at: string
+  model_sync_last_success_at: string
+  model_sync_last_error: string
+  model_sync_last_summary: ModelSyncSummary
   updated_at: string | null
   edit_token: string
 }
@@ -1507,7 +1522,26 @@ export interface DshRuntimeConfigUpdate {
   browser_memory_mb?: number
   browser_cpus?: number
   browser_internal_base_url?: string
+  model_sync_enabled?: boolean
+  model_sync_interval_minutes?: number
+  /** 留空保持不变；显式清除需同时传 clear_model_sync_api_key。 */
+  model_sync_api_key?: string | null
+  clear_model_sync_api_key?: boolean
   expected_edit_token?: string | null
+}
+
+/** 「立即同步」返回的同步结果与最新运行配置快照。 */
+export interface WorkspaceModelSyncResult {
+  status: 'succeeded' | 'failed' | 'skipped'
+  changed: boolean
+  added: number
+  removed: number
+  total: number
+  last_run_at: string
+  last_success_at: string
+  last_error: string
+  last_summary: ModelSyncSummary
+  config: DshRuntimeConfig
 }
 
 /** 拉取工作台模型列表的临时连接参数；api_key 仅本次使用，不保存。 */

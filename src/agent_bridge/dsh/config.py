@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -38,6 +39,10 @@ from agent_bridge.core.domain import ValidationError, require_admin_user
 from agent_bridge.core.editing import attach_edit_token, require_edit_token
 from agent_bridge.core.timeutil import utc_iso
 from agent_bridge.dsh.model_fetch import fetch_workspace_models, redact_base_url
+from agent_bridge.dsh.model_sync import (
+    fallback_default_model,
+    merge_catalog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +60,9 @@ MAX_IDLE_TIMEOUT_MINUTES = 30 * 24 * 60
 # 模型的实际取值（上下文最长在 1M 量级，输出上限多在 32K~64K），只为挡住误
 # 输入（如把字节数当 token 数填进来），不构成真实能力约束。
 MAX_TOKEN_LIMIT_TOKENS = 10_000_000
+DEFAULT_MODEL_SYNC_INTERVAL_MINUTES = 10
+MIN_MODEL_SYNC_INTERVAL_MINUTES = 1
+MAX_MODEL_SYNC_INTERVAL_MINUTES = 1440
 
 _LINUX_USER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*\$?$")
 
@@ -229,6 +237,41 @@ def normalize_browser_internal_base_url(value: Any) -> str:
     return cleaned
 
 
+def normalize_model_sync_interval_minutes(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValidationError("模型同步间隔必须是整数分钟")
+    try:
+        interval = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("模型同步间隔必须是整数分钟") from exc
+    if not MIN_MODEL_SYNC_INTERVAL_MINUTES <= interval <= MAX_MODEL_SYNC_INTERVAL_MINUTES:
+        raise ValidationError(
+            f"模型同步间隔必须在 {MIN_MODEL_SYNC_INTERVAL_MINUTES}-"
+            f"{MAX_MODEL_SYNC_INTERVAL_MINUTES} 分钟之间"
+        )
+    return interval
+
+
+def normalize_model_sync_api_key(value: Any) -> str:
+    """校验模型同步专用 API Key；错误消息绝不回显密钥内容。"""
+    key = str(value or "").strip()
+    if len(key) > 4096:
+        raise ValidationError("模型同步 API Key 过长")
+    if "\n" in key or "\r" in key:
+        raise ValidationError("模型同步 API Key 格式不正确")
+    return key
+
+
+def _resolve_sync_interval(raw: Any) -> int:
+    try:
+        interval = int(raw or 0)
+    except (TypeError, ValueError):
+        interval = 0
+    if not MIN_MODEL_SYNC_INTERVAL_MINUTES <= interval <= MAX_MODEL_SYNC_INTERVAL_MINUTES:
+        return DEFAULT_MODEL_SYNC_INTERVAL_MINUTES
+    return interval
+
+
 def normalize_token_limit(value: int | None, *, label: str) -> int:
     """校验「token 数量」型配置；0 表示不声明（沿用 CLI 自身默认）。
 
@@ -338,6 +381,14 @@ class DshConfigService:
         self._store = store
         self.admins = admins
         self._access = access
+        # 模型目录同步的进程内互斥锁，避免定时任务与手动触发重叠执行。
+        self._model_sync_lock = threading.Lock()
+        # 运行配置保存后的调度刷新回调（由 AgentBridgeService 装配）。
+        self._runtime_config_saved_hook = None
+
+    def set_runtime_config_saved_hook(self, callback) -> None:
+        """注册运行配置保存后的回调，用于刷新模型同步等调度器。"""
+        self._runtime_config_saved_hook = callback
 
     # -- 组级配置 --
 
@@ -454,7 +505,10 @@ class DshConfigService:
                 source = "public_model_config"
                 if not endpoint:
                     raise ValidationError("表单 Base URL 为空，且公共模型配置尚未设置 Base URL")
-        key = str(api_key or "").strip()
+        if api_key is None:
+            key = str(self._resolve_runtime_config().get("model_sync_api_key") or "").strip()
+        else:
+            key = str(api_key or "").strip()
         if len(key) > 4096:
             raise ValidationError("API Key 过长")
         if "\n" in key or "\r" in key:
@@ -498,6 +552,10 @@ class DshConfigService:
         browser_memory_mb: int | None = None,
         browser_cpus: float | None = None,
         browser_internal_base_url: str | None = None,
+        model_sync_enabled: bool | None = None,
+        model_sync_interval_minutes: int | None = None,
+        model_sync_api_key: str | None = None,
+        clear_model_sync_api_key: bool = False,
         expected_edit_token: str | None = None,
     ) -> dict[str, Any]:
         require_admin_user(actor, self.admins)
@@ -601,6 +659,22 @@ class DshConfigService:
                 current["browser_internal_base_url"]
                 if browser_internal_base_url is None else browser_internal_base_url
             )
+            resolved_sync_enabled = (
+                bool(current.get("model_sync_enabled")) if model_sync_enabled is None
+                else bool(model_sync_enabled)
+            )
+            resolved_sync_interval = (
+                _resolve_sync_interval(current.get("model_sync_interval_minutes"))
+                if model_sync_interval_minutes is None
+                else normalize_model_sync_interval_minutes(model_sync_interval_minutes)
+            )
+            if clear_model_sync_api_key and model_sync_api_key:
+                raise ValidationError("不能同时设置和清除模型同步 API Key")
+            resolved_sync_key = str(current.get("model_sync_api_key") or "")
+            if clear_model_sync_api_key:
+                resolved_sync_key = ""
+            elif model_sync_api_key is not None and str(model_sync_api_key).strip():
+                resolved_sync_key = normalize_model_sync_api_key(model_sync_api_key)
             saved = self._repo.save_runtime_config(
                 web_command=cleaned_command,
                 pi_web_command=cleaned_pi_command,
@@ -626,6 +700,9 @@ class DshConfigService:
                 browser_memory_mb=resolved_browser_memory,
                 browser_cpus=resolved_browser_cpus,
                 browser_internal_base_url=resolved_browser_internal_url,
+                model_sync_enabled=resolved_sync_enabled,
+                model_sync_interval_minutes=resolved_sync_interval,
+                model_sync_api_key=resolved_sync_key,
             )
         resolved = self._resolve_runtime_config_from(saved)
         logger.info(
@@ -639,6 +716,11 @@ class DshConfigService:
             bool(resolved["ai_vision"]["password"]),
             actor,
         )
+        if self._runtime_config_saved_hook is not None:
+            try:
+                self._runtime_config_saved_hook()
+            except Exception:
+                logger.warning("运行配置保存后刷新调度器失败", exc_info=True)
         return attach_edit_token(
             self._public_runtime_config(resolved),
             self._runtime_config_snapshot(resolved),
@@ -656,6 +738,136 @@ class DshConfigService:
             "default_model": group_default if group_default in runtime["available_models"] else runtime["default_model"],
             "group_default_model": group_default,
             "api_key": str(group.get("api_key") or ""),
+        }
+
+    # -- LiteLLM 模型目录同步 --
+
+    def sync_models_now(self, actor: str) -> dict[str, Any]:
+        """管理员手动触发一次模型目录同步。"""
+        require_admin_user(actor, self.admins)
+        return self.run_model_sync()
+
+    def run_model_sync(self) -> dict[str, Any]:
+        """以系统身份执行一次模型目录同步；进程内锁保证不重入。"""
+        with self._model_sync_lock:
+            return self._run_model_sync_locked()
+
+    def _run_model_sync_locked(self) -> dict[str, Any]:
+        runtime = self._resolve_runtime_config()
+        run_at = utc_iso()
+        endpoint = str(runtime.get("base_url") or "").strip()
+        if not endpoint:
+            message = "尚未配置 Base URL，跳过模型目录同步"
+            logger.warning("模型目录同步跳过：%s", message)
+            with self._store.transaction():
+                self._repo.update_model_sync_status(last_run_at=run_at, last_error=message)
+            return self._model_sync_result("skipped", changed=False, added=0, removed=0)
+
+        try:
+            fetched = fetch_workspace_models(
+                endpoint,
+                api_key=str(runtime.get("model_sync_api_key") or ""),
+                include_model_info=True,
+            )
+            if not fetched:
+                logger.warning(
+                    "模型目录同步返回空列表，按有效结果清空工作台模型目录 base_url=%s",
+                    redact_base_url(endpoint),
+                )
+            merged = merge_catalog(list(runtime["model_configs"]), fetched)
+            catalog = _model_configs([dict(item) for item in merged.models])
+            catalog_ids = {str(model["id"]) for model in catalog}
+            changed = [dict(item) for item in catalog] != [dict(item) for item in runtime["model_configs"]]
+            current_default = str(runtime.get("default_model") or "")
+            new_default = fallback_default_model(current_default, catalog) if changed else current_default
+            invalid_groups: list[str] = []
+            if changed:
+                for group in self._repo.list_group_configs():
+                    value = str(group.get("default_model") or "")
+                    if value and value not in catalog_ids:
+                        invalid_groups.append(str(group["group_key"]))
+            summary = {
+                "added": merged.added,
+                "removed": merged.removed,
+                "total": len(catalog),
+                "changed": changed,
+            }
+            with self._store.transaction():
+                if changed:
+                    self._repo.save_model_catalog(
+                        available_models=[model["id"] for model in catalog],
+                        model_vision={
+                            model["id"]: model["supports_vision"]
+                            for model in catalog
+                            if model["supports_vision"] is not None
+                        },
+                        context_window=_legacy_limit(
+                            {row["context_window"] for row in catalog}, 0
+                        ),
+                        max_tokens=_legacy_limit({row["max_tokens"] for row in catalog}, 0),
+                        model_configs=catalog,
+                        default_model=new_default,
+                    )
+                    self._repo.clear_group_default_models(invalid_groups)
+                self._repo.update_model_sync_status(
+                    last_run_at=run_at,
+                    last_success_at=run_at,
+                    last_error="",
+                    last_summary=summary,
+                )
+        except ValidationError as exc:
+            message = str(exc) or "模型目录同步失败"
+            logger.warning(
+                "模型目录同步失败 base_url=%s error=%s",
+                redact_base_url(endpoint),
+                message,
+            )
+            with self._store.transaction():
+                self._repo.update_model_sync_status(last_run_at=run_at, last_error=message)
+            return self._model_sync_result("failed", changed=False, added=0, removed=0)
+        except Exception as exc:
+            message = str(exc) or type(exc).__name__
+            logger.error(
+                "模型目录同步异常 base_url=%s error=%s",
+                redact_base_url(endpoint),
+                message,
+                exc_info=True,
+            )
+            with self._store.transaction():
+                self._repo.update_model_sync_status(last_run_at=run_at, last_error=message)
+            return self._model_sync_result("failed", changed=False, added=0, removed=0)
+        if changed:
+            logger.info(
+                "模型目录同步完成 base_url=%s total=%d added=%d removed=%d",
+                redact_base_url(endpoint),
+                len(catalog),
+                merged.added,
+                merged.removed,
+            )
+        else:
+            logger.info(
+                "模型目录同步完成，目录无变化 base_url=%s total=%d",
+                redact_base_url(endpoint),
+                len(catalog),
+            )
+        return self._model_sync_result(
+            "succeeded", changed=changed, added=merged.added, removed=merged.removed
+        )
+
+    def _model_sync_result(
+        self, status: str, *, changed: bool, added: int, removed: int
+    ) -> dict[str, Any]:
+        runtime = self._resolve_runtime_config()
+        return {
+            "status": status,
+            "changed": bool(changed),
+            "added": added,
+            "removed": removed,
+            "total": len(runtime["model_configs"]),
+            "last_run_at": str(runtime.get("model_sync_last_run_at") or ""),
+            "last_success_at": str(runtime.get("model_sync_last_success_at") or ""),
+            "last_error": str(runtime.get("model_sync_last_error") or ""),
+            "last_summary": dict(runtime.get("model_sync_last_summary") or {}),
         }
 
     # -- 内部工具 --
@@ -760,6 +972,17 @@ class DshConfigService:
             "browser_memory_mb": browser_memory,
             "browser_cpus": browser_cpus_value,
             "browser_internal_base_url": str(raw.get("browser_internal_base_url") or "").strip().rstrip("/"),
+            "model_sync_enabled": bool(raw.get("model_sync_enabled")),
+            "model_sync_interval_minutes": _resolve_sync_interval(raw.get("model_sync_interval_minutes")),
+            "model_sync_api_key": str(raw.get("model_sync_api_key") or ""),
+            "model_sync_last_run_at": str(raw.get("model_sync_last_run_at") or ""),
+            "model_sync_last_success_at": str(raw.get("model_sync_last_success_at") or ""),
+            "model_sync_last_error": str(raw.get("model_sync_last_error") or ""),
+            "model_sync_last_summary": (
+                dict(raw.get("model_sync_last_summary"))
+                if isinstance(raw.get("model_sync_last_summary"), dict)
+                else {}
+            ),
             "updated_at": raw.get("updated_at"),
         }
 
@@ -809,6 +1032,15 @@ class DshConfigService:
             "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
             "browser_cpus": float(config.get("browser_cpus") or 0),
             "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
+            "model_sync_enabled": bool(config.get("model_sync_enabled")),
+            "model_sync_interval_minutes": int(
+                config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES
+            ),
+            "model_sync_api_key_set": bool(config.get("model_sync_api_key")),
+            "model_sync_last_run_at": str(config.get("model_sync_last_run_at") or ""),
+            "model_sync_last_success_at": str(config.get("model_sync_last_success_at") or ""),
+            "model_sync_last_error": str(config.get("model_sync_last_error") or ""),
+            "model_sync_last_summary": dict(config.get("model_sync_last_summary") or {}),
             "updated_at": config.get("updated_at"),
         }
 
@@ -841,6 +1073,12 @@ class DshConfigService:
             "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
             "browser_cpus": float(config.get("browser_cpus") or 0),
             "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
+            "model_sync_enabled": bool(config.get("model_sync_enabled")),
+            "model_sync_interval_minutes": int(
+                config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES
+            ),
+            # 快照必须包含秘密原值，以便发现其他页面对秘密的修改。
+            "model_sync_api_key": str(config.get("model_sync_api_key") or ""),
         }
 
     @classmethod

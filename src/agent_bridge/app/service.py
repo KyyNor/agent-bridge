@@ -68,6 +68,7 @@ from agent_bridge.storage.migrations.pageindex import remove_pageindex_data
 from agent_bridge.system_config.scripts.service import ScriptService
 from agent_bridge.system_config.skills.service import SkillService
 from agent_bridge.system_config.plugin_update_scheduler import PluginUpdateScheduler
+from agent_bridge.system_config.model_sync_scheduler import ModelSyncScheduler
 from agent_bridge.system_config.data_retention import (
     DataRetentionScheduler,
     DataRetentionService,
@@ -460,6 +461,8 @@ class AgentBridgeService:
         )
         self._register_workspace_agents()
         self.plugin_update_scheduler = PluginUpdateScheduler(service=self, store=store, admins=admins)
+        self.model_sync_scheduler = ModelSyncScheduler(self.dsh_configs)
+        self.dsh_configs.set_runtime_config_saved_hook(self.model_sync_scheduler.refresh)
         self.data_retention = DataRetentionService(
             store=store,
             paths=paths,
@@ -1578,6 +1581,7 @@ class AgentBridgeService:
             "code_sync": self.codegraph_scheduler.get_status(),
             "understand": self.understand_scheduler.get_status(),
             "plugin_update": self.plugin_update_scheduler.get_status(),
+            "model_sync": self.model_sync_scheduler.get_status(),
             "doc_sync": self.doc_sync_scheduler.get_status(),
             "workflow": self.workflow_scheduler.get_status(),
             "data_retention": self.data_retention_scheduler.get_status(),

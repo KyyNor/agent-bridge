@@ -461,6 +461,24 @@ linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链�
   （`last_access_at`）判断，进入工作台、反向代理访问与保活查询都会刷新。
   个人工作台同一能力平面重复进入时复用有效的 MCP capability；capability
   失效或 Agent Bridge 重启后重新进入，会重启 DSH 以加载新的 MCP patch。
+- **LiteLLM 模型目录自动同步**：开启 `model_sync_enabled`（默认关闭）后，调度器按
+  `model_sync_interval_minutes`（默认 10，1–1440）定时调用 `GET {base_url}/v1/models`
+  与 `GET {origin}/model/info`，用专用 `model_sync_api_key`（只写不回显，响应只返回
+  `model_sync_api_key_set`，可用 `clear_model_sync_api_key` 清除）认证，自动增删
+  `model_configs`，无需管理员手动「获取模型 + 保存」。Base URL 解析与工作台一致
+  （`base_url` 留空回落公共模型连接）；没有 Base URL 时跳过并记录 `last_error`。
+  已有模型的上下文长度、单次输出上限与图片设置保持不变；新模型的输出上限未给出时
+  按 `min(输出上限, 65536)`，否则 `clamp(floor(context_window × 0.125), 16384, 65536)`；
+  `/model/info` 失败只告警降级为 `/v1/models` 的字段。主列表失败保持现有目录与默认模型，
+  空列表按有效结果清空目录。目录变更后失效的全局默认模型回落到上下文最大的模型
+  （并列取靠前、空目录清空），失效的小组默认模型清空。同步只影响下次启动的
+  DSH/Pi/终端/ACP，不重启运行中的实例。`GET /api/v1/agent-workspace/runtime-config`
+  返回 `model_sync_last_run_at` / `model_sync_last_success_at` / `model_sync_last_error` /
+  `model_sync_last_summary`；管理员可用
+  `POST /api/v1/agent-workspace/runtime-config/models/sync`（别名
+  `/api/v1/dsh/runtime-config/models/sync`）立即同步。同步路径不覆盖已有模型的人工配置，
+  也不受手动保存「默认模型必须在列表/被小组引用不能删」的校验约束。已知限制：虚拟 key
+  与更多 LiteLLM 版本语义未做端到端验证；`/model/info` 不可用时图片能力回落为关闭。
 - **组级配置**：`linux_user`（小组映射的 Linux 用户，默认取小组标识）、
   `default_model`（必须取自全局可用模型列表）与敏感的 `api_key`（只写不回显）。
   小组默认模型优先。小组留空时使用全局默认模型，两处都留空时由 Agent 决定。

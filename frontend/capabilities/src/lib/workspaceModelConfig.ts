@@ -1,6 +1,7 @@
 import type {
   DshGroupConfig,
   DshRuntimeConfig,
+  ModelSyncSummary,
   WorkspaceModelConfig,
   WorkspaceModelFetchItem,
   WorkspaceModelFetchRequest,
@@ -38,8 +39,23 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
     browser_memory_mb: config?.browser_memory_mb ?? 2048,
     browser_cpus: config?.browser_cpus ?? 2,
     browser_internal_base_url: config?.browser_internal_base_url ?? '',
+    model_sync_enabled: config?.model_sync_enabled ?? false,
+    model_sync_interval_minutes: config?.model_sync_interval_minutes ?? 10,
     models,
   }
+}
+
+/** 上次模型目录同步的变更摘要文案；从未同步时返回空串。 */
+export function modelSyncSummaryText(summary?: ModelSyncSummary | null): string {
+  if (!summary || typeof summary.added !== 'number' || typeof summary.removed !== 'number') return ''
+  const added = summary.added
+  const removed = summary.removed
+  const total = typeof summary.total === 'number' ? summary.total : null
+  const parts = [`新增 ${added}`, `删除 ${removed}`]
+  if (total !== null) parts.push(`当前 ${total} 个模型`)
+  return summary.changed === false && added === 0 && removed === 0
+    ? `无变化（${parts.join('，')}）`
+    : parts.join('，')
 }
 
 /** 用端点返回的模型清单替换行，保留同 ID 已配置的输出上限与图片设置。 */
