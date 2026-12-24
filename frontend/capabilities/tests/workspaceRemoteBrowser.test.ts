@@ -98,3 +98,29 @@ test('非安全上下文下 /workspace 禁用远程浏览器模式，直达页�
   // Orca 远程浏览器入口与代理前缀
   assert.match(readSrc('src/lib/workspaceAgents.ts'), /orca: \{ personal: '\/agent-workspace-orca\/', shared: '\/agent-workspace-orca-shared\/'/)
 })
+
+test('远程浏览器用户分辨率设置：分段齿轮按钮、四个选项与服务端偏好 API', () => {
+  const view = readSrc('src/views/workspace/WorkspaceView.vue')
+  const control = readSrc('src/components/dsh/WorkspaceBrowserModeControl.vue')
+  const client = readSrc('src/api/client.ts')
+  assert.match(view, /WorkspaceBrowserModeControl/)
+  assert.match(control, /aria-label="远程浏览器设置"/)
+  assert.match(control, /Settings/)
+  assert.match(control, /BROWSER_RESOLUTION_OPTIONS/)
+  assert.match(control, /下次启动/)
+  assert.match(control, /重建/)
+  assert.match(control, /api\.getBrowserPreferences/)
+  assert.match(control, /api\.saveBrowserPreferences/)
+  assert.match(client, /\/agent-workspace\/browser\/preferences/)
+})
+
+test('管理员远程浏览器资源：内存按 GB 小数、CPU 整数', () => {
+  const panel = readSrc('src/views/settings/workspace/WorkspaceBrowserPanel.vue')
+  assert.match(panel, /单容器内存上限（GB）/)
+  assert.match(panel, /browserMemoryGb/)
+  assert.match(panel, /browserMemoryMbFromGb/)
+  assert.match(panel, /单容器 CPU 上限（整数）/)
+  assert.match(panel, /step="1"/)
+  assert.match(panel, /browserCpusError/)
+  assert.match(panel, /browserMemoryError/)
+})

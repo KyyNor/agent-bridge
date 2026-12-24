@@ -642,6 +642,11 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
   model_sync_last_summary_json TEXT NOT NULL DEFAULT '{}',
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS browser_user_preferences (
+  user_id TEXT PRIMARY KEY,
+  resolution TEXT NOT NULL DEFAULT '1600x900',
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS model_evaluation_runs (
   run_id TEXT PRIMARY KEY,
   model_name TEXT NOT NULL,

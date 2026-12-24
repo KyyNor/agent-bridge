@@ -13,6 +13,12 @@ import {
   browserGpuRuntimeText,
   normalizeBrowserGpuDevice,
 } from '@/lib/workspaceGpu'
+import {
+  browserCpusError,
+  browserMemoryError,
+  browserMemoryGb,
+  browserMemoryMbFromGb,
+} from '@/lib/workspaceBrowserResources'
 import { useWorkspaceRuntimeContext } from './workspaceRuntimeContext'
 
 const ctx = useWorkspaceRuntimeContext()
@@ -27,6 +33,17 @@ const gpuMethodDisabled = computed(
   () => ctx.state.form.browser_gpu_mode === 'off' || ctx.state.form.browser_gpu_mode === 'vaapi',
 )
 const gpuDeviceDisabled = computed(() => ctx.state.form.browser_gpu_mode === 'off')
+const memoryError = computed(() => browserMemoryError(ctx.state.form.browser_memory_mb))
+const cpusError = computed(() => browserCpusError(ctx.state.form.browser_cpus))
+const memoryGb = computed<number>({
+  get: () => browserMemoryGb(ctx.state.form.browser_memory_mb),
+  set: value => {
+    const numeric = typeof value === 'number' ? value : Number(value)
+    ctx.state.form.browser_memory_mb = Number.isFinite(numeric)
+      ? browserMemoryMbFromGb(numeric)
+      : 0
+  },
+})
 
 // 切换 GPU 模式时丢弃不兼容的旧设备值（例如 NVIDIA 设备切到 VAAPI/auto/off）。
 watch(
@@ -131,28 +148,38 @@ watch(
             class="font-mono text-sm"
           />
         </label>
-        <label class="space-y-1 text-xs" for="workspace-browser-memory-mb">
-          <span class="text-sm text-foreground">单容器内存上限（MB）</span>
+        <label class="space-y-1 text-xs" for="workspace-browser-memory-gb">
+          <span class="text-sm text-foreground">单容器内存上限（GB）</span>
           <Input
-            id="workspace-browser-memory-mb"
-            v-model.number="ctx.state.form.browser_memory_mb"
+            id="workspace-browser-memory-gb"
+            v-model.number="memoryGb"
             type="number"
-            min="256"
-            max="65536"
+            min="0.25"
+            max="64"
+            step="0.25"
+            :aria-invalid="Boolean(memoryError)"
+            aria-describedby="workspace-browser-memory-hint"
             class="font-mono text-sm"
           />
+          <span id="workspace-browser-memory-hint" class="block text-muted-foreground">按 GB 输入，允许小数（如 1.5、2、4.5）；1 GB = 1024 MB，范围 0.25–64 GB。</span>
+          <span v-if="memoryError" role="alert" class="block text-destructive">{{ memoryError }}</span>
         </label>
         <label class="space-y-1 text-xs" for="workspace-browser-cpus">
-          <span class="text-sm text-foreground">单容器 CPU 上限</span>
+          <span class="text-sm text-foreground">单容器 CPU 上限（整数）</span>
           <Input
             id="workspace-browser-cpus"
             v-model.number="ctx.state.form.browser_cpus"
             type="number"
-            min="0.1"
+            min="1"
             max="64"
-            step="0.1"
+            step="1"
+            inputmode="numeric"
+            :aria-invalid="Boolean(cpusError)"
+            aria-describedby="workspace-browser-cpus-hint"
             class="font-mono text-sm"
           />
+          <span id="workspace-browser-cpus-hint" class="block text-muted-foreground">只接受整数（1–64），不接受小数。</span>
+          <span v-if="cpusError" role="alert" class="block text-destructive">{{ cpusError }}</span>
         </label>
       </div>
 
@@ -231,7 +258,7 @@ watch(
       </p>
 
       <p class="text-xs leading-relaxed text-muted-foreground">
-        容器固定使用 <code class="font-mono">--shm-size=1gb</code>、pids 上限与 kiosk 加固（禁用终端/sudo/命令通道）；每个容器挂载所属 Linux 用户 home 目录与独立 <code class="font-mono">/config</code> 卷。镜像、内存/CPU、内部地址、GPU 配置或组映射变化后，下次进入会先回收重建。
+        容器固定使用 <code class="font-mono">--shm-size=1gb</code>、pids 上限与 kiosk 加固（禁用终端/sudo/命令通道）；每个容器挂载所属 Linux 用户 home 目录与独立 <code class="font-mono">/config</code> 卷。内存以 GB 小数展示并换算为 MB 保存（如 1.5 GB → 1536 MB），CPU 只接受整数；保存后对之后新建或重建的容器生效。镜像、内存/CPU、内部地址、GPU 配置或组映射变化后，下次进入会先回收重建。
       </p>
     </SettingsCard>
   </div>

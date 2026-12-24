@@ -86,7 +86,8 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     browser_idle_timeout_minutes: int | None = Field(default=None, ge=1, le=1440)
     browser_max_containers: int | None = Field(default=None, ge=1, le=50)
     browser_memory_mb: int | None = Field(default=None, ge=256, le=65536)
-    browser_cpus: float | None = Field(default=None, ge=0.1, le=64)
+    # CPU 上限只允许整数；小数由 Pydantic 与领域校验共同拒绝。
+    browser_cpus: int | None = Field(default=None, ge=1, le=64)
     browser_internal_base_url: str | None = Field(default=None, max_length=2048)
     # 远程浏览器 GPU 硬件编码；None = 未携带，保留已保存值。
     browser_gpu_mode: str | None = Field(default=None, max_length=16)
@@ -128,6 +129,12 @@ class WorkspaceBrowserSessionRequest(DshWorkspaceAuthorizeRequest):
     """远程浏览器进入参数：目标 Agent、范围与能力平面。"""
 
     agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot|orca)$")
+
+
+class WorkspaceBrowserPreferencesRequest(BaseModel):
+    """当前业务用户的远程浏览器分辨率偏好。"""
+
+    resolution: str = Field(min_length=1, max_length=32)
 
 
 class ChangeAdminPasswordRequest(BaseModel):
