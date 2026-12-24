@@ -26,6 +26,7 @@ export interface WorkspaceRuntimeDraft {
   browser_remote_ssh_port: number
   browser_remote_ssh_key_path: string
   clear_browser_remote_ssh_key_path: boolean
+  browser_remote_proxy_host: string
   browser_remote_data_root: string
   browser_remote_home_root: string
   browser_remote_port_pool: string
@@ -75,6 +76,7 @@ export function buildWorkspaceRuntimeUpdate(
     browser_remote_ssh_port: draft.browser_remote_ssh_port,
     browser_remote_ssh_key_path: draft.browser_remote_ssh_key_path.trim() || null,
     clear_browser_remote_ssh_key_path: draft.clear_browser_remote_ssh_key_path,
+    browser_remote_proxy_host: draft.browser_remote_proxy_host.trim(),
     browser_remote_data_root: draft.browser_remote_data_root.trim(),
     browser_remote_home_root: draft.browser_remote_home_root.trim(),
     browser_remote_port_pool: draft.browser_remote_port_pool.trim(),

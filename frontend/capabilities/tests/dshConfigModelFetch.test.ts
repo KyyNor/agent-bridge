@@ -50,6 +50,7 @@ function runtimeConfig(): DshRuntimeConfig {
     browser_remote_ssh_target: 'root@remote.example',
     browser_remote_ssh_port: 2222,
     browser_remote_ssh_key_path_set: true,
+    browser_remote_proxy_host: '10.0.0.10',
     browser_remote_data_root: '/var/lib/ab-remote',
     browser_remote_home_root: '/mnt/nfs/home',
     browser_remote_port_pool: '58900-58949',
@@ -88,6 +89,7 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
   assert.equal(form.browser_remote_ssh_port, 2222)
   assert.equal(form.browser_remote_ssh_key_path, '')
   assert.equal(form.clear_browser_remote_ssh_key_path, false)
+  assert.equal(form.browser_remote_proxy_host, '10.0.0.10')
   assert.equal(form.browser_remote_data_root, '/var/lib/ab-remote')
   assert.equal(form.browser_remote_home_root, '/mnt/nfs/home')
   assert.equal(form.browser_remote_port_pool, '58900-58949')
@@ -122,6 +124,7 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
     browser_remote_ssh_port: 22,
     browser_remote_ssh_key_path: '',
     clear_browser_remote_ssh_key_path: false,
+    browser_remote_proxy_host: '',
     browser_remote_data_root: '/var/lib/agent-bridge/browser',
     browser_remote_home_root: '',
     browser_remote_port_pool: '58900-58949',

@@ -99,6 +99,7 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     # 私钥只保存路径且只写不回显（响应仅返回 browser_remote_ssh_key_path_set）。
     browser_remote_ssh_key_path: str | None = Field(default=None, max_length=1024)
     clear_browser_remote_ssh_key_path: bool = False
+    browser_remote_proxy_host: str | None = Field(default=None, max_length=256)
     browser_remote_data_root: str | None = Field(default=None, max_length=1024)
     browser_remote_home_root: str | None = Field(default=None, max_length=1024)
     browser_remote_port_pool: str | None = Field(default=None, max_length=32)

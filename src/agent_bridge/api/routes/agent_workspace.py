@@ -175,6 +175,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             browser_remote_ssh_port=payload.browser_remote_ssh_port,
             browser_remote_ssh_key_path=payload.browser_remote_ssh_key_path,
             clear_browser_remote_ssh_key_path=payload.clear_browser_remote_ssh_key_path,
+            browser_remote_proxy_host=payload.browser_remote_proxy_host,
             browser_remote_data_root=payload.browser_remote_data_root,
             browser_remote_home_root=payload.browser_remote_home_root,
             browser_remote_port_pool=payload.browser_remote_port_pool,

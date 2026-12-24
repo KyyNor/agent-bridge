@@ -59,19 +59,15 @@ from agent_bridge.agent_workspace.browser_remote import (
     BROWSER_REMOTE_PROFILE_SUBDIR,
     BROWSER_REMOTE_SECRET_SUBDIR,
     BROWSER_REMOTE_STATE_DIR_NAME,
-    BROWSER_TUNNEL_PORT_BASE,
-    BROWSER_TUNNEL_PORT_POOL_SIZE,
     RemoteBrowserConfig,
     RemoteCommandError,
     SSHBrowserRuntime,
-    SSHTunnelManager,
     normalize_browser_runtime_location_input,
     remote_config_missing_fields,
     remote_cpu_gpu_plan,
     remote_download_host_dir,
     remote_home_mount_source,
     remote_managed_paths,
-    recover_orphan_tunnels,
 )
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.core.config import load_server_config
@@ -1111,7 +1107,6 @@ class BrowserContainerService:
         probe_http=None,
         gpu_probe=None,
         remote_runtime_factory=None,
-        remote_tunnel_manager: SSHTunnelManager | None = None,
     ) -> None:
         self.paths = paths
         self._configs = configs
@@ -1122,11 +1117,13 @@ class BrowserContainerService:
         self._tickets = tickets or BrowserBootstrapTicketRegistry()
         self._probe_http = probe_http or self._probe_selkies_http
         self._gpu_probe = gpu_probe
-        # 远程运行时（SSH）：默认不创建任何 SSH 连接，只有用户选择 remote 且管理员
-        # 配置齐全时才懒构建；工厂可被测试替换为 fake 运行时。
+        # 远程运行时（SSH 管理操作）：默认不创建任何 SSH 连接，只有用户选择 remote
+        # 且管理员配置齐全时才懒构建；工厂可被测试替换为 fake 运行时。
         self._remote_runtime_factory = remote_runtime_factory
         self._remote_runtime_instances: dict[tuple, Any] = {}
-        self._remote_tunnels = remote_tunnel_manager or SSHTunnelManager()
+        # 远端宿主机上被外部进程占用（探测到监听）的端口，短时跳过避免持续冲突。
+        self._remote_port_conflicts: dict[tuple[str, int], float] = {}
+        self._remote_port_conflict_seconds = 60.0
         self._remote_status_cache: dict[tuple, tuple[float, dict[str, Any]]] = {}
         self._lock = threading.RLock()
         self._user_locks: dict[str, threading.RLock] = {}
@@ -1167,9 +1164,7 @@ class BrowserContainerService:
         if self._remote_runtime_factory is not None:
             runtime = self._remote_runtime_factory(remote_config)
         else:
-            runtime = SSHBrowserRuntime(
-                remote_config, tunnel_manager=self._remote_tunnels
-            )
+            runtime = SSHBrowserRuntime(remote_config)
         with self._lock:
             self._remote_runtime_instances[key] = runtime
         return runtime
@@ -1357,6 +1352,7 @@ class BrowserContainerService:
             summary = {
                 "ssh_target": remote_config.ssh_target,
                 "ssh_port": remote_config.ssh_port,
+                "proxy_host": remote_config.proxy_host,
                 "data_root": remote_config.data_root,
                 "home_root": remote_config.home_root,
                 "port_pool": remote_config.port_pool_text(),
@@ -1523,7 +1519,7 @@ class BrowserContainerService:
             raise ValidationError(str(availability.get("reason") or "远程浏览器已在系统管理中关闭"))
         raise BackendUnavailable(str(availability.get("reason") or "远程浏览器不可用"))
 
-    # -- 远程运行时存储与隧道 --
+    # -- 远程运行时存储与代理目标 --
 
     def _remote_user_paths(
         self, user_id: str, remote_config: RemoteBrowserConfig, linux_user: str
@@ -1661,57 +1657,47 @@ class BrowserContainerService:
                     sanitize_browser_text(str(exc), max_chars=200),
                 )
 
-    def _ensure_state_tunnel(self, state: dict[str, Any], runtime=None) -> bool:
-        """确保远程状态的本地 SSH 端口转发存活；失效时尝试重新建立。"""
-        if state.get("runtime_kind") != "remote":
-            return True
-        local_port = int(state.get("port") or 0)
-        remote_port = int(state.get("remote_port") or 0)
-        if local_port <= 0 or remote_port <= 0:
-            return False
-        runtime = runtime or self._runtime_for_state(state)
-        pid = int(state.get("tunnel_pid") or 0)
-        if pid and runtime.tunnel_alive(pid, local_port=local_port, remote_port=remote_port):
-            return True
-        try:
-            new_pid = int(runtime.open_tunnel(local_port, remote_port))
-        except Exception as exc:
-            logger.warning(
-                "建立远程浏览器 SSH 端口转发失败 user=%s local_port=%s remote_port=%s 原因=%s",
-                state.get("user_id"),
-                local_port,
-                remote_port,
-                sanitize_browser_text(str(exc), max_chars=200),
-            )
-            return False
-        state["tunnel_pid"] = new_pid
-        user_id = str(state.get("user_id") or "")
-        if user_id:
-            with self._lock:
-                self._write_state(user_id, state)
-        logger.info(
-            "远程浏览器 SSH 端口转发已建立 user=%s local_port=%s remote_port=%s pid=%s",
-            state.get("user_id"),
-            local_port,
-            remote_port,
-            new_pid,
-        )
-        return True
+    @staticmethod
+    def _state_service_port(state: dict[str, Any]) -> int:
+        """取状态的 Selkies 服务端口；远端优先 remote_port 以兼容旧隧道状态。"""
+        if state.get("runtime_kind") == "remote":
+            return int(state.get("remote_port") or state.get("port") or 0)
+        return int(state.get("port") or 0)
 
-    def _close_state_tunnel(self, state: dict[str, Any], runtime=None) -> None:
-        pid = int(state.get("tunnel_pid") or 0)
-        if pid <= 0:
-            return
-        runtime = runtime or self._runtime_for_state(state)
-        local_port = int(state.get("port") or 0)
-        remote_port = int(state.get("remote_port") or 0)
-        try:
-            runtime.close_tunnel(
-                pid, local_port=local_port, remote_port=remote_port
+    def _state_proxy_target(
+        self, state: dict[str, Any], *, remote_config: RemoteBrowserConfig | None = None
+    ) -> str:
+        """解析代理/探测 target：本地回环，远端为直连的远端主机端口。"""
+        if state.get("runtime_kind") != "remote":
+            port = int(state.get("port") or 0)
+            return f"http://127.0.0.1:{port}" if port > 0 else ""
+        stored = str(state.get("remote_proxy_target") or "").strip()
+        if stored:
+            return stored
+        port = self._state_service_port(state)
+        if port <= 0:
+            return ""
+        host = str(state.get("remote_proxy_host") or "").strip()
+        if not host:
+            try:
+                config = remote_config or RemoteBrowserConfig.from_state(
+                    state, known_hosts_path=self._known_hosts_path()
+                )
+                host = config.proxy_host
+            except Exception:
+                host = ""
+        if not host:
+            return ""
+        return f"http://{host}:{port}"
+
+    @staticmethod
+    def _drop_legacy_state_fields(state: dict[str, Any]) -> dict[str, Any]:
+        """读取旧状态时忽略已移除的 SSH 本地转发字段（不终止任何进程）。"""
+        if state.pop("tunnel_pid", None) is not None:
+            logger.debug(
+                "忽略旧版远程浏览器状态中的 SSH 隧道字段 user=%s", state.get("user_id")
             )
-        except Exception as exc:
-            logger.debug("关闭远程浏览器 SSH 端口转发失败 pid=%s 原因=%s", pid, exc)
-        state.pop("tunnel_pid", None)
+        return state
 
     # -- 会话入口 --
 
@@ -1929,7 +1915,7 @@ class BrowserContainerService:
             return None
 
         ref = str(state.get("container_id") or state.get("container_name") or "")
-        port = int(state.get("port") or 0)
+        port = self._state_service_port(state)
         if not ref or port <= 0:
             self._stop_user_container(normalized_user, strict=False)
             return None
@@ -1952,7 +1938,7 @@ class BrowserContainerService:
                 return None
             state = current
             ref = str(state.get("container_id") or state.get("container_name") or "")
-            port = int(state.get("port") or 0)
+            port = self._state_service_port(state)
             if not ref or port <= 0:
                 self._stop_user_container(normalized_user, strict=False)
                 return None
@@ -1962,7 +1948,7 @@ class BrowserContainerService:
             if state_runtime == "remote":
                 if not alive:
                     # 远端不可达与容器确实不存在要区分：SSH/远端运行时不可达时保留
-                    # 本地状态与隧道记录，避免瞬时网络故障误删状态或其他用户容器。
+                    # 本地状态，避免瞬时网络故障误删状态或其他用户容器。
                     try:
                         remote_status = runtime.status()
                     except Exception as exc:
@@ -1985,16 +1971,7 @@ class BrowserContainerService:
                     )
                     self._stop_user_container(normalized_user, strict=False)
                     return None
-                tunnel_ok = self._ensure_state_tunnel(state, runtime)
-                healthy = tunnel_ok and self._probe(port, state)
-                if not healthy:
-                    if not tunnel_ok:
-                        logger.warning(
-                            "远程浏览器 SSH 端口转发不可用，保留状态待重试 user=%s container=%s",
-                            normalized_user,
-                            ref,
-                        )
-                        return None
+                if not self._probe(port, state):
                     logger.info(
                         "远程浏览器远端容器探测失败，清理状态 user=%s container=%s",
                         normalized_user,
@@ -2006,7 +1983,15 @@ class BrowserContainerService:
                 logger.info("远程浏览器容器不可用，清理状态 user=%s container=%s", normalized_user, ref)
                 self._stop_user_container(normalized_user, strict=False)
                 return None
-            target = f"http://127.0.0.1:{port}"
+            target = self._state_proxy_target(state)
+            if not target:
+                logger.warning(
+                    "远程浏览器缺少可用代理目标，清理状态 user=%s container=%s",
+                    normalized_user,
+                    ref,
+                )
+                self._stop_user_container(normalized_user, strict=False)
+                return None
             password = str(state.get("selkies_password") or "")
             authorization = _basic_auth_header(password) if password else ""
             info = {"target": target, "authorization": authorization}
@@ -2022,7 +2007,7 @@ class BrowserContainerService:
             return info
 
     def require_target(self, user_id: str) -> str | None:
-        """兼容入口：只返回当前用户的 Selkies 本地目标 URL。"""
+        """兼容入口：只返回当前用户的 Selkies 上游目标 URL。"""
         info = self.require_proxy_target(user_id)
         return info["target"] if info is not None else None
 
@@ -2038,9 +2023,8 @@ class BrowserContainerService:
             return None
         if cached.get("password") != state.get("selkies_password"):
             return None
-        port = int(state.get("port") or 0)
-        target = f"http://127.0.0.1:{port}"
-        if cached.get("target") != target:
+        target = self._state_proxy_target(state)
+        if not target or cached.get("target") != target:
             return None
         return {"target": target, "authorization": str(cached.get("authorization") or "")}
 
@@ -2102,7 +2086,7 @@ class BrowserContainerService:
         if not state:
             return payload
         alive = self._container_alive(state)
-        port = int(state.get("port") or 0)
+        port = self._state_service_port(state)
         started_at = float(state.get("started_at") or 0.0)
         last_access_at = float(state.get("last_access_at") or started_at)
         if alive and self._probe(port, state):
@@ -2280,10 +2264,8 @@ class BrowserContainerService:
             return False
         if not state.get("selkies_password") or not state.get("secret_file"):
             return False
-        port = int(state.get("port") or 0)
+        port = self._state_service_port(state)
         if port <= 0:
-            return False
-        if runtime_location == "remote" and not self._ensure_state_tunnel(state):
             return False
         return self._container_alive(state) and self._probe(port, state)
 
@@ -2517,7 +2499,7 @@ class BrowserContainerService:
                 "home_mount_source": str(home_mount_source),
                 "wm_rc_file": str(wm_rc_value),
                 "remote_port": None,
-                "tunnel_pid": None,
+                "remote_proxy_target": "",
             })
         # 端口选择、并发槽位预留与初始状态写入必须在同一把服务锁内完成：
         # 不同用户并发首次进入时不会选到同一端口，状态文件也先占住端口。
@@ -2535,16 +2517,13 @@ class BrowserContainerService:
                     f"远程浏览器并发实例已达上限（{limit}），请稍后重试或等待空闲实例回收"
                 )
             if is_remote and remote_config is not None:
-                # 远程模式：本地只分配 SSH 隧道端口，远端 Selkies 端口另从远端
-                # 端口池分配并发布到远端 127.0.0.1，两套端口池互不混用。
-                port = self._available_port_locked(
-                    base=BROWSER_TUNNEL_PORT_BASE,
-                    size=BROWSER_TUNNEL_PORT_POOL_SIZE,
-                )
-                remote_port = self._available_remote_port_locked(remote_config)
+                # 远程模式：直连远端发布端口，只从远端端口池分配一个端口；
+                # 代理、探测与容器 SELKIES_ALLOWED_ORIGINS 共用同一个远端 target。
+                port = self._available_remote_port_locked(remote_config)
                 state["port"] = port
-                state["remote_port"] = remote_port
-                publish_port = remote_port
+                state["remote_port"] = port
+                state["remote_proxy_target"] = remote_config.proxy_target(port)
+                publish_port = port
             else:
                 port = self._available_port_locked()
                 state["port"] = port
@@ -2556,6 +2535,13 @@ class BrowserContainerService:
         container_id: str | None = None
         try:
             if is_remote and remote_config is not None:
+                if remote_config is not None and self._remote_publish_port_busy(
+                    runtime, publish_port
+                ):
+                    port = self._reallocate_remote_publish_port(
+                        user_id, state, remote_config, runtime, busy_port=publish_port
+                    )
+                    publish_port = port
                 remote_paths = self._prepare_remote_storage(
                     user_id,
                     remote_config,
@@ -2613,6 +2599,11 @@ class BrowserContainerService:
                     publish_port=publish_port,
                     target_port=port,
                     wm_rc_path=wm_rc_value,
+                    remote_proxy_host=(
+                        remote_config.proxy_host
+                        if is_remote and remote_config is not None
+                        else None
+                    ),
                 )
                 logger.info(
                     "远程浏览器容器开始启动 user=%s runtime=%s location=%s image=%s port=%s remote_port=%s config_dir=%s linux_user=%s network=%s download_dir=%s gpu_mode=%s gpu_effective=%s gpu_method=%s gpu_device=%s",
@@ -2664,9 +2655,6 @@ class BrowserContainerService:
                 state["container_id"] = container_id
                 with self._lock:
                     self._write_state(user_id, state)
-                if is_remote and not self._ensure_state_tunnel(state, runtime):
-                    self._tickets.revoke(ticket)
-                    raise BackendUnavailable("远程浏览器 SSH 端口转发未就绪，无法探测远端容器")
                 if self._wait_until_ready(port, state):
                     break
                 tail = runtime.logs(container_id, lines=30) if hasattr(runtime, "logs") else ""
@@ -2733,7 +2721,6 @@ class BrowserContainerService:
         state = self._read_state(user_id)
         if state and state.get("runtime_kind") == "remote":
             runtime = self._runtime_for_state(state)
-            self._close_state_tunnel(state, runtime)
             ref = container_id or self._container_name(user_id)
             if ref:
                 try:
@@ -2804,6 +2791,7 @@ class BrowserContainerService:
         publish_port: int | None = None,
         target_port: int | None = None,
         wm_rc_path: str | Path | None = None,
+        remote_proxy_host: str | None = None,
     ) -> list[str]:
         is_remote = runtime_location == "remote"
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
@@ -2840,7 +2828,11 @@ class BrowserContainerService:
             args.extend(["--add-host", "host.docker.internal:host-gateway"])
         args.extend([
             "--network", network_name,
-            "-p", f"127.0.0.1:{resolved_publish_port}:3000",
+            # 本地模式只发布到回环；远端模式发布到远端宿主机 0.0.0.0，
+            # 由 Agent Bridge 代理与探测经内网直连（仍受随机 Basic Auth 与
+            # SELKIES_ALLOWED_ORIGINS 保护，防火墙仅放行 Agent Bridge 主机）。
+            "-p",
+            f"{'0.0.0.0' if is_remote else '127.0.0.1'}:{resolved_publish_port}:3000",
             *gpu_run_args,
             "--mount", f"type=bind,src={home_source},dst={identity.home}",
             "--mount", f"type=bind,src={config_dir},dst=/config",
@@ -2881,8 +2873,14 @@ class BrowserContainerService:
             "--env", "SELKIES_ENABLE_BASIC_AUTH=true",
             "--env", f"CUSTOM_USER={SELKIES_AUTH_USER}",
             "--env", f"SELKIES_BASIC_AUTH_PASSWORD_FILE={SELKIES_AUTH_PASSWORD_FILE}",
-            # 远程模式经本地 SSH 隧道访问，代理 Origin 使用本地隧道端口。
-            "--env", f"SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:{resolved_target_port}",
+            # 远端模式代理直连 http://<远端可达主机>:<远端端口>，Origin 必须与该
+            # target origin 一致；本地模式仍使用回环目标。
+            "--env",
+            (
+                f"SELKIES_ALLOWED_ORIGINS=http://{remote_proxy_host}:{resolved_publish_port}"
+                if is_remote and remote_proxy_host
+                else f"SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:{resolved_target_port}"
+            ),
             # 镜像在 HARDEN_DESKTOP=true 下默认关闭 Selkies 文件传输与文件侧栏；
             # 仅显式恢复上传/下载和文件侧栏，不打开应用侧栏、终端或 sudo。
             "--env", "SELKIES_FILE_TRANSFERS=upload,download",
@@ -2914,8 +2912,6 @@ class BrowserContainerService:
         deadline = time.monotonic() + BROWSER_STARTUP_TIMEOUT_SECONDS
         checks = 0
         while time.monotonic() < deadline:
-            if state.get("runtime_kind") == "remote" and not self._ensure_state_tunnel(state):
-                return False
             if self._probe(port, state):
                 return True
             # 探测失败时周期性确认容器仍在运行，避免容器已退出却等满超时。
@@ -2928,13 +2924,20 @@ class BrowserContainerService:
     def _probe_selkies_http(self, port: int, state: dict[str, Any] | None = None) -> bool:
         if port <= 0:
             return False
+        base = ""
+        if state is not None:
+            base = self._state_proxy_target(state)
+            if not base and state.get("runtime_kind") == "remote":
+                return False
+        if not base:
+            base = f"http://127.0.0.1:{int(port)}"
         headers: dict[str, str] = {}
         password = str((state or {}).get("selkies_password") or "")
         if password:
             headers["Authorization"] = _basic_auth_header(password)
         try:
             response = httpx.get(
-                f"http://127.0.0.1:{port}{BROWSER_PROXY_PREFIX}/",
+                f"{base.rstrip('/')}{BROWSER_PROXY_PREFIX}/",
                 timeout=2.0,
                 follow_redirects=False,
                 headers=headers or None,
@@ -2987,7 +2990,6 @@ class BrowserContainerService:
                     self._remove_state(user_id)
             if state.get("runtime_kind") == "remote":
                 runtime = self._runtime_for_state(state)
-                self._close_state_tunnel(state, runtime)
                 removed = True
                 if ref:
                     try:
@@ -3012,7 +3014,7 @@ class BrowserContainerService:
                         )
                 else:
                     with self._lock:
-                        state["tunnel_pid"] = None
+                        # 状态已剔除旧版 tunnel_pid 等字段；写回以完成兼容清理。
                         self._write_state(user_id, state)
                     if strict:
                         raise BackendUnavailable(
@@ -3308,7 +3310,9 @@ class BrowserContainerService:
         except Exception:
             logger.warning("远程浏览器状态文件损坏，已忽略 path=%s", path)
             return None
-        return payload if isinstance(payload, dict) else None
+        if isinstance(payload, dict):
+            return self._drop_legacy_state_fields(payload)
+        return None
 
     def _write_state(self, user_id: str, state: dict[str, Any]) -> None:
         directory = self._state_dir()
@@ -3353,7 +3357,7 @@ class BrowserContainerService:
                 path.unlink(missing_ok=True)
                 continue
             if isinstance(payload, dict) and payload.get("user_id"):
-                states.append(payload)
+                states.append(self._drop_legacy_state_fields(payload))
         return states
 
     def _available_port_locked(
@@ -3375,15 +3379,78 @@ class BrowserContainerService:
             f"远程浏览器本地端口池已耗尽（{base}-{base + size - 1}）"
         )
 
-    def _available_remote_port_locked(self, remote_config: RemoteBrowserConfig) -> int:
-        occupied = {
-            int(state.get("remote_port") or 0)
-            for state in self._all_states()
-            if state.get("runtime_kind") == "remote" and int(state.get("remote_port") or 0) > 0
-        }
-        for candidate in range(remote_config.port_pool_start, remote_config.port_pool_end + 1):
-            if candidate not in occupied:
+    def _remote_port_conflict_active(self, ssh_target: str, port: int) -> bool:
+        key = (str(ssh_target), int(port))
+        marked = self._remote_port_conflicts.get(key)
+        if marked is None:
+            return False
+        if time.monotonic() - marked >= self._remote_port_conflict_seconds:
+            self._remote_port_conflicts.pop(key, None)
+            return False
+        return True
+
+    def _mark_remote_port_conflict(self, ssh_target: str, port: int) -> None:
+        self._remote_port_conflicts[(str(ssh_target), int(port))] = time.monotonic()
+
+    def _remote_publish_port_busy(self, runtime, port: int) -> bool:
+        """远端宿主机端口是否已被监听；探测不可用时按空闲处理。"""
+        probe = getattr(runtime, "port_in_use", None)
+        if not callable(probe):
+            return False
+        try:
+            return bool(probe(int(port)))
+        except Exception as exc:
+            logger.debug("探测远端浏览器端口失败 port=%s 原因=%s", port, exc)
+            return False
+
+    def _reallocate_remote_publish_port(
+        self,
+        user_id: str,
+        state: dict[str, Any],
+        remote_config: RemoteBrowserConfig,
+        runtime,
+        *,
+        busy_port: int,
+    ) -> int:
+        """远端端口在宿主机已被占用时改选下一个空闲端口并更新预写状态。"""
+        pool_size = remote_config.port_pool_end - remote_config.port_pool_start + 1
+        self._mark_remote_port_conflict(remote_config.ssh_target, busy_port)
+        for _ in range(max(1, pool_size)):
+            with self._lock:
+                candidate = self._available_remote_port_locked(remote_config)
+                state["port"] = candidate
+                state["remote_port"] = candidate
+                state["remote_proxy_target"] = remote_config.proxy_target(candidate)
+                state["publish_port"] = candidate
+                self._write_state(user_id, state)
+            if not self._remote_publish_port_busy(runtime, candidate):
+                logger.info(
+                    "远端浏览器改用可用端口 user=%s host=%s busy_port=%s new_port=%s",
+                    user_id,
+                    remote_config.proxy_host,
+                    busy_port,
+                    candidate,
+                )
                 return candidate
+            self._mark_remote_port_conflict(remote_config.ssh_target, candidate)
+        raise BackendUnavailable(
+            "远端浏览器端口池中没有可用端口，请检查远端主机端口占用或扩大远端端口池"
+        )
+
+    def _available_remote_port_locked(self, remote_config: RemoteBrowserConfig) -> int:
+        occupied = set()
+        for state in self._all_states():
+            if state.get("runtime_kind") != "remote":
+                continue
+            port = self._state_service_port(state)
+            if port > 0:
+                occupied.add(port)
+        for candidate in range(remote_config.port_pool_start, remote_config.port_pool_end + 1):
+            if candidate in occupied:
+                continue
+            if self._remote_port_conflict_active(remote_config.ssh_target, candidate):
+                continue
+            return candidate
         raise ValidationError(
             "远端浏览器端口池已耗尽（"
             f"{remote_config.port_pool_start}-{remote_config.port_pool_end}）"
@@ -3570,7 +3637,6 @@ class BrowserContainerService:
                 remote_runtimes[tuple(RemoteBrowserConfig.from_state(
                     state, known_hosts_path=self._known_hosts_path()
                 ).fingerprint())] = runtime
-                self._close_state_tunnel(state, runtime)
                 removed = True
                 if ref:
                     try:
@@ -3593,7 +3659,7 @@ class BrowserContainerService:
                 else:
                     with self._lock:
                         if user_id:
-                            state["tunnel_pid"] = None
+                            # 状态已剔除旧版 tunnel_pid 等字段；写回以完成兼容清理。
                             self._write_state(user_id, state)
                     logger.warning(
                         "远端容器清理未确认，保留状态待下次处理 user=%s container=%s",
@@ -3652,18 +3718,12 @@ class BrowserContainerService:
         if not states and not marker.exists():
             return {"stopped": 0, "cleaned": 0}
         stopped, cleaned = self._cleanup_managed_states(states, action="遗留清理")
-        try:
-            reclaimed = recover_orphan_tunnels(self._known_hosts_path())
-        except Exception:
-            reclaimed = 0
-            logger.warning("回收遗留 SSH 浏览器隧道失败", exc_info=True)
         self._tickets.revoke_all()
-        if stopped or cleaned or reclaimed:
+        if stopped or cleaned:
             logger.info(
-                "远程浏览器遗留清理完成 stopped=%d cleaned=%d orphan_tunnels=%d",
+                "远程浏览器遗留清理完成 stopped=%d cleaned=%d",
                 stopped,
                 cleaned,
-                reclaimed,
             )
         return {"stopped": stopped, "cleaned": cleaned}
 
@@ -3676,7 +3736,6 @@ class BrowserContainerService:
     def stop_all(self) -> dict[str, int]:
         """服务停止期并行回收全部受管容器与状态；浏览器 /config 持久目录保留。"""
         states = self._all_states()
-        self._remote_tunnels.close_all()
         stopped, _cleaned = self._cleanup_managed_states(states, action="关闭时")
         self._tickets.revoke_all()
         logger.info("远程浏览器全部回收完成 stopped=%d", stopped)

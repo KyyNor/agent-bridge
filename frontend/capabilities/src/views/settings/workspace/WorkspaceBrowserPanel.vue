@@ -311,12 +311,12 @@ watch(
       <!-- 远程运行时 -->
       <div class="space-y-4 rounded-lg border border-border p-3.5">
         <div>
-          <h3 class="text-sm font-medium text-foreground">远程运行时（SSH，阶段 A 仅 CPU）</h3>
+          <h3 class="text-sm font-medium text-foreground">远程运行时（SSH 仅管理操作，阶段 A 仅 CPU）</h3>
           <p class="mt-0.5 text-xs text-muted-foreground">
-            所有远端操作经 SSH 完成（root 免密、BatchMode、首次记录并校验 host key），并为本机代理建立 <code class="font-mono">ssh -N -L</code> 端口转发。填写 SSH 目标、私钥路径、远端 home 根路径与远端容器访问地址后，用户运行位置里的「远程」选项才可用；默认仍为本地。远端阶段 A 不传 GPU 参数、不探测远端 GPU，本地 GPU 设置不受影响。
+            容器与受管文件的创建、检查、停止和清理经 SSH 执行（root 免密、BatchMode、首次记录并校验 host key）；Selkies 视频流与 <code class="font-mono">/agent-browser/**</code> 代理不走 SSH 隧道，远端容器把端口发布到远端宿主机 <code class="font-mono">0.0.0.0:&lt;端口池端口&gt;:3000</code>，Agent Bridge 直接连接 <code class="font-mono">http://&lt;代理主机&gt;:&lt;端口&gt;</code>。填写 SSH 目标、私钥路径、远端 home 根路径与远端容器访问地址后，用户运行位置里的「远程」选项才可用；默认仍为本地。远端阶段 A 不传 GPU 参数、不探测远端 GPU，本地 GPU 设置不受影响。
           </p>
           <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
-            部署前提：远端主机允许 root 免密 SSH 登录并预装可用 Docker / Podman、已拉取上方镜像；远端 home 根路径（如 /mnt/nfs/home）是挂载给容器的共享目录，容器挂载源为「根路径/&lt;linux 用户名&gt;」、容器内仍挂到本机 identity.home；远端数据根目录保存 /config、策略、密钥与 wm-rc.xml；Agent Bridge 服务端口可从远端容器访问（填写下方远端内部访问地址，不回落 host.docker.internal）；防火墙仅放行远端主机/容器网段到服务端口。
+            部署前提：远端主机允许 root 免密 SSH 登录并预装可用 Docker / Podman、已拉取上方镜像；远端 home 根路径（如 /mnt/nfs/home）是挂载给容器的共享目录，容器挂载源为「根路径/&lt;linux 用户名&gt;」，容器内仍挂到本机 identity.home；远端数据根目录保存 /config、策略、密钥与 wm-rc.xml；Agent Bridge 服务端口可从远端容器访问（填写下方远端内部访问地址，不回落 host.docker.internal）。<strong>防火墙必须限制远端端口池（默认 58900-58949）只允许 Agent Bridge 管理机访问</strong>；该端口仍受每容器随机 Selkies Basic Auth 与 origin 允许列表保护，不得暴露给公网。远端容器访问 Agent Bridge 服务端口也仅放行远端主机/容器网段。
           </p>
         </div>
 
@@ -349,6 +349,19 @@ watch(
             <span v-if="remotePortError" role="alert" class="block text-destructive">{{ remotePortError }}</span>
           </label>
         </div>
+
+        <SettingsField
+          label="远端代理主机地址（可选）"
+          for-id="workspace-browser-remote-proxy-host"
+          hint="Agent Bridge 连接远端 Selkies 端口使用的主机名或 IP；留空沿用 SSH 目标中的主机。IPv6 使用 [addr] 写法（也可填裸 IPv6 自动规范化）。"
+        >
+          <Input
+            id="workspace-browser-remote-proxy-host"
+            v-model="ctx.state.form.browser_remote_proxy_host"
+            placeholder="留空沿用 SSH 目标主机，例如 192.168.1.10"
+            class="font-mono text-xs"
+          />
+        </SettingsField>
 
         <SettingsField
           label="SSH 私钥路径"
@@ -404,7 +417,7 @@ watch(
           <SettingsField
             label="远端端口池"
             for-id="workspace-browser-remote-port-pool"
-            hint="远端回环 Selkies 端口范围（start-end，最多 50 个，默认 58900-58949）；本地隧道另用本地端口池。"
+            hint="远端宿主机 Selkies 端口范围（start-end，最多 50 个，默认 58900-58949）；发布到 0.0.0.0，防火墙须仅允许 Agent Bridge 管理机访问该端口池。"
           >
             <Input
               id="workspace-browser-remote-port-pool"

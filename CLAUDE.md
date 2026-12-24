@@ -484,15 +484,19 @@ Agent 工作台选择页在 Web / 网页终端之外提供「远程浏览器」�
 `availability()` 返回明确原因，`/agents` 暴露 `supports_browser` / `browser_available` /
 `browser_unavailable_reason`，会话启动返回明确领域错误，不影响 Web 与终端工作台。
 
-**远程容器运行时阶段 A（CPU 软件编码 + SSH 全远端操作）**：默认所有用户运行位置为
+**远程容器运行时阶段 A（CPU 软件编码 + SSH 仅管理操作 + 直连远端端口）**：默认所有用户运行位置为
 `local`，本地行为不变。新增 `agent_workspace/browser_remote.py`（`RemoteBrowserConfig`、
-`SSHTransport`、`SSHTunnelManager`、`SSHBrowserRuntime`）：全部远端 `docker`/`podman`
-生命周期（run/inspect/rm/ps/list/logs/exec/network/image）与受管文件写入经 SSH 完成，
+`SSHTransport`、`SSHBrowserRuntime`）：全部远端 `docker`/`podman` 生命周期
+（run/inspect/rm/ps/list/logs/exec/network/image）与受管文件写入等**管理操作**经 SSH 完成，
 使用 `BatchMode=yes`、`StrictHostKeyChecking=accept-new`、持久
 `run/browser-remote/known_hosts`、`IdentitiesOnly=yes`、私钥路径与超时；SSH 私钥只保存
 路径（API 仅返回 `browser_remote_ssh_key_path_set`，不得进入日志、前端或实例列表）。
+**浏览器流量（Selkies HTTP/WS、就绪探测）不走 SSH 端口转发**：远端容器把 Selkies 端口
+发布到远端宿主机 `0.0.0.0:<remote_port>:3000`，Agent Bridge 的 `/agent-browser/**` 代理、
+`_probe` 与 WebSocket 握手直接连接 `http://<远端可达主机>:<remote_port>`。
 管理员配置在 `dsh_runtime_config`：`browser_remote_ssh_target` / `browser_remote_ssh_port`
-（22）/ `browser_remote_ssh_key_path` / `browser_remote_data_root`
+（22）/ `browser_remote_ssh_key_path` / `browser_remote_proxy_host`（可选；留空沿用 SSH 目标
+主机，IPv6 规范为 `[addr]`）/ `browser_remote_data_root`
 （`/var/lib/agent-bridge/browser`）/ `browser_remote_home_root` /
 `browser_remote_port_pool`（`58900-58949`）/ `browser_remote_cpus`（4 整数）/
 `browser_remote_memory_mb`（8192，界面 GB 小数）/ `browser_remote_internal_base_url`
@@ -507,16 +511,16 @@ Agent 工作台选择页在 Web / 网页终端之外提供「远程浏览器」�
 uid/gid 写入；写入/建目录/删除在单次远端脚本内逐段以 `-L`/`-d` 校验全部祖先（拒绝软链/
 越界/非目录），并在 `chown`/`chmod`/`mv`/`rm` 前重检祖先与目标类型，临时文件同目录
 `mktemp` 后改名。实现仍基于 shell 路径操作而非内核目录 fd/openat，同 uid 并发替换的
-TOCTOU 窗口不能完全消除，远端 root 管理员、同 uid 用户与共享存储属受信边界。远端 Selkies
-端口发布远端 `127.0.0.1:<remote_port>`（远端端口池），服务维护
-`ssh -N -L 127.0.0.1:<local_tunnel>:127.0.0.1:<remote_port>` 本地转发（本地隧道端口池
-`49900-49949`）；状态 `port` 为本地隧道端口、`remote_port` 为远端端口、`tunnel_pid` 记录
-隧道进程并可重连/关闭。隧道进程带实例/目标/端口环境标记，重启后 `tunnel_pid` 必须经
-`/proc`（无 `/proc` 时 `ps` 回退）校验 uid、环境标记及 `ssh -N -L` 目标/端口/私钥/
-known_hosts 身份才判活或发信号，PID 被无关进程复用时只清理状态，`recover()` 按标记回收
-遗留隧道孤儿；引导票据记录实际生效内部地址的 scheme，SSO Cookie `Secure` 按远端用户
-实际远端内部地址决定（旧票据按用户运行位置推导），覆盖本地/远端混合 http/https。
-`SELKIES_ALLOWED_ORIGINS` 使用本地隧道端口，`/agent-browser/` 代理逻辑不变。运行位置、远程配置、分辨率、资源与内部地址纳入 `config_digest`；切换运行
+TOCTOU 窗口不能完全消除，远端 root 管理员、同 uid 用户与共享存储属受信边界。远端端口池
+在远端宿主机分配并做端口冲突探测（占用则跳过/改选，启动失败清理并报错）；状态记录
+`runtime_kind`/`remote_endpoint`/`remote_proxy_host`/`remote_proxy_target`/`port`
+（`port` 与 `remote_port` 均为远端发布端口）；旧状态中的 `tunnel_pid` 等本地转发字段在读取
+时忽略并清理，不尝试终止任何进程。`SELKIES_ALLOWED_ORIGINS` 必须使用代理实际连接的 target
+origin（`http://<proxy_host>:<remote_port>`），随机 Selkies Basic Auth 保持不变；代理 HTTP
+与 WS 的 Host/Origin 均与 target 一致。因为远端端口监听在远端 `0.0.0.0`，部署必须用防火墙
+只允许 Agent Bridge 管理机访问远端端口池。引导票据记录实际生效内部地址的 scheme，SSO
+Cookie `Secure` 按远端用户实际远端内部地址决定（旧票据按用户运行位置推导），覆盖本地/远端
+混合 http/https。运行位置、远程配置、分辨率、资源与内部地址纳入 `config_digest`；切换运行
 位置停止旧运行时容器并重建，不迁移容器数据；不同运行位置状态互不混用；远端不可达时明确
 报错并保留本地状态与其他用户容器，`recover()`/`stop_all()` 不确认远端删除前保留状态。
 阶段 A 远端不传 GPU 参数、不探测远端 GPU，本地 GPU 逻辑不变；禁止 `--privileged`、
@@ -526,11 +530,13 @@ known_hosts 身份才判活或发信号，PID 被无关进程复用时只清理�
 容器固定使用 `lscr.io/linuxserver/chromium:version-4e17f678`（默认镜像，升级时同步
 更新常量并真实运行验证），参数必须包含 `--shm-size=1gb`、内存/CPU/pids 上限与
 `--security-opt no-new-privileges`，**禁止** `--privileged`、`--network host` 或挂载
-docker.sock；Selkies 端口只发布到 `127.0.0.1:48900-48949` 动态端口。每次启动生成
-随机 Selkies Basic Auth 密钥（只存 0600 状态文件、0600 临时密钥文件与内存，列表接口
+docker.sock；本地模式 Selkies 端口只发布到 `127.0.0.1:48900-48949` 动态端口（远程模式发布到
+远端宿主机 `0.0.0.0:<远端端口池端口>:3000`，由防火墙只放行 Agent Bridge 管理机，见上）。
+每次启动生成随机 Selkies Basic Auth 密钥（只存 0600 状态文件、0600 临时密钥文件与内存，列表接口
 不得返回密钥），环境固定 `CUSTOM_USER=agent-bridge`、`SELKIES_ENABLE_BASIC_AUTH=true`、
 `SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/agent-bridge-selkies-password`（密钥文件只读挂载）
-与 `SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:<port>`；代理 HTTP 转发和 WebSocket 握手
+与 `SELKIES_ALLOWED_ORIGINS`（本地为 `http://127.0.0.1:<port>`，远端为代理直连的
+`http://<proxy_host>:<remote_port>`）；代理 HTTP 转发和 WebSocket 握手
 必须注入该 Basic Auth（与平台身份/Cookie 隔离，禁止透传平台 Cookie 或身份头）。容器
 必须加入按数据根隔离的独立 bridge 网络：Docker 路径强制
 `com.docker.network.bridge.enable_icc=false` 禁止容器间通信，已存在同名网络但未关闭
