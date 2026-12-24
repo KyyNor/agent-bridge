@@ -428,7 +428,15 @@ class PiWorkspaceAdapter:
         else:
             env.pop(pi_injection.PI_CAPABILITY_ENV, None)
         # HTTPS 直连模式下让 pi-web 及其 MCP 客户端信任本机证书。
-        env.update(managed_subprocess_trust_env(self._paths, base_env=env))
+        env.update(
+            managed_subprocess_trust_env(
+                self._paths,
+                base_env=env,
+                bundle_dir=config_dir,
+                target_uid=identity.uid,
+                target_gid=identity.gid,
+            )
+        )
         return env, password
 
 

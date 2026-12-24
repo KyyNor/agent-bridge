@@ -435,41 +435,222 @@ def local_mcp_url(paths: AgentBridgePaths | None = None) -> str:
 
 #: HTTPS 直连模式下为受管子进程注入的证书信任环境变量。
 #:
-#: - ``NODE_EXTRA_CA_CERTS``：Node/DSH/Pi MCP 客户端追加信任配置的证书链；
-#: - ``SSL_CERT_FILE``：Python/OpenSSL、curl 等按标准 CA 文件读取（脚本运行等）；
-#: - ``REQUESTS_CA_BUNDLE``：requests 库使用的 CA 包路径。
+#: - ``NODE_EXTRA_CA_CERTS``：Node/DSH/Pi MCP 客户端使用，**追加**信任到内置根库；
+#: - ``SSL_CERT_FILE``：Python/OpenSSL、curl、Codex 等读取，**替代**默认 CA 包；
+#: - ``REQUESTS_CA_BUNDLE``：requests 库读取，**替代**默认 CA 包。
 #:
-#: 三者都指向 ``server.toml`` 的 ``ssl_certfile``，仅追加信任，绝不设置
+#: 三项都指向 Agent Bridge 写入的受管合并 CA 包（系统/公共根 CA + ``ssl_certfile``），
+#: 既让本机服务器证书生效，也保留公共/常规 HTTPS 的系统根信任。绝不设置
 #: ``NODE_TLS_REJECT_UNAUTHORIZED=0`` 等关闭校验的开关。
 MANAGED_SUBPROCESS_CA_ENV_VARS = (
     "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE",
     "REQUESTS_CA_BUNDLE",
 )
+MANAGED_CA_BUNDLE_FILENAME = ".agent-bridge-ca-bundle.pem"
+
+_SYSTEM_CA_BUNDLE_CACHE: dict[tuple[str, int, int], tuple[str, ...]] = {}
+_PEM_CERTIFICATE_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL
+)
+
+
+def _pem_certificate_blocks(text: str) -> tuple[str, ...]:
+    return tuple(
+        block.strip() for block in _PEM_CERTIFICATE_RE.findall(text) if block.strip()
+    )
+
+
+def _read_ca_file_certificates(candidate: Path) -> tuple[str, ...] | None:
+    try:
+        info = candidate.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        cache_key = (str(candidate), info.st_mtime_ns, info.st_size)
+        cached = _SYSTEM_CA_BUNDLE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        text = candidate.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        return None
+    blocks = _pem_certificate_blocks(text)
+    if not blocks:
+        return None
+    if len(_SYSTEM_CA_BUNDLE_CACHE) >= 16:
+        _SYSTEM_CA_BUNDLE_CACHE.clear()
+    _SYSTEM_CA_BUNDLE_CACHE[cache_key] = blocks
+    return blocks
+
+
+def system_ca_bundle_pem() -> str:
+    """读取系统/公共根 CA PEM（系统 CA 文件 + certifi 公共根，按证书去重）。"""
+    verify = ssl.get_default_verify_paths()
+    candidates: list[Path] = []
+    for raw in (verify.cafile, verify.openssl_cafile):
+        if raw:
+            candidate = Path(str(raw))
+            if candidate not in candidates:
+                candidates.append(candidate)
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        certifi_path = Path(certifi.where())
+        if certifi_path not in candidates:
+            candidates.append(certifi_path)
+    except Exception:
+        pass
+    unique_blocks: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        blocks = _read_ca_file_certificates(candidate)
+        if not blocks:
+            continue
+        for block in blocks:
+            if block not in seen:
+                seen.add(block)
+                unique_blocks.append(block)
+    if not unique_blocks:
+        logger.warning(
+            "未能读取系统/公共根 CA 包（cafile=%s capath=%s），受管合并 CA 包仅含服务器证书；"
+            "外部 HTTPS 信任可能受影响",
+            verify.cafile or "-",
+            verify.capath or "-",
+        )
+        return ""
+    return "\n".join(unique_blocks) + "\n"
+
+
+def _build_managed_ca_bundle_text(certfile: str) -> str:
+    """生成「系统根 CA + ssl_certfile」合并 PEM；证书链原样保留。"""
+    server_pem = Path(certfile).read_text(encoding="utf-8", errors="replace").strip()
+    system_pem = system_ca_bundle_pem().strip()
+    parts = [part for part in (system_pem, server_pem) if part]
+    return "\n".join(parts) + "\n"
+
+
+def _mode_allows(info: os.stat_result, *, uid: int, gid: int, mask: int) -> bool:
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid == uid:
+        bits = (mode >> 6) & 0o7
+    elif info.st_gid == gid:
+        bits = (mode >> 3) & 0o7
+    else:
+        bits = mode & 0o7
+    return (bits & mask) == mask
+
+
+def _path_readable_by(path: Path, *, uid: int, gid: int) -> bool:
+    """按 POSIX 主/组/其他权限判断目标 uid/gid 能否读取普通文件。
+
+    仅用于构造子进程环境时检查受管 CA 包可读性；不查询补充组，按最保守的
+    uid/gid 判定。root 可读取任意普通文件。
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    if uid == 0:
+        return True
+    if not _mode_allows(info, uid=uid, gid=gid, mask=0o4):
+        return False
+    current = path.parent
+    while True:
+        try:
+            # 祖先目录允许经由软链（如 macOS 的 /var -> private/var）解析；
+            # 逐段检查真实目标目录的执行权限。
+            parent = current.stat()
+        except OSError:
+            return False
+        if not stat.S_ISDIR(parent.st_mode):
+            return False
+        if not _mode_allows(parent, uid=uid, gid=gid, mask=0o1):
+            return False
+        if current == current.parent:
+            return True
+        current = current.parent
+
+
+def _write_managed_ca_bundle(path: Path, text: str, *, uid: int, gid: int) -> bool:
+    """以安全原子写入方式生成受管 CA 包（0600，归属目标用户/当前用户）。"""
+    from agent_bridge.agent_workspace import safe_files
+
+    return safe_files.write_text_secure(
+        path,
+        text,
+        uid=uid,
+        gid=gid,
+        label="受管合并 CA 包",
+    )
 
 
 def managed_subprocess_trust_env(
     paths: AgentBridgePaths | None = None,
     *,
     base_env: Mapping[str, str] | None = None,
+    bundle_dir: Path | None = None,
+    target_uid: int | None = None,
+    target_gid: int | None = None,
 ) -> dict[str, str]:
     """HTTPS 直连模式下受管子进程默认继承的证书信任环境变量。
 
-    仅在 ``server.toml`` 为 ``mode = "https"`` 且配置了 ``ssl_certfile`` 时返回
-    非空结果；http 模式、未配置或配置不存在时返回空字典。只注入调用方环境未
-    显式设置的变量（已有非空值一律保留），返回的文件路径与 ``ssl_certfile``
-    一致，支持 PEM 多证书链。
+    - ``http`` 模式或未配置 ``server.toml`` 时返回空字典；``https`` 模式缺少/
+      非法证书会在 :func:`load_server_config` 明确抛错，不会静默跳过。
+    - 生成「系统根 CA + ``ssl_certfile``」合并 CA 包到受管路径（默认
+      ``paths.run_dir/.agent-bridge-ca-bundle.pem``；工作台/ACP 传入目标配置
+      目录以获得目标用户可读路径），供三项变量共同指向。
+    - 仅注入调用方未显式设置的变量（已有非空值一律保留）；显式设置的值可能
+      使用「替代」语义，调用方需自行保证同时包含系统根与服务器证书信任锚。
+    - 返回的 ``ssl_certfile`` 内容必须包含信任锚（自签叶子证书本身或根 CA）；
+      仅叶子+中间证书且根 CA 不在系统信任库时客户端仍会校验失败。
+    - 合并包写入失败或对目标 uid/gid 不可读时记录明确 warning 并跳过注入，
+      避免把不可读路径交给子进程后静默失败。
     """
     config = load_optional_server_config(paths)
-    if config is None or not config.is_https or not config.ssl_certfile:
+    if config is None or not config.is_https:
         return {}
     caller_env = os.environ if base_env is None else base_env
-    certfile = config.ssl_certfile
-    return {
-        name: certfile
+    missing = [
+        name
         for name in MANAGED_SUBPROCESS_CA_ENV_VARS
         if not str(caller_env.get(name) or "").strip()
-    }
+    ]
+    if not missing:
+        return {}
+    if not config.ssl_certfile:
+        raise ValueError("https 模式缺少 ssl_certfile")
+    certfile = config.ssl_certfile
+    resolved_paths = paths or AgentBridgePaths.from_root()
+    target_dir = Path(bundle_dir) if bundle_dir is not None else resolved_paths.run_dir
+    bundle_path = target_dir / MANAGED_CA_BUNDLE_FILENAME
+    uid = os.geteuid() if target_uid is None else int(target_uid)
+    gid = os.getegid() if target_gid is None else int(target_gid)
+    try:
+        bundle_text = _build_managed_ca_bundle_text(certfile)
+    except OSError as exc:
+        logger.warning(
+            "读取 ssl_certfile 生成受管合并 CA 包失败，跳过证书信任注入 cert=%s 原因=%s",
+            certfile,
+            exc,
+        )
+        return {}
+    if not _write_managed_ca_bundle(bundle_path, bundle_text, uid=uid, gid=gid):
+        logger.warning(
+            "受管合并 CA 包写入失败（或目标路径为软链），跳过证书信任注入 path=%s",
+            bundle_path,
+        )
+        return {}
+    if not _path_readable_by(bundle_path, uid=uid, gid=gid):
+        logger.warning(
+            "受管合并 CA 包对目标用户不可读，跳过证书信任注入 path=%s uid=%s gid=%s；"
+            "请确认目标配置目录与父目录对目标用户可遍历",
+            bundle_path,
+            uid,
+            gid,
+        )
+        return {}
+    return {name: str(bundle_path) for name in missing}
 
 
 # 容量单位 → 字节数（十进制 KB/MB/GB 与二进制 KiB/MiB/GiB 均支持）

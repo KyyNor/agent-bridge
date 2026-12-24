@@ -139,7 +139,12 @@ class DshAgentRuntimeResolver:
             identity=identity,
             api_key_env=injection.managed_api_key_env_value(str(binding.get("api_key") or "")),
             base_url=base_url,
-            trust_env=managed_subprocess_trust_env(self._paths),
+            trust_env=managed_subprocess_trust_env(
+                self._paths,
+                bundle_dir=dsh_home,
+                target_uid=identity.uid,
+                target_gid=identity.gid,
+            ),
         )
         overlay = injection.resolve_model_overlay(
             dsh_home=dsh_home,

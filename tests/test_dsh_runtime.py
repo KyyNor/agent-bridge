@@ -2260,6 +2260,43 @@ def test_runtime_mark_is_injected_into_web_process_env(
     assert launcher.starts[0]["env"][process_tree.RUNTIME_MARK_ENV] == "personal:user1"
 
 
+def test_https_mode_passes_managed_ca_bundle_to_launcher_and_plugin_env(
+    service, home, passwd_lookup, monkeypatch, self_signed_cert
+) -> None:
+    from agent_bridge.core.config import MANAGED_CA_BUNDLE_FILENAME, MANAGED_SUBPROCESS_CA_ENV_VARS
+
+    for name in MANAGED_SUBPROCESS_CA_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    cert, key = self_signed_cert
+    paths = service.paths
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.server_config_path.write_text(
+        'host = "127.0.0.1"\nport = 8765\nadmins = ["root"]\n'
+        'mode = "https"\n'
+        f'ssl_certfile = "{cert}"\nssl_keyfile = "{key}"\n',
+        encoding="utf-8",
+    )
+    configure_runtime(service)
+    launcher = install_fake_launcher(service, home, passwd_lookup)
+    patch_lifecycle(service, monkeypatch, launcher=launcher)
+
+    service.dsh.ensure_running("user1")
+
+    web_env = launcher.starts[0]["env"]
+    bundle = Path(web_env["SSL_CERT_FILE"])
+    assert bundle.name == MANAGED_CA_BUNDLE_FILENAME
+    assert bundle.is_file()
+    assert web_env["NODE_EXTRA_CA_CERTS"] == str(bundle)
+    assert web_env["REQUESTS_CA_BUNDLE"] == str(bundle)
+    assert "NODE_TLS_REJECT_UNAUTHORIZED" not in web_env
+    text = bundle.read_text(encoding="utf-8")
+    assert cert.read_text(encoding="utf-8").strip() in text
+    assert launcher.once_calls, "DSH 插件首装应执行一次"
+    plugin_env = launcher.once_calls[0]["env"]
+    for var in MANAGED_SUBPROCESS_CA_ENV_VARS:
+        assert plugin_env[var] == str(bundle)
+
+
 def test_idle_reaper_stops_expired_only(service, home, passwd_lookup, monkeypatch) -> None:
     configure_runtime(service)
     install_fake_launcher(service, home, passwd_lookup)

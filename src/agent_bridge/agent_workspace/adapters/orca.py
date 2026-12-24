@@ -653,7 +653,15 @@ class OrcaWorkspaceAdapter:
         env["ORCA_USER_DATA"] = str(config_dir)
         env[process_tree.ORCA_RUNTIME_MARK_ENV] = mark
         # HTTPS 直连模式下让 Orca 及其派生的 Pi/DSH/OpenCode 子进程信任本机证书。
-        env.update(managed_subprocess_trust_env(self._paths, base_env=env))
+        env.update(
+            managed_subprocess_trust_env(
+                self._paths,
+                base_env=env,
+                bundle_dir=config_dir,
+                target_uid=identity.uid,
+                target_gid=identity.gid,
+            )
+        )
         return env
 
 
