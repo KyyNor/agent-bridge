@@ -41,6 +41,16 @@ from urllib.parse import quote
 
 import httpx
 
+from agent_bridge.agent_workspace.browser_gpu import (
+    DEFAULT_BROWSER_GPU_METHOD,
+    DEFAULT_BROWSER_GPU_MODE,
+    cpu_fallback_gpu_plan,
+    empty_gpu_capabilities,
+    gpu_plan_summary,
+    gpu_requested_fields,
+    plan_browser_gpu,
+    probe_browser_gpu_host,
+)
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.core.config import load_server_config
 from agent_bridge.core.domain import BackendUnavailable, ValidationError
@@ -145,9 +155,9 @@ BROWSER_FILE_MANAGER_ENV = "SELKIES_FILE_MANAGER_PATH"
 BROWSER_CHROMIUM_POLICY_MOUNT_DIR = "/etc/chromium/policies/managed"
 BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
 BROWSER_POLICY_STATE_SUBDIR = "policies"
-# 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径或挂载变更时递增，
-# 使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
-BROWSER_MANAGED_CONFIG_REVISION = 3
+# 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径、GPU 透传或
+# 挂载变更时递增，使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
+BROWSER_MANAGED_CONFIG_REVISION = 4
 # 窗口切换：Selkies 2.3.1 自带窗口管理器与桌面壳（selkies-desktop）。以桌面壳模式启动
 # 后在画面顶部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
 # 不提供最小化/关闭按钮；rc.xml 挂载到镜像读取的 XDG 配置路径，保持窗口最大化、
@@ -1014,6 +1024,10 @@ class DockerCliBrowserRuntime:
             return ""
         return sanitize_browser_text((result.stdout or "") + (result.stderr or ""), max_chars=1200)
 
+    def gpu_capabilities(self) -> dict[str, Any]:
+        """探测当前宿主与容器 CLI 可用的 GPU 透传能力（供服务层缓存）。"""
+        return probe_browser_gpu_host(self._docker_bin, self.runtime_kind())
+
 
 class BrowserContainerService:
     """按业务用户托管远程浏览器容器。"""
@@ -1029,6 +1043,7 @@ class BrowserContainerService:
         passwd_lookup=None,
         tickets: BrowserBootstrapTicketRegistry | None = None,
         probe_http=None,
+        gpu_probe=None,
     ) -> None:
         self.paths = paths
         self._configs = configs
@@ -1038,6 +1053,7 @@ class BrowserContainerService:
         self._passwd_lookup = passwd_lookup
         self._tickets = tickets or BrowserBootstrapTicketRegistry()
         self._probe_http = probe_http or self._probe_selkies_http
+        self._gpu_probe = gpu_probe
         self._lock = threading.RLock()
         self._user_locks: dict[str, threading.RLock] = {}
         self._user_locks_guard = threading.Lock()
@@ -1049,6 +1065,7 @@ class BrowserContainerService:
         self._target_cache: dict[str, dict[str, Any]] = {}
         self._status_cache: tuple[float, dict[str, Any]] | None = None
         self._image_cache: dict[str, tuple[float, bool]] = {}
+        self._gpu_caps_cache: tuple[float, dict[str, Any]] | None = None
         self._status_cache_lock = threading.Lock()
         self._reaper_stop = threading.Event()
         self._reaper_thread: threading.Thread | None = None
@@ -1106,11 +1123,61 @@ class BrowserContainerService:
         with self._status_cache_lock:
             self._status_cache = None
             self._image_cache.clear()
+            self._gpu_caps_cache = None
+
+    def _gpu_capabilities(self) -> dict[str, Any]:
+        """返回缓存 15 秒的 GPU 探测结果；探测异常按无 GPU 处理并降级 CPU。"""
+        now = time.monotonic()
+        with self._status_cache_lock:
+            cached = self._gpu_caps_cache
+        if cached is not None and now - cached[0] < 15.0:
+            return dict(cached[1])
+        provider = self._gpu_probe
+        if provider is None:
+            provider = getattr(self._docker, "gpu_capabilities", None)
+        capabilities = empty_gpu_capabilities()
+        if callable(provider):
+            try:
+                raw = provider()
+                if isinstance(raw, dict):
+                    capabilities = {**capabilities, **raw}
+            except Exception:
+                logger.warning(
+                    "探测远程浏览器 GPU 能力失败，按无 GPU 处理并保持 CPU 编码",
+                    exc_info=True,
+                )
+                capabilities = empty_gpu_capabilities()
+        with self._status_cache_lock:
+            self._gpu_caps_cache = (now, dict(capabilities))
+        return capabilities
+
+    def _gpu_plan(self, config: dict[str, Any]) -> dict[str, Any]:
+        return plan_browser_gpu(
+            mode=config.get("gpu_mode") or DEFAULT_BROWSER_GPU_MODE,
+            device=config.get("gpu_device") or "",
+            method=config.get("gpu_method") or DEFAULT_BROWSER_GPU_METHOD,
+            runtime_kind=self._runtime_kind(),
+            capabilities=self._gpu_capabilities(),
+        )
+
+    @staticmethod
+    def _gpu_state_fields(plan: dict[str, Any], *, fallback: bool = False) -> dict[str, Any]:
+        return {
+            "gpu_mode": str(plan.get("requested_mode") or DEFAULT_BROWSER_GPU_MODE),
+            "gpu_method": str(plan.get("requested_method") or DEFAULT_BROWSER_GPU_METHOD),
+            "gpu_device": str(plan.get("requested_device") or ""),
+            "gpu_effective": str(plan.get("effective") or "cpu"),
+            "gpu_effective_method": str(plan.get("method") or ""),
+            "gpu_effective_device": str(plan.get("device") or ""),
+            "gpu_fallback": bool(fallback),
+            "gpu_reason": str(plan.get("reason") or ""),
+        }
 
     def availability(self) -> dict[str, Any]:
         """入口降级判断：配置开关、容器运行时与镜像是否就绪。"""
         config = self._config()
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
+        gpu = gpu_plan_summary(self._gpu_plan(config))
         if not config.get("enabled", True):
             return {
                 "available": False,
@@ -1118,6 +1185,7 @@ class BrowserContainerService:
                 "reason": "远程浏览器已在系统管理中关闭",
                 "image": image,
                 "docker": self.docker_status(),
+                "gpu": gpu,
             }
         docker = self.docker_status()
         kind = "podman" if str(docker.get("runtime") or "docker") == "podman" else "docker"
@@ -1129,6 +1197,7 @@ class BrowserContainerService:
                 "reason": str(docker.get("message") or f"{label} 不可用"),
                 "image": image,
                 "docker": docker,
+                "gpu": gpu,
             }
         if not self._cached_image_present(image):
             pull_cli = "podman" if kind == "podman" else "docker"
@@ -1139,6 +1208,7 @@ class BrowserContainerService:
                 "image": image,
                 "image_present": False,
                 "docker": docker,
+                "gpu": gpu,
             }
         return {
             "available": True,
@@ -1147,6 +1217,7 @@ class BrowserContainerService:
             "image": image,
             "image_present": True,
             "docker": docker,
+            "gpu": gpu,
         }
 
     def require_available(self) -> dict[str, Any]:
@@ -1191,8 +1262,13 @@ class BrowserContainerService:
         target_key = f"{agent}:{scope}:{profile_key or ''}:{runtime_started_at or ''}"
         internal_base = self._internal_base_url(config)
         chrome_spki = self._chrome_cert_spki(internal_base)
+        gpu_plan = self._gpu_plan(config)
         config_digest = self._config_digest(
-            config, internal_base, chrome_spki, download_dir=download_dir
+            config,
+            internal_base,
+            chrome_spki,
+            download_dir=download_dir,
+            gpu_plan=gpu_plan,
         )
 
         user_lock = self._user_lock(normalized_user)
@@ -1212,6 +1288,7 @@ class BrowserContainerService:
                     group_key=group_key,
                     linux_user=linux_user,
                     config_digest=config_digest,
+                    gpu_plan=gpu_plan,
                 )
                 if compatible and not self.is_stopping(normalized_user):
                     self._prepare_browser_storage(
@@ -1282,6 +1359,7 @@ class BrowserContainerService:
                         internal_base=internal_base,
                         config_digest=config_digest,
                         chrome_spki=chrome_spki,
+                        gpu_plan=gpu_plan,
                     )
                 except Exception:
                     self._remove_download_policy(normalized_user)
@@ -1521,8 +1599,18 @@ class BrowserContainerService:
         chrome_spki: str | None = None,
         *,
         download_dir: Path,
+        gpu_plan: dict[str, Any] | None = None,
     ) -> str:
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
+        gpu = (
+            gpu_requested_fields(config)
+            if gpu_plan is None
+            else {
+                "mode": str(gpu_plan.get("requested_mode") or DEFAULT_BROWSER_GPU_MODE),
+                "method": str(gpu_plan.get("requested_method") or DEFAULT_BROWSER_GPU_METHOD),
+                "device": str(gpu_plan.get("requested_device") or ""),
+            }
+        )
         payload = {
             "image": image,
             "memory_mb": int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB),
@@ -1535,6 +1623,9 @@ class BrowserContainerService:
             "file_manager_path": str(download_dir),
             "desktop_env": dict(BROWSER_DESKTOP_ENV),
             "wm_rc_xml": browser_wm_rc_xml(),
+            # GPU 请求配置纳入 digest；实际生效/回退由 _gpu_state_compatible 判断，
+            # 使 GPU 启动失败后的 CPU 回退容器能稳定复用而不反复重建。
+            "gpu": gpu,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -1555,12 +1646,13 @@ class BrowserContainerService:
         group_key: str,
         linux_user: str,
         config_digest: str,
+        gpu_plan: dict[str, Any] | None = None,
     ) -> bool:
         """容器本身是否仍可复用（不含工作台目标）。
 
         目标（agent/scope/profile/runtime_started_at/target_path）变化只切换页面，
-        不重建容器；group_key、linux_user、镜像/资源/内部地址/证书 SPKI 配置变化
-        或容器不存活/不健康时仍需重建。
+        不重建容器；group_key、linux_user、镜像/资源/内部地址/证书 SPKI/GPU 生效
+        状态变化或容器不存活/不健康时仍需重建。
         """
         if not state:
             return False
@@ -1568,10 +1660,42 @@ class BrowserContainerService:
             return False
         if state.get("config_digest") != config_digest:
             return False
+        if gpu_plan is not None and not self._gpu_state_compatible(state, gpu_plan):
+            return False
         if not state.get("selkies_password") or not state.get("secret_file"):
             return False
         port = int(state.get("port") or 0)
         return port > 0 and self._container_alive(state) and self._probe(port, state)
+
+    def _gpu_state_compatible(self, state: dict[str, Any], plan: dict[str, Any]) -> bool:
+        """已运行容器的 GPU 生效状态是否仍与当前探测计划一致。
+
+        - 当前计划有可用 GPU：已用同一方式/设备运行的容器复用；此前 GPU 启动失败
+          并回退 CPU 的容器也复用，避免每次进入都重复失败重试。
+        - 当前计划为 CPU：仅有 CPU 容器复用；GPU 消失或关闭后需重建为 CPU。
+        """
+        requested_state = (
+            str(state.get("gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
+            str(state.get("gpu_method") or DEFAULT_BROWSER_GPU_METHOD),
+            str(state.get("gpu_device") or ""),
+        )
+        requested_plan = (
+            str(plan.get("requested_mode") or DEFAULT_BROWSER_GPU_MODE),
+            str(plan.get("requested_method") or DEFAULT_BROWSER_GPU_METHOD),
+            str(plan.get("requested_device") or ""),
+        )
+        if requested_state != requested_plan:
+            return False
+        state_effective = str(state.get("gpu_effective") or "cpu")
+        if plan.get("hardware"):
+            if (
+                state_effective == str(plan.get("effective") or "")
+                and str(state.get("gpu_effective_method") or "") == str(plan.get("method") or "")
+                and str(state.get("gpu_effective_device") or "") == str(plan.get("device") or "")
+            ):
+                return True
+            return state_effective == "cpu" and bool(state.get("gpu_fallback"))
+        return state_effective == "cpu"
 
     def _switch_target(
         self,
@@ -1677,8 +1801,16 @@ class BrowserContainerService:
         internal_base: str,
         config_digest: str,
         chrome_spki: str | None = None,
+        gpu_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         total_started = time.monotonic()
+        gpu_plan = gpu_plan or plan_browser_gpu(
+            mode=config.get("gpu_mode") or DEFAULT_BROWSER_GPU_MODE,
+            device=config.get("gpu_device") or "",
+            method=config.get("gpu_method") or DEFAULT_BROWSER_GPU_METHOD,
+            runtime_kind=self._runtime_kind(),
+            capabilities=self._gpu_capabilities(),
+        )
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
         cpus = float(config.get("cpus") or DEFAULT_BROWSER_CPUS)
@@ -1720,6 +1852,7 @@ class BrowserContainerService:
             "status": "starting",
             "started_at": now,
             "last_access_at": now,
+            **self._gpu_state_fields(gpu_plan),
         }
         # 端口选择、并发槽位预留与初始状态写入必须在同一把服务锁内完成：
         # 不同用户并发首次进入时不会选到同一端口，状态文件也先占住端口。
@@ -1768,9 +1901,10 @@ class BrowserContainerService:
                 user_id=user_id,
                 config=config,
                 chrome_spki=chrome_spki,
+                gpu_plan=gpu_plan,
             )
             logger.info(
-                "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s download_dir=%s",
+                "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s download_dir=%s gpu_mode=%s gpu_effective=%s gpu_method=%s gpu_device=%s",
                 user_id,
                 runtime_kind,
                 image,
@@ -1779,8 +1913,48 @@ class BrowserContainerService:
                 linux_user,
                 network_name,
                 download_dir,
+                gpu_plan.get("requested_mode"),
+                gpu_plan.get("effective"),
+                gpu_plan.get("method") or "-",
+                gpu_plan.get("device") or "-",
             )
-            container_id = self._docker.run_detached(args, timeout=120.0)
+            try:
+                container_id = self._docker.run_detached(args, timeout=120.0)
+            except BrowserContainerError as exc:
+                if not gpu_plan.get("hardware"):
+                    raise
+                failure = sanitize_browser_text(str(exc), max_chars=240)
+                fallback_reason = f"GPU 容器启动失败，已回退 CPU 编码：{failure}"
+                fallback_plan = cpu_fallback_gpu_plan(gpu_plan, fallback_reason)
+                logger.warning(
+                    "远程浏览器 GPU 容器启动失败，自动回退 CPU 编码重试 user=%s "
+                    "gpu_effective=%s gpu_method=%s gpu_device=%s 原因=%s",
+                    user_id,
+                    gpu_plan.get("effective"),
+                    gpu_plan.get("method"),
+                    gpu_plan.get("device"),
+                    failure,
+                )
+                # 清理可能残留的同名容器后再以纯 CPU 参数重试一次，避免阻塞入口。
+                self._safe_remove(container_name)
+                state.update(self._gpu_state_fields(fallback_plan, fallback=True))
+                fallback_args = self._build_run_args(
+                    container_name=container_name,
+                    image=image,
+                    port=port,
+                    identity=identity,
+                    config_dir=config_dir,
+                    secret_file=secret_path,
+                    policy_dir=policy_dir,
+                    download_dir=download_dir,
+                    network_name=network_name,
+                    bootstrap_url=bootstrap_url,
+                    user_id=user_id,
+                    config=config,
+                    chrome_spki=chrome_spki,
+                    gpu_plan=fallback_plan,
+                )
+                container_id = self._docker.run_detached(fallback_args, timeout=120.0)
             state["container_id"] = container_id
             with self._lock:
                 self._write_state(user_id, state)
@@ -1850,10 +2024,16 @@ class BrowserContainerService:
         user_id: str,
         config: dict[str, Any],
         chrome_spki: str | None = None,
+        gpu_plan: dict[str, Any] | None = None,
     ) -> list[str]:
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
         cpus = float(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         root_label = self._root_label()
+        gpu_run_args = list(gpu_plan.get("run_args") or []) if gpu_plan else []
+        gpu_env = [
+            (str(name), str(value))
+            for name, value in (gpu_plan.get("env") or [])
+        ] if gpu_plan else []
         # LinuxServer Chromium 的 autostart 以未加引号的 ``wrapped-chromium ${CHROME_CLI}``
         # 展开多个参数，且 wrapper 自带 ``--user-data-dir``；以 ``--app=<URL>`` 打开
         # 无地址栏/标签栏的 chromeless 应用窗口。
@@ -1874,6 +2054,7 @@ class BrowserContainerService:
             "--add-host", "host.docker.internal:host-gateway",
             "--network", network_name,
             "-p", f"127.0.0.1:{port}:3000",
+            *gpu_run_args,
             "--mount", f"type=bind,src={identity.home},dst={identity.home}",
             "--mount", f"type=bind,src={config_dir},dst=/config",
             "--mount", f"type=bind,src={secret_file},dst={SELKIES_AUTH_PASSWORD_FILE},readonly",
@@ -1925,6 +2106,11 @@ class BrowserContainerService:
             *[
                 token
                 for name, value in BROWSER_STREAM_ENV
+                for token in ("--env", f"{name}={value}")
+            ],
+            *[
+                token
+                for name, value in gpu_env
                 for token in ("--env", f"{name}={value}")
             ],
             image,

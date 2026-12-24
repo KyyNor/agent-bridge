@@ -48,6 +48,9 @@ function draft(overrides: Partial<WorkspaceRuntimeDraft> = {}): WorkspaceRuntime
     browser_memory_mb: 2048,
     browser_cpus: 2,
     browser_internal_base_url: ' http://host.docker.internal:8765 ',
+    browser_gpu_mode: 'nvidia',
+    browser_gpu_device: ' 0,1 ',
+    browser_gpu_method: 'cdi',
     model_sync_enabled: true,
     model_sync_interval_minutes: 15,
     models: [model, { id: '', context_window: 0, max_tokens: 0, supports_vision: false }],
@@ -66,6 +69,9 @@ test('工作台运行配置保存载荷保留全部字段、裁剪文本并过�
   assert.equal(payload.ai_vision_url, 'https://vision.example')
   assert.equal(payload.browser_image, 'lscr.io/linuxserver/chromium:tag')
   assert.equal(payload.browser_internal_base_url, 'http://host.docker.internal:8765')
+  assert.equal(payload.browser_gpu_mode, 'nvidia')
+  assert.equal(payload.browser_gpu_device, '0,1')
+  assert.equal(payload.browser_gpu_method, 'cdi')
   assert.equal(payload.ai_vision_password, null)
   assert.equal(payload.clear_ai_vision_password, false)
   assert.equal(payload.model_sync_enabled, true)
@@ -82,6 +88,9 @@ test('工作台运行配置脏检查包含本次密码与清除开关、忽略�
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ aiVisionPassword: 'secret' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ clearAiVisionPassword: true })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_memory_mb: 4096 })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_mode: 'off' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_device: '0' })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_method: 'gpus' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ model_sync_enabled: false })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ model_sync_interval_minutes: 30 })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ modelSyncApiKey: 'sync-secret' })))

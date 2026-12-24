@@ -237,8 +237,32 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
 
 - 每个业务用户至多一个容器，按需启动、空闲回收（默认 30 分钟）、服务启动清理遗留
   受管容器、退出时回收；镜像、空闲时长、最大并发容器数（1–50，与本地端口池一致）、
-  内存/CPU 上限、开关与容器内访问地址都在「系统设置 › Agent 工作台 › 远程浏览器」
-  配置。
+  内存/CPU 上限、GPU 模式/设备/透传方式、开关与容器内访问地址都在「系统设置 › Agent
+  工作台 › 远程浏览器」配置。
+- **GPU 硬件编码（可选）**：`dsh_runtime_config` 新增 `browser_gpu_mode`（默认 `auto`：
+  仅在检测到 NVIDIA 设备与 `nvidia-container-toolkit` 运行时/CDI 规格时启用 NVENC；
+  `off` 仅 CPU；`nvidia` 显式 NVIDIA；`vaapi` 显式透传 `/dev/dri`）、`browser_gpu_device`
+  （NVIDIA 可填 `all`、`0`、`0,1` 等；VAAPI 可填 `/dev/dri` 或
+  `/dev/dri/renderD128` 等渲染节点路径，留空为全部）与 `browser_gpu_method`
+  （`auto`/`gpus`/`cdi`，auto 在 Docker 优先 `--gpus`、Podman 用 CDI
+  `--device nvidia.com/gpu=...`）。宿主探测缓存 15 秒：NVIDIA 检查 `/dev/nvidiactl`、
+  `/dev/nvidia[0-9]*` 与运行时/CDI；VAAPI 检查 `/dev/dri/renderD*`；`auto` 不自动启用
+  VAAPI（当前镜像 Mesa 25.0.7 在 Radeon 860M 有已确认 VPE 缺陷，需升级 Mesa 或显式选择）。
+  GPU 模式只追加设备/运行时参数与 `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES=all`
+  （或 `--device /dev/dri`），不添加 `--privileged`、不挂载宿主驱动库或运行时 socket，
+  不设置 `SELKIES_ENCODER`，保留现有 CRF/帧率/分辨率/编码器菜单等行为（Selkies 在 H.264
+  下自动使用硬件编码，切到 JPEG 仍走软件编码）。设备或运行时不可用时按现有 CPU 参数启动；
+  GPU 参数启动失败会清理后以 `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次，状态记录
+  `gpu_effective`/`gpu_effective_method`/`gpu_effective_device`/`gpu_fallback`/`gpu_reason`，
+  回退后的 CPU 容器保持复用。GPU 请求配置纳入 `config_digest`（受管规则版本递增），
+  `availability().gpu` 返回只读探测摘要；GPU 不可用不会使远程浏览器入口整体不可用。
+  需安装 `nvidia-container-toolkit`（Docker）或生成 NVIDIA CDI 规格（Podman），VAAPI 需
+  透传 `/dev/dri` 渲染节点且宿主机渲染节点对容器运行用户（映射的 PUID/PGID 或附加渲染组）
+  可访问、容器内驱动支持。实测参考（`docs/design/remote-browser-remote-runtime-and-gpu.html`）：
+  同机 NVENC 把编码进程 CPU 从约 19.4% 降到 4.7%（DSH 场景总 CPU 23.3% → 17.1%），显存增量
+  约 299 MB；同卡大模型推理影响为低个位数百分比～噪声级，但仍建议每会话预留约 0.5 GB
+  显存并优先核显 VAAPI/第二块 GPU，同时留意 GeForce 并发 NVENC 会话上限。远程容器运行时
+  （另一台机器运行容器）目前仅有设计文档，尚未实现。
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带

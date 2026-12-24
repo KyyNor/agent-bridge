@@ -44,6 +44,9 @@ function runtimeConfig(): DshRuntimeConfig {
     browser_memory_mb: 2048,
     browser_cpus: 2,
     browser_internal_base_url: '',
+    browser_gpu_mode: 'nvidia',
+    browser_gpu_device: '0',
+    browser_gpu_method: 'cdi',
     model_sync_enabled: true,
     model_sync_interval_minutes: 15,
     model_sync_api_key_set: true,
@@ -68,6 +71,9 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
   assert.equal(form.ai_vision_email, 'admin@example.com')
   assert.equal(form.ai_vision_space_id, 'space-1')
   assert.equal(form.ai_vision_collection_mode, 'privacy')
+  assert.equal(form.browser_gpu_mode, 'nvidia')
+  assert.equal(form.browser_gpu_device, '0')
+  assert.equal(form.browser_gpu_method, 'cdi')
   assert.equal(form.model_sync_enabled, true)
   assert.equal(form.model_sync_interval_minutes, 15)
   assert.deepEqual(workspaceRuntimeFormFromConfig(), {
@@ -89,6 +95,9 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
     browser_memory_mb: 2048,
     browser_cpus: 2,
     browser_internal_base_url: '',
+    browser_gpu_mode: 'auto',
+    browser_gpu_device: '',
+    browser_gpu_method: 'auto',
     model_sync_enabled: false,
     model_sync_interval_minutes: 10,
     models: [],

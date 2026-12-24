@@ -1487,6 +1487,9 @@ export interface DshRuntimeConfig {
   browser_memory_mb: number
   browser_cpus: number
   browser_internal_base_url: string
+  browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
+  browser_gpu_device: string
+  browser_gpu_method: 'auto' | 'gpus' | 'cdi'
   /** LiteLLM 模型目录定时同步配置与最近执行状态。 */
   model_sync_enabled: boolean
   model_sync_interval_minutes: number
@@ -1522,6 +1525,9 @@ export interface DshRuntimeConfigUpdate {
   browser_memory_mb?: number
   browser_cpus?: number
   browser_internal_base_url?: string
+  browser_gpu_mode?: 'off' | 'auto' | 'nvidia' | 'vaapi'
+  browser_gpu_device?: string
+  browser_gpu_method?: 'auto' | 'gpus' | 'cdi'
   model_sync_enabled?: boolean
   model_sync_interval_minutes?: number
   /** 留空保持不变；显式清除需同时传 clear_model_sync_api_key。 */
