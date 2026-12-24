@@ -307,18 +307,26 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `<remote_home_root>/<linux_user>` 映射到容器内本机 `identity.home`；远端数据根下按用户
   路径键保存 `profiles/<key>`（`/config`）、`policies/<key>`（目录 0700、策略文件 0600）、
   `secrets/<key>.selkies-password`（0600，仅本次启动有效）与 `wm-rc.xml`（0644），均以映射
-  uid/gid 原子写入；远端目录逐段用 shell `-L` 校验拒绝软链/非目录/越界（等价检查；远端
-  主机管理员与共享文件系统仍属受信边界）。远端 Selkies 端口发布到远端 `127.0.0.1:<远端
-  端口池端口>`，服务为每个运行容器维护本机 SSH 本地转发
+  uid/gid 原子写入。写入、建目录与删除都在单次远端脚本内逐段用 `-L`/`-d` 校验全部祖先
+  （拒绝软链、越界与非目录），并在 `chown`/`chmod`/`mv`/`rm` 前重新校验祖先及目标类型，
+  临时文件通过 `mktemp` 同目录创建后原子改名；这些仍是基于路径的 shell 操作，不是内核
+  `openat`/`O_NOFOLLOW` 目录 fd 原子操作，同 uid 进程在检查与操作之间的并发替换 TOCTOU
+  窗口无法完全消除，远端主机管理员、同 uid 用户与共享文件系统仍属受信边界。远端 Selkies
+  端口发布到远端 `127.0.0.1:<远端端口池端口>`，服务为每个运行容器维护本机 SSH 本地转发
   `ssh -N -L 127.0.0.1:<本地隧道端口>:127.0.0.1:<远端端口>`（本地端口池
-  `49900-49949`，与本地容器端口池隔离），隧道意外退出时代理访问会重连并更新状态；状态
-  记录 `runtime_kind`/`runtime_endpoint`/`remote_port`/`tunnel_pid` 等，`Port` 指向本地
-  隧道端口，现有 `/agent-browser/` 代理、同源校验与 Selkies Basic Auth 逻辑不变，容器
-  `SELKIES_ALLOWED_ORIGINS` 使用本地隧道端口。远端模式不添加 `--add-host
-  host.docker.internal`，容器引导 URL 使用远端内部访问地址；禁止 `--privileged`、
-  `--network host`、挂载 docker.sock、放宽 TLS 校验或仅按根标签之外的条件清理远端容器。
-  已知未覆盖：未在真实远端 SSH 主机/Docker/Podman 上端到端实测，当前离线测试使用 fake SSH
-  传输层覆盖命令、受管文件、隧道、探测、切换与降级；远端 GPU 透传留待阶段 B。
+  `49900-49949`，与本地容器端口池隔离），隧道进程带实例/目标/端口环境标记，状态 `tunnel_pid`
+  在重启后须经 `/proc`（或 `ps` 回退）校验 uid、环境标记与 `ssh -N -L` 命令行身份才视为存活
+  或允许终止，PID 被无关进程复用时只清理状态、不发信号，`recover()` 按标记回收遗留隧道；
+  隧道意外退出时代理访问会重连并更新状态。状态记录
+  `runtime_kind`/`remote_endpoint`/`remote_port`/`tunnel_pid` 等，`port` 指向本地隧道端口，
+  现有 `/agent-browser/` 代理、同源校验与 Selkies Basic Auth 逻辑不变，容器
+  `SELKIES_ALLOWED_ORIGINS` 使用本地隧道端口。引导票据记录实际生效内部地址的 scheme，SSO
+  Cookie 的 `Secure` 标志以远端用户实际使用的远端内部地址（或旧票据按用户运行位置推导）
+  为准，而非只看本机配置，混合 http/https 组合下仍与容器访问地址一致。远端模式不添加
+  `--add-host host.docker.internal`，容器引导 URL 使用远端内部访问地址；禁止
+  `--privileged`、`--network host`、挂载 docker.sock、放宽 TLS 校验或仅按根标签之外的条件
+  清理远端容器。已知未覆盖：未在真实远端 SSH 主机/Docker/Podman 上端到端实测，当前离线测试
+  使用 fake SSH 传输层覆盖命令、受管文件、隧道、探测、切换与降级；远端 GPU 透传留待阶段 B。
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带

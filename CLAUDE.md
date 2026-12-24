@@ -504,12 +504,19 @@ Agent 工作台选择页在 Web / 网页终端之外提供「远程浏览器」�
 已保存规则在配置缺失时回落本地。远端挂载源 `<remote_home_root>/<linux_user>` → 容器内
 `identity.home`；远端数据根下按用户键写 `profiles/<key>`（`/config`）、`policies/<key>`（目录
 0700/策略 0600）、`secrets/<key>.selkies-password`（0600）与 `wm-rc.xml`（0644），按映射
-uid/gid 原子写入，目录逐段拒绝软链/越界/非目录（shell 等价校验；远端 root/共享存储属受信
-边界）。远端 Selkies 端口发布远端 `127.0.0.1:<remote_port>`（远端端口池），服务维护
+uid/gid 写入；写入/建目录/删除在单次远端脚本内逐段以 `-L`/`-d` 校验全部祖先（拒绝软链/
+越界/非目录），并在 `chown`/`chmod`/`mv`/`rm` 前重检祖先与目标类型，临时文件同目录
+`mktemp` 后改名。实现仍基于 shell 路径操作而非内核目录 fd/openat，同 uid 并发替换的
+TOCTOU 窗口不能完全消除，远端 root 管理员、同 uid 用户与共享存储属受信边界。远端 Selkies
+端口发布远端 `127.0.0.1:<remote_port>`（远端端口池），服务维护
 `ssh -N -L 127.0.0.1:<local_tunnel>:127.0.0.1:<remote_port>` 本地转发（本地隧道端口池
 `49900-49949`）；状态 `port` 为本地隧道端口、`remote_port` 为远端端口、`tunnel_pid` 记录
-隧道进程并可重连/关闭；`SELKIES_ALLOWED_ORIGINS` 使用本地隧道端口，`/agent-browser/`
-代理逻辑不变。运行位置、远程配置、分辨率、资源与内部地址纳入 `config_digest`；切换运行
+隧道进程并可重连/关闭。隧道进程带实例/目标/端口环境标记，重启后 `tunnel_pid` 必须经
+`/proc`（无 `/proc` 时 `ps` 回退）校验 uid、环境标记及 `ssh -N -L` 目标/端口/私钥/
+known_hosts 身份才判活或发信号，PID 被无关进程复用时只清理状态，`recover()` 按标记回收
+遗留隧道孤儿；引导票据记录实际生效内部地址的 scheme，SSO Cookie `Secure` 按远端用户
+实际远端内部地址决定（旧票据按用户运行位置推导），覆盖本地/远端混合 http/https。
+`SELKIES_ALLOWED_ORIGINS` 使用本地隧道端口，`/agent-browser/` 代理逻辑不变。运行位置、远程配置、分辨率、资源与内部地址纳入 `config_digest`；切换运行
 位置停止旧运行时容器并重建，不迁移容器数据；不同运行位置状态互不混用；远端不可达时明确
 报错并保留本地状态与其他用户容器，`recover()`/`stop_all()` 不确认远端删除前保留状态。
 阶段 A 远端不传 GPU 参数、不探测远端 GPU，本地 GPU 逻辑不变；禁止 `--privileged`、

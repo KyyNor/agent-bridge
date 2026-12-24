@@ -656,6 +656,9 @@
       <div class="note amber">
         <strong>取舍：</strong>如果要求「下载文件仍出现在用户原来的 Linux home 下」，共享文件系统是最简单且语义一致的方案；如果远端与 Agent Bridge 网络隔离且不能共享存储，就必须接受「下载目录在远端，经平台下载接口取回」或定期双向同步（冲突/删除语义需单独定义）。这是产品决策，不在实现前擅自选定。
       </div>
+      <div class="note">
+        <strong>阶段 A 实现说明：</strong>远端受管文件写入、目录创建与删除在单次远端脚本内逐段以 <code>-L</code>/<code>-d</code> 校验祖先并在 <code>chown</code>/<code>chmod</code>/<code>mv</code>/<code>rm</code> 前重检，拒绝软链/非目录/越界，临时文件同目录 <code>mktemp</code> 后改名。该实现仍是基于路径的 shell 操作，不是内核目录 fd / <code>openat</code> / <code>O_NOFOLLOW</code> 原子操作，同 uid 进程并发替换的 TOCTOU 窗口无法完全消除；远端 root 管理员、同 uid 用户与共享存储按受信边界处理。
+      </div>
 
       <h3>4.7 网络与端口发布</h3>
       <ul>

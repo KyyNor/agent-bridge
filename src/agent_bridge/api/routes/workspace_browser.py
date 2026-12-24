@@ -306,7 +306,7 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
             token,
             max_age=BROWSER_SESSION_TTL_MINUTES * 60,
             httponly=True,
-            secure=service.browser.session_cookie_secure(),
+            secure=service.browser.bootstrap_cookie_secure(entry),
             samesite="lax",
             path="/",
         )

@@ -71,6 +71,7 @@ from agent_bridge.agent_workspace.browser_remote import (
     remote_download_host_dir,
     remote_home_mount_source,
     remote_managed_paths,
+    recover_orphan_tunnels,
 )
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.core.config import load_server_config
@@ -581,24 +582,30 @@ class BrowserBootstrapTicketRegistry:
         user_name: str,
         next_path: str,
         track_consumption: bool = False,
+        cookie_secure: bool | None = None,
     ) -> str:
         normalized_path = _validate_next_path(next_path)
         now = time.monotonic()
         token = secrets.token_urlsafe(32)
         digest = _token_digest(token)
+        entry: dict[str, Any] = {
+            "user_id": user_id,
+            "user_name": user_name or user_id,
+            "next_path": normalized_path,
+            "expires_at": now + self._ttl_seconds,
+        }
+        if cookie_secure is not None:
+            # 记录签发时实际生效的内部访问地址 scheme，避免本地/远端混合
+            # scheme 或签发后配置变化导致 SSO Cookie Secure 标志错误。
+            entry["cookie_secure"] = bool(cookie_secure)
         with self._lock:
             self._prune(now)
             # 同一用户只保留最新票据：重新进入时旧的未消费票据立即失效。
-            for key, entry in list(self._tickets.items()):
-                if entry.get("user_id") == user_id:
+            for key, entry_item in list(self._tickets.items()):
+                if entry_item.get("user_id") == user_id:
                     self._tickets.pop(key, None)
                     self._revoke_signal_locked(key, "revoked")
-            self._tickets[digest] = {
-                "user_id": user_id,
-                "user_name": user_name or user_id,
-                "next_path": normalized_path,
-                "expires_at": now + self._ttl_seconds,
-            }
+            self._tickets[digest] = entry
             if track_consumption:
                 self._signals[digest] = _TicketSignal()
             if len(self._tickets) > self._max_entries:
@@ -1664,7 +1671,7 @@ class BrowserContainerService:
             return False
         runtime = runtime or self._runtime_for_state(state)
         pid = int(state.get("tunnel_pid") or 0)
-        if pid and runtime.tunnel_alive(pid):
+        if pid and runtime.tunnel_alive(pid, local_port=local_port, remote_port=remote_port):
             return True
         try:
             new_pid = int(runtime.open_tunnel(local_port, remote_port))
@@ -1696,8 +1703,12 @@ class BrowserContainerService:
         if pid <= 0:
             return
         runtime = runtime or self._runtime_for_state(state)
+        local_port = int(state.get("port") or 0)
+        remote_port = int(state.get("remote_port") or 0)
         try:
-            runtime.close_tunnel(pid)
+            runtime.close_tunnel(
+                pid, local_port=local_port, remote_port=remote_port
+            )
         except Exception as exc:
             logger.debug("关闭远程浏览器 SSH 端口转发失败 pid=%s 原因=%s", pid, exc)
         state.pop("tunnel_pid", None)
@@ -2121,9 +2132,26 @@ class BrowserContainerService:
     def consume_bootstrap_ticket(self, token: str) -> dict[str, Any] | None:
         return self._tickets.consume(token)
 
-    def session_cookie_secure(self) -> bool:
-        """容器内浏览器访问 Agent Bridge 的地址为 HTTPS 时，SSO Cookie 才加 Secure。"""
-        return self._internal_base_url(self._config()).startswith("https://")
+    def _bootstrap_internal_base(self, user_id: str | None = None) -> str:
+        """解析引导页实际使用的内部访问地址：远程用户用其远端 internal_base_url。"""
+        config = self._config()
+        if user_id:
+            location, remote_config = self._effective_runtime_location(user_id, config)
+            if location == "remote" and remote_config is not None:
+                return remote_config.internal_base_url
+        return self._internal_base_url(config)
+
+    def session_cookie_secure(self, user_id: str | None = None) -> bool:
+        """容器内浏览器访问 Agent Bridge 的实际地址为 HTTPS 时，SSO Cookie 才加 Secure。"""
+        return self._bootstrap_internal_base(user_id).strip().lower().startswith("https://")
+
+    def bootstrap_cookie_secure(self, entry: dict[str, Any]) -> bool:
+        """引导票据优先使用签发时记录的 Secure 标志；旧票据按用户实际地址推导。"""
+        recorded = entry.get("cookie_secure")
+        if recorded is not None:
+            return bool(recorded)
+        user_id = str(entry.get("user_id") or "") or None
+        return self.session_cookie_secure(user_id)
 
     # -- 容器启动与停止 --
 
@@ -2314,6 +2342,7 @@ class BrowserContainerService:
             user_name=user_name,
             next_path=target_path,
             track_consumption=True,
+            cookie_secure=internal_base.strip().lower().startswith("https://"),
         )
         bootstrap_url = (
             f"{internal_base}{BROWSER_BOOTSTRAP_PATH}?ticket={quote(ticket, safe='')}"
@@ -2555,7 +2584,10 @@ class BrowserContainerService:
             fallback_used = False
             while True:
                 ticket = self._tickets.issue(
-                    user_id=user_id, user_name=user_name, next_path=target_path
+                    user_id=user_id,
+                    user_name=user_name,
+                    next_path=target_path,
+                    cookie_secure=internal_base.strip().lower().startswith("https://"),
                 )
                 bootstrap_url = (
                     f"{internal_base}{BROWSER_BOOTSTRAP_PATH}?ticket={quote(ticket, safe='')}"
@@ -3620,9 +3652,19 @@ class BrowserContainerService:
         if not states and not marker.exists():
             return {"stopped": 0, "cleaned": 0}
         stopped, cleaned = self._cleanup_managed_states(states, action="遗留清理")
+        try:
+            reclaimed = recover_orphan_tunnels(self._known_hosts_path())
+        except Exception:
+            reclaimed = 0
+            logger.warning("回收遗留 SSH 浏览器隧道失败", exc_info=True)
         self._tickets.revoke_all()
-        if stopped or cleaned:
-            logger.info("远程浏览器遗留清理完成 stopped=%d cleaned=%d", stopped, cleaned)
+        if stopped or cleaned or reclaimed:
+            logger.info(
+                "远程浏览器遗留清理完成 stopped=%d cleaned=%d orphan_tunnels=%d",
+                stopped,
+                cleaned,
+                reclaimed,
+            )
         return {"stopped": stopped, "cleaned": cleaned}
 
     def _safe_remove_returning(self, ref: str) -> bool:

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -65,6 +66,7 @@ from agent_bridge.agent_workspace.browser_service import (
 )
 from agent_bridge.core.logging import redact_ticket_query
 from agent_bridge.core.domain import BackendUnavailable, ValidationError
+from agent_bridge.agent_workspace import browser_remote
 from agent_bridge.agent_workspace.browser_remote import (
     RemoteBrowserConfig,
     RemoteCommandError,
@@ -4464,7 +4466,13 @@ def test_remote_session_launches_container_stages_files_and_tunnels(
     )
     assert policy_script is not None
     assert "chmod 600" in policy_script["command"]
-    assert f"chown {os.getuid()}:{os.getgid()}" in policy_script["command"]
+    assert f"chown -h {os.getuid()}:{os.getgid()}" in policy_script["command"]
+    # 单脚本内逐段校验祖先并拒绝软链，关键操作前重检。
+    assert "check_chain()" in policy_script["command"]
+    assert policy_script["command"].count("check_chain") >= 4
+    assert "exit 23" in policy_script["command"]
+    assert "mktemp" in policy_script["command"]
+    assert "mv -f" in policy_script["command"]
     assert json.loads(policy_script["input"]) == {
         "DownloadDirectory": str(linux_home / "user1" / "Downloads")
     }
@@ -4911,3 +4919,452 @@ def test_remote_status_api_requires_admin_and_hides_key_path(
         assert failed.json()["available"] is False
         assert "远程 Docker 不可用" in failed.json()["reason"]
         assert REMOTE_KEY_PATH not in failed.text
+
+
+def _remote_tunnel_config(tmp_path: Path) -> RemoteBrowserConfig:
+    return RemoteBrowserConfig(
+        ssh_target=REMOTE_SSH_TARGET,
+        ssh_port=REMOTE_SSH_PORT,
+        ssh_key_path=REMOTE_KEY_PATH,
+        data_root=REMOTE_DATA_ROOT,
+        home_root=REMOTE_HOME_ROOT,
+        port_pool_start=58900,
+        port_pool_end=58949,
+        cpus=6,
+        memory_mb=10240,
+        internal_base_url=REMOTE_INTERNAL_BASE,
+        known_hosts_path=str(tmp_path / "known_hosts"),
+    )
+
+
+def _tunnel_identity(
+    config: RemoteBrowserConfig,
+    local_port: int,
+    remote_port: int,
+    *,
+    marker: str | None = None,
+) -> dict:
+    forward = f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"
+    args = [
+        "/usr/bin/ssh",
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        f"UserKnownHostsFile={config.known_hosts_path}",
+        "-i",
+        config.ssh_key_path,
+        "-p",
+        str(config.ssh_port),
+        config.ssh_target,
+        "-L",
+        forward,
+    ]
+    return {
+        "uid": os.geteuid(),
+        "args": args,
+        "environ": {
+            browser_remote.BROWSER_TUNNEL_MARK_ENV: (
+                marker
+                if marker is not None
+                else browser_remote.tunnel_marker(config, local_port, remote_port)
+            )
+        },
+    }
+
+
+def test_remote_tunnel_identity_marker_validation(tmp_path) -> None:
+    config = _remote_tunnel_config(tmp_path)
+    local_port, remote_port = 49900, 58900
+    marker = browser_remote.tunnel_marker(config, local_port, remote_port)
+    assert marker.startswith(browser_remote.tunnel_marker_prefix(config.known_hosts_path))
+    assert browser_remote._parse_tunnel_marker(marker) == (
+        config.ssh_target,
+        config.ssh_port,
+        local_port,
+        remote_port,
+    )
+    expected = browser_remote.TunnelIdentityExpectation.from_config(
+        config, local_port, remote_port
+    )
+    identity = _tunnel_identity(config, local_port, remote_port)
+    assert browser_remote._identity_matches(identity, expected) is True
+
+    # 目标/端口/转发/私钥/known_hosts/环境标记/uid 任一不匹配都不能视为本隧道。
+    bad_variants = []
+    other_config = _remote_tunnel_config(tmp_path / "other")
+    bad_variants.append(_tunnel_identity(other_config, local_port, remote_port))
+    wrong_target = _tunnel_identity(config, local_port, remote_port)
+    wrong_target["args"][wrong_target["args"].index(config.ssh_target)] = "root@other.example"
+    bad_variants.append(wrong_target)
+    wrong_port = _tunnel_identity(config, local_port, remote_port)
+    wrong_port["args"][wrong_port["args"].index("-p") + 1] = "2223"
+    bad_variants.append(wrong_port)
+    wrong_forward = _tunnel_identity(config, local_port, remote_port)
+    wrong_forward["args"][wrong_forward["args"].index("-L") + 1] = (
+        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port + 1}"
+    )
+    bad_variants.append(wrong_forward)
+    wrong_key = _tunnel_identity(config, local_port, remote_port)
+    wrong_key["args"][wrong_key["args"].index("-i") + 1] = "/root/.ssh/other-key"
+    bad_variants.append(wrong_key)
+    wrong_hosts = _tunnel_identity(config, local_port, remote_port)
+    wrong_hosts["args"][wrong_hosts["args"].index(
+        f"UserKnownHostsFile={config.known_hosts_path}"
+    )] = "UserKnownHostsFile=/tmp/other-known-hosts"
+    bad_variants.append(wrong_hosts)
+    wrong_marker = _tunnel_identity(config, local_port, remote_port, marker="other-marker")
+    bad_variants.append(wrong_marker)
+    wrong_uid = _tunnel_identity(config, local_port, remote_port)
+    wrong_uid["uid"] = os.geteuid() + 1
+    bad_variants.append(wrong_uid)
+    missing_marker = _tunnel_identity(config, local_port, remote_port)
+    missing_marker["environ"] = {}
+    bad_variants.append(missing_marker)
+    no_environ = _tunnel_identity(config, local_port, remote_port)
+    no_environ["environ"] = None
+    bad_variants.append(no_environ)
+    not_ssh = _tunnel_identity(config, local_port, remote_port)
+    not_ssh["args"][0] = "/usr/bin/python3"
+    bad_variants.append(not_ssh)
+    for bad in bad_variants:
+        assert browser_remote._identity_matches(bad, expected) is False
+
+    # 非 Linux 的 ps 回退只有命令行字符串时仍按完整参数校验。
+    raw = _tunnel_identity(config, local_port, remote_port)
+    raw_identity = {
+        "uid": os.geteuid(),
+        "args": None,
+        "raw_args": " ".join(raw["args"]),
+        "environ": raw["environ"],
+    }
+    assert browser_remote._identity_matches(raw_identity, expected) is True
+    raw_identity["raw_args"] = raw_identity["raw_args"].replace(
+        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port + 1}",
+    )
+    assert browser_remote._identity_matches(raw_identity, expected) is False
+
+
+def test_remote_tunnel_manager_skips_reused_pid_and_kills_owned_tunnel(
+    tmp_path, monkeypatch
+) -> None:
+    config = _remote_tunnel_config(tmp_path)
+    local_port, remote_port = 49900, 58900
+    expected = browser_remote.TunnelIdentityExpectation.from_config(
+        config, local_port, remote_port
+    )
+    matching = _tunnel_identity(config, local_port, remote_port)
+    signals: list[tuple[int, int]] = []
+    alive: dict[int, bool] = {4242: True, 4243: True, 4244: True}
+
+    monkeypatch.setattr(browser_remote, "_pid_alive", lambda pid: alive.get(int(pid), False))
+    monkeypatch.setattr(
+        browser_remote,
+        "_process_identity",
+        lambda pid: matching if alive.get(int(pid)) else None,
+    )
+
+    def fake_kill(pid: int, sig: int) -> bool:
+        signals.append((int(pid), int(sig)))
+        if sig in {signal.SIGTERM, signal.SIGKILL} and int(pid) in {4243, 4244}:
+            if int(pid) == 4243 and sig == signal.SIGTERM:
+                alive[4243] = False
+            if int(pid) == 4244 and sig == signal.SIGKILL:
+                alive[4244] = False
+        return True
+
+    monkeypatch.setattr(browser_remote, "_kill_signal", fake_kill)
+    manager = browser_remote.SSHTunnelManager()
+
+    # 旧状态中的 PID 已被无关进程复用：不视为存活，清理状态时也不得发信号。
+    reused = _tunnel_identity(config, local_port, remote_port, marker="reused-other-instance")
+    monkeypatch.setattr(
+        browser_remote,
+        "_process_identity",
+        lambda pid: reused if int(pid) == 4242 and alive.get(4242) else (
+            matching if alive.get(int(pid)) else None
+        ),
+    )
+    assert manager.is_alive(4242, expected=expected) is False
+    assert manager.close(4242, expected=expected, grace_seconds=0.01) is True
+    assert alive[4242] is True
+    assert signals == []
+
+    # 无身份校验条件时既不判活也不发信号。
+    assert manager.is_alive(4242, expected=None) is False
+    assert manager.close(4242, expected=None) is True
+    assert signals == []
+
+    # 身份匹配：先 SIGTERM，进程退出后不再升级。
+    assert manager.is_alive(4243, expected=expected) is True
+    assert manager.close(4243, expected=expected, grace_seconds=0.02) is True
+    assert alive[4243] is False
+    assert signals == [(4243, signal.SIGTERM)]
+
+    # 忽略 SIGTERM 的匹配进程升级 SIGKILL。
+    signals.clear()
+    assert manager.is_alive(4244, expected=expected) is True
+    assert manager.close(4244, expected=expected, grace_seconds=0.01) is True
+    assert alive[4244] is False
+    assert signals == [(4244, signal.SIGTERM), (4244, signal.SIGKILL)]
+
+
+def test_remote_transport_start_tunnel_sets_identity_marker(tmp_path, monkeypatch) -> None:
+    config = _remote_tunnel_config(tmp_path)
+    captured: dict = {}
+
+    class FakePopen:
+        pid = 7654
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = list(argv)
+        captured["kwargs"] = kwargs
+        return FakePopen()
+
+    monkeypatch.setattr(browser_remote.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        SSHTransport, "_local_port_listening", staticmethod(lambda port: True)
+    )
+    transport = SSHTransport(config)
+    handle = transport.start_tunnel(49900, 58900)
+    assert handle.pid == 7654
+    argv = captured["argv"]
+    assert argv[0] == "ssh"
+    assert "-N" in argv
+    assert argv[argv.index("-L") + 1] == "127.0.0.1:49900:127.0.0.1:58900"
+    assert config.ssh_target in argv
+    assert f"UserKnownHostsFile={config.known_hosts_path}" in argv
+    env = captured["kwargs"]["env"]
+    assert env[browser_remote.BROWSER_TUNNEL_MARK_ENV] == browser_remote.tunnel_marker(
+        config, 49900, 58900
+    )
+
+
+def test_remote_recover_orphan_tunnels_by_identity_marker(tmp_path, monkeypatch) -> None:
+    config = _remote_tunnel_config(tmp_path)
+    local_port, remote_port = 49900, 58900
+    good = _tunnel_identity(config, local_port, remote_port)
+    wrong_target = _tunnel_identity(config, local_port, remote_port)
+    wrong_target["args"][wrong_target["args"].index(config.ssh_target)] = "root@other.example"
+    other_instance = _tunnel_identity(
+        _remote_tunnel_config(tmp_path / "other"), local_port, remote_port
+    )
+    identities = {555: good, 556: wrong_target, 557: other_instance}
+    alive = {555: True, 556: True, 557: True}
+    signals: list[tuple[int, int]] = []
+
+    monkeypatch.setattr(
+        browser_remote,
+        "_iter_process_identities",
+        lambda: [(pid, identity) for pid, identity in identities.items()],
+    )
+    monkeypatch.setattr(browser_remote, "_pid_alive", lambda pid: alive.get(int(pid), False))
+    monkeypatch.setattr(
+        browser_remote,
+        "_process_identity",
+        lambda pid: identities.get(int(pid)) if alive.get(int(pid)) else None,
+    )
+
+    def fake_kill(pid: int, sig: int) -> bool:
+        signals.append((int(pid), int(sig)))
+        if sig == signal.SIGTERM:
+            alive[int(pid)] = False
+        return True
+
+    monkeypatch.setattr(browser_remote, "_kill_signal", fake_kill)
+    assert browser_remote.recover_orphan_tunnels(config.known_hosts_path) == 1
+    assert signals == [(555, signal.SIGTERM)]
+    assert alive == {555: False, 556: True, 557: True}
+
+
+def test_remote_bootstrap_cookie_secure_uses_effective_internal_base(browser_app) -> None:
+    app, service, _docker, home = browser_app
+    transport = _install_remote_fakes(service, home=home)
+
+    def save_remote(local_internal: str, remote_internal: str) -> None:
+        service.dsh_configs.save_runtime_config(
+            "root",
+            web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+            idle_timeout_minutes=120,
+            base_url="http://model.internal/v1",
+            available_models=["gpt-x"],
+            browser_internal_base_url=local_internal,
+            browser_remote_ssh_target=REMOTE_SSH_TARGET,
+            browser_remote_ssh_port=REMOTE_SSH_PORT,
+            browser_remote_ssh_key_path=REMOTE_KEY_PATH,
+            browser_remote_data_root=REMOTE_DATA_ROOT,
+            browser_remote_home_root=REMOTE_HOME_ROOT,
+            browser_remote_port_pool=REMOTE_PORT_POOL,
+            browser_remote_cpus=6,
+            browser_remote_memory_mb=10240,
+            browser_remote_internal_base_url=remote_internal,
+        )
+        service.dsh_configs.save_browser_preferences(
+            "user1", resolution="1600x900", runtime_location="remote"
+        )
+        service.browser._clear_availability_cache()
+
+    def cookie_has_secure(client: TestClient, transport: FakeSSHTransport) -> tuple[bool, str]:
+        chrome_cli = _env_value(transport.runs[-1]["args"], "CHROME_CLI")
+        assert chrome_cli is not None
+        bootstrap_url = _chrome_cli_url(chrome_cli)
+        ticket = parse_qs(urlsplit(bootstrap_url).query)["ticket"][0]
+        response = client.get(
+            f"{BROWSER_BOOTSTRAP_PATH}?ticket={ticket}", follow_redirects=False
+        )
+        assert response.status_code == 303
+        cookie_header = response.headers.get("set-cookie", "")
+        attributes = [part.strip().lower() for part in cookie_header.split(";")]
+        return "secure" in attributes, bootstrap_url
+
+    with TestClient(app, base_url="http://localhost") as client:
+        headers = {"X-Agent-Bridge-User": "user1"}
+        # 本地 http + 远端 https：引导实际走远端 https，SSO Cookie 必须带 Secure。
+        save_remote("http://local.internal:8765", "https://remote.internal:8765")
+        session = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "dsh", "scope": "personal", "profile_key": None},
+        )
+        assert session.status_code == 200, session.text
+        assert service.browser.session_cookie_secure("user1") is True
+        assert service.browser.session_cookie_secure() is False
+        secure, bootstrap_url = cookie_has_secure(client, transport)
+        assert bootstrap_url.startswith("https://remote.internal:8765")
+        assert secure is True
+
+        # 本地 https + 远端 http：引导实际走远端 http，即使本地地址是 https 也不得带 Secure。
+        save_remote("https://local.internal:8765", "http://remote.internal:8765")
+        session = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "dsh", "scope": "personal", "profile_key": None},
+        )
+        assert session.status_code == 200, session.text
+        assert service.browser.session_cookie_secure("user1") is False
+        assert service.browser.session_cookie_secure() is True
+        secure, bootstrap_url = cookie_has_secure(client, transport)
+        assert bootstrap_url.startswith("http://remote.internal:8765")
+        assert secure is False
+        # 旧票据未记录 Secure 时按用户实际运行位置回落推导。
+        assert service.browser.bootstrap_cookie_secure({"user_id": "user1"}) is False
+        assert service.browser.bootstrap_cookie_secure({"cookie_secure": True}) is True
+
+
+class _ShellScriptTransport(FakeSSHTransport):
+    """真实执行 ``set -eu`` 脚本的 SSH 传输层替身，用于验证远端路径校验。"""
+
+    def run_remote(self, command: str, *, input_text=None, timeout=None) -> RemoteCommandResult:
+        self.commands.append({"command": command, "input": input_text, "timeout": timeout})
+        if command.startswith("set -eu"):
+            completed = subprocess.run(
+                ["/bin/sh", "-c", command],
+                input=input_text,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            return RemoteCommandResult(
+                completed.returncode, completed.stdout or "", completed.stderr or ""
+            )
+        return super().run_remote(command, input_text=input_text, timeout=timeout)
+
+
+def test_remote_managed_file_scripts_reject_symlinks_and_recheck_ancestors(tmp_path) -> None:
+    root = tmp_path / "remote-data"
+    config = RemoteBrowserConfig(
+        ssh_target=REMOTE_SSH_TARGET,
+        ssh_port=REMOTE_SSH_PORT,
+        ssh_key_path=REMOTE_KEY_PATH,
+        data_root=str(root),
+        home_root=str(tmp_path / "remote-home"),
+        port_pool_start=58900,
+        port_pool_end=58949,
+        cpus=6,
+        memory_mb=10240,
+        internal_base_url=REMOTE_INTERNAL_BASE,
+        known_hosts_path=str(tmp_path / "known_hosts"),
+    )
+    transport = _ShellScriptTransport()
+    runtime = SSHBrowserRuntime(config, transport=transport)
+    uid, gid = os.getuid(), os.getgid()
+    runtime.ensure_root_dir(str(root), mode=0o755)
+    assert (root.stat().st_mode & 0o777) == 0o755
+    profile_dir = Path(
+        runtime.ensure_subdir(str(root), ["profiles", "user1"], uid=uid, gid=gid, mode=0o700)
+    )
+    assert profile_dir.is_dir()
+    assert (profile_dir.stat().st_mode & 0o777) == 0o700
+
+    target = profile_dir / "policy.json"
+    runtime.write_managed_file(
+        str(target), '{"ok": true}', root=str(root), uid=uid, gid=gid, mode=0o600
+    )
+    assert target.read_text(encoding="utf-8") == '{"ok": true}'
+    assert (target.stat().st_mode & 0o777) == 0o600
+
+    # 祖先目录被替换为软链：写入与创建目录都必须拒绝，且不触碰软链目标。
+    escaped_root = tmp_path / "escaped-data"
+    escaped_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (escaped_root / "profiles").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RemoteCommandError) as excinfo:
+        runtime.ensure_subdir(
+            str(escaped_root), ["profiles", "user1"], uid=uid, gid=gid, mode=0o700
+        )
+    assert excinfo.value.unsafe is True
+    with pytest.raises(RemoteCommandError) as excinfo:
+        runtime.write_managed_file(
+            str(escaped_root / "profiles" / "user1" / "policy.json"),
+            "payload",
+            root=str(escaped_root),
+            uid=uid,
+            gid=gid,
+        )
+    assert excinfo.value.unsafe is True
+    assert not (outside / "user1").exists()
+    assert runtime.remove_managed_path(
+        str(escaped_root / "profiles" / "user1" / "policy.json"),
+        root=str(escaped_root),
+    ) is False
+    assert not (outside / "user1").exists()
+
+    # 最终目标本身是软链：覆盖写入与删除都必须拒绝，目标内容保持不变。
+    victim = outside / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    link_target = profile_dir / "link.json"
+    link_target.symlink_to(victim)
+    with pytest.raises(RemoteCommandError) as excinfo:
+        runtime.write_managed_file(
+            str(link_target), "overwrite", root=str(root), uid=uid, gid=gid
+        )
+    assert excinfo.value.unsafe is True
+    assert victim.read_text(encoding="utf-8") == "keep"
+    assert link_target.is_symlink()
+    assert runtime.remove_managed_path(str(link_target), root=str(root)) is False
+    assert victim.read_text(encoding="utf-8") == "keep"
+    assert link_target.is_symlink()
+
+    # 目录默认不递归删除；显式 recursive 才清理；普通文件可删除。
+    subdir = profile_dir / "nested"
+    subdir.mkdir()
+    assert runtime.remove_managed_path(str(subdir), root=str(root), recursive=False) is False
+    assert subdir.is_dir()
+    assert runtime.remove_managed_path(str(subdir), root=str(root), recursive=True) is True
+    assert not subdir.exists()
+    assert runtime.remove_managed_path(str(target), root=str(root)) is True
+    assert not target.exists()

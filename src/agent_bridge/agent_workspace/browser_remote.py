@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -26,7 +27,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlparse
 
 from agent_bridge.agent_workspace.browser_gpu import empty_gpu_capabilities
@@ -59,6 +60,10 @@ BROWSER_TUNNEL_PORT_BASE = 49900
 BROWSER_TUNNEL_PORT_POOL_SIZE = 50
 BROWSER_REMOTE_STATE_DIR_NAME = "browser-remote"
 BROWSER_REMOTE_KNOWN_HOSTS_NAME = "known_hosts"
+# SSH 隧道进程环境标记：用于校验持久化 tunnel_pid 仍是本服务启动的隧道，
+# 并在服务重启后按本实例标记回收孤儿转发进程（不误杀 PID 复用的无关进程）。
+BROWSER_TUNNEL_MARK_ENV = "AGENT_BRIDGE_BROWSER_TUNNEL"
+BROWSER_TUNNEL_MARK_PREFIX = "agent-bridge-browser-tunnel"
 BROWSER_REMOTE_PROFILE_SUBDIR = "profiles"
 BROWSER_REMOTE_POLICY_SUBDIR = "policies"
 BROWSER_REMOTE_SECRET_SUBDIR = "secrets"
@@ -474,6 +479,317 @@ def _ensure_known_hosts_file(known_hosts_path: str) -> None:
         logger.warning("创建 SSH known_hosts 目录失败 path=%s 原因=%s", path.parent, exc)
 
 
+def _tunnel_instance_id(known_hosts_path: str) -> str:
+    return hashlib.sha256(str(known_hosts_path or "").encode("utf-8")).hexdigest()[:16]
+
+
+def tunnel_marker_prefix(known_hosts_path: str) -> str:
+    return f"{BROWSER_TUNNEL_MARK_PREFIX}|{_tunnel_instance_id(known_hosts_path)}|"
+
+
+def tunnel_marker(
+    config: RemoteBrowserConfig, local_port: int, remote_port: int
+) -> str:
+    return "|".join([
+        BROWSER_TUNNEL_MARK_PREFIX,
+        _tunnel_instance_id(config.known_hosts_path),
+        config.ssh_target,
+        str(int(config.ssh_port)),
+        str(int(local_port)),
+        str(int(remote_port)),
+    ])
+
+
+def _parse_tunnel_marker(marker: str) -> tuple[str, int, int, int] | None:
+    parts = str(marker or "").split("|")
+    if len(parts) != 6 or parts[0] != BROWSER_TUNNEL_MARK_PREFIX:
+        return None
+    try:
+        ssh_port, local_port, remote_port = int(parts[3]), int(parts[4]), int(parts[5])
+    except ValueError:
+        return None
+    if ssh_port <= 0 or local_port <= 0 or remote_port <= 0 or not parts[2]:
+        return None
+    return parts[2], ssh_port, local_port, remote_port
+
+
+@dataclass(frozen=True)
+class TunnelIdentityExpectation:
+    """校验持久化 PID 是否仍是本次配置启动的 SSH 隧道。"""
+
+    marker: str
+    local_port: int
+    remote_port: int
+    ssh_target: str
+    ssh_port: int
+    ssh_key_path: str
+    known_hosts_path: str
+
+    @classmethod
+    def from_config(
+        cls, config: RemoteBrowserConfig, local_port: int, remote_port: int
+    ) -> "TunnelIdentityExpectation":
+        return cls(
+            marker=tunnel_marker(config, local_port, remote_port),
+            local_port=int(local_port),
+            remote_port=int(remote_port),
+            ssh_target=config.ssh_target,
+            ssh_port=int(config.ssh_port),
+            ssh_key_path=config.ssh_key_path,
+            known_hosts_path=config.known_hosts_path,
+        )
+
+
+def _parse_env_entries(entries: list[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for entry in entries:
+        if "=" not in entry:
+            continue
+        key, value = entry.split("=", 1)
+        if key:
+            result[key] = value
+    return result
+
+
+def _read_linux_process_identity(pid: int) -> dict[str, Any] | None:
+    proc = Path(f"/proc/{int(pid)}")
+    try:
+        uid = proc.stat().st_uid
+        cmdline = proc.joinpath("cmdline").read_bytes()
+        environ = proc.joinpath("environ").read_bytes()
+    except OSError:
+        return None
+    args = [
+        item.decode("utf-8", errors="replace")
+        for item in cmdline.split(b"\0")
+        if item
+    ]
+    env = _parse_env_entries([
+        item.decode("utf-8", errors="replace")
+        for item in environ.split(b"\0")
+        if item
+    ])
+    return {"pid": int(pid), "uid": uid, "args": args, "environ": env}
+
+
+def _read_ps_process_identity(pid: int) -> dict[str, Any] | None:
+    try:
+        result = subprocess.run(
+            ["ps", "eww", "-p", str(int(pid)), "-o", "uid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    line = (result.stdout or "").strip()
+    if not line:
+        return None
+    try:
+        uid_text, raw = line.split(None, 1)
+        uid = int(uid_text)
+    except ValueError:
+        return None
+    marker = ""
+    for token in raw.split():
+        if token.startswith(f"{BROWSER_TUNNEL_MARK_ENV}="):
+            marker = token.split("=", 1)[1]
+            break
+    return {
+        "pid": int(pid),
+        "uid": uid,
+        "args": None,
+        "raw_args": raw,
+        "environ": {BROWSER_TUNNEL_MARK_ENV: marker} if marker else None,
+    }
+
+
+def _process_identity(pid: int) -> dict[str, Any] | None:
+    """读取进程身份：Linux 用 /proc，其它平台回退 ps（无 /proc 时环境标记可能缺失）。"""
+    if not _pid_alive(pid):
+        return None
+    if Path("/proc").is_dir():
+        return _read_linux_process_identity(pid)
+    return _read_ps_process_identity(pid)
+
+
+def _identity_matches(identity: dict[str, Any] | None, expected: TunnelIdentityExpectation) -> bool:
+    if not identity:
+        return False
+    uid = identity.get("uid")
+    if uid is None or int(uid) != os.geteuid():
+        return False
+    environ = identity.get("environ")
+    if not environ or environ.get(BROWSER_TUNNEL_MARK_ENV) != expected.marker:
+        return False
+    forward = f"127.0.0.1:{int(expected.local_port)}:127.0.0.1:{int(expected.remote_port)}"
+    args = identity.get("args")
+    if isinstance(args, list):
+        if not args or Path(str(args[0])).name != "ssh":
+            return False
+        if "-N" not in args:
+            return False
+
+        def _arg_after(flag: str) -> str | None:
+            for index, token in enumerate(args):
+                if token == flag and index + 1 < len(args):
+                    return str(args[index + 1])
+            return None
+
+        if _arg_after("-L") != forward:
+            return False
+        if str(expected.ssh_target) not in args:
+            return False
+        if _arg_after("-p") != str(int(expected.ssh_port)):
+            return False
+        if expected.ssh_key_path and _arg_after("-i") != expected.ssh_key_path:
+            return False
+        if expected.known_hosts_path:
+            if f"UserKnownHostsFile={expected.known_hosts_path}" not in args:
+                return False
+        return True
+    raw = str(identity.get("raw_args") or "")
+    if not raw:
+        return False
+    required = [
+        "ssh", "-N", "-L", forward,
+        f"UserKnownHostsFile={expected.known_hosts_path}" if expected.known_hosts_path else "",
+        str(expected.ssh_target), "-p", str(int(expected.ssh_port)),
+    ]
+    if expected.ssh_key_path:
+        required.extend(["-i", expected.ssh_key_path])
+    return all(item in raw for item in required if item)
+
+
+def _kill_signal(pid: int, sig: int) -> bool:
+    try:
+        os.kill(int(pid), sig)
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_owned_pid(
+    pid: int, expected: TunnelIdentityExpectation, *, grace_seconds: float
+) -> bool:
+    """只向身份仍匹配的隧道进程发信号；不匹配/已退出时仅返回并让调用方清状态。"""
+    pid = int(pid or 0)
+    if pid <= 0 or not _pid_alive(pid):
+        return True
+
+    def still_ours() -> bool:
+        return _identity_matches(_process_identity(pid), expected)
+
+    if not still_ours():
+        logger.warning(
+            "SSH 隧道 PID 身份不匹配或已退出，跳过终止并仅清理状态 pid=%s", pid
+        )
+        return True
+    _kill_signal(pid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid) or not still_ours():
+            return True
+        time.sleep(0.05)
+    if not _pid_alive(pid) or not still_ours():
+        return True
+    _kill_signal(pid, signal.SIGKILL)
+    deadline = time.monotonic() + max(0.2, grace_seconds)
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid) or not still_ours():
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid) or not still_ours()
+
+
+def _iter_process_identities() -> Iterator[tuple[int, dict[str, Any]]]:
+    if Path("/proc").is_dir():
+        try:
+            entries = list(os.scandir("/proc"))
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            identity = _read_linux_process_identity(pid)
+            if identity is not None:
+                yield pid, identity
+        return
+    try:
+        result = subprocess.run(
+            ["ps", "eww", "-axo", "pid=,uid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if result.returncode != 0:
+        return
+    for line in (result.stdout or "").splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid, uid = int(parts[0]), int(parts[1])
+        raw = parts[2]
+        marker = ""
+        for token in raw.split():
+            if token.startswith(f"{BROWSER_TUNNEL_MARK_ENV}="):
+                marker = token.split("=", 1)[1]
+                break
+        if not marker:
+            continue
+        yield pid, {
+            "pid": pid,
+            "uid": uid,
+            "args": None,
+            "raw_args": raw,
+            "environ": {BROWSER_TUNNEL_MARK_ENV: marker},
+        }
+
+
+def recover_orphan_tunnels(known_hosts_path: str) -> int:
+    """按本实例环境标记回收遗留的 SSH 端口转发孤儿进程。"""
+    prefix = tunnel_marker_prefix(known_hosts_path)
+    reclaimed = 0
+    for pid, identity in _iter_process_identities():
+        environ = identity.get("environ") or {}
+        marker = str(environ.get(BROWSER_TUNNEL_MARK_ENV) or "")
+        if not marker.startswith(prefix):
+            continue
+        parsed = _parse_tunnel_marker(marker)
+        if parsed is None:
+            continue
+        ssh_target, ssh_port, local_port, remote_port = parsed
+        expected = TunnelIdentityExpectation(
+            marker=marker,
+            local_port=local_port,
+            remote_port=remote_port,
+            ssh_target=ssh_target,
+            ssh_port=ssh_port,
+            ssh_key_path="",
+            known_hosts_path=known_hosts_path,
+        )
+        if not _identity_matches(identity, expected):
+            continue
+        before = _pid_alive(pid)
+        _terminate_owned_pid(pid, expected, grace_seconds=SSH_TUNNEL_CLOSE_GRACE_SECONDS)
+        if before:
+            reclaimed += 1
+            logger.info(
+                "已回收遗留 SSH 浏览器隧道 pid=%s local_port=%s remote_port=%s",
+                pid,
+                local_port,
+                remote_port,
+            )
+    return reclaimed
+
+
 class SSHTunnelHandle:
     """``ssh -N -L`` 隧道子进程句柄。"""
 
@@ -571,6 +887,8 @@ class SSHTransport:
             "-o", "ExitOnForwardFailure=yes",
             "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
         ]
+        env = os.environ.copy()
+        env[BROWSER_TUNNEL_MARK_ENV] = tunnel_marker(self.config, local_port, remote_port)
         try:
             process = subprocess.Popen(
                 argv,
@@ -578,6 +896,7 @@ class SSHTransport:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
+                env=env,
             )
         except OSError as exc:
             raise RemoteCommandError(f"启动 SSH 端口转发失败：{exc}") from exc
@@ -616,7 +935,9 @@ class SSHTunnelManager:
             self._handles[pid] = handle
         return pid
 
-    def is_alive(self, pid: int) -> bool:
+    def is_alive(
+        self, pid: int, *, expected: TunnelIdentityExpectation | None = None
+    ) -> bool:
         pid = int(pid or 0)
         if pid <= 0:
             return False
@@ -627,9 +948,18 @@ class SSHTunnelManager:
                 return bool(handle.is_alive())
             except Exception:
                 return False
-        return _pid_alive(pid)
+        if expected is None:
+            # 缺少身份校验条件的持久化 PID 一律不视为可用，避免 PID 复用误判。
+            return False
+        return _identity_matches(_process_identity(pid), expected)
 
-    def close(self, pid: int, *, grace_seconds: float = SSH_TUNNEL_CLOSE_GRACE_SECONDS) -> bool:
+    def close(
+        self,
+        pid: int,
+        *,
+        expected: TunnelIdentityExpectation | None = None,
+        grace_seconds: float = SSH_TUNNEL_CLOSE_GRACE_SECONDS,
+    ) -> bool:
         pid = int(pid or 0)
         if pid <= 0:
             return True
@@ -644,8 +974,11 @@ class SSHTunnelManager:
                     handle.wait(timeout=grace_seconds)
                 return not handle.is_alive()
             except Exception:
-                return not self.is_alive(pid)
-        return _terminate_pid(pid, grace_seconds=grace_seconds)
+                return not self.is_alive(pid, expected=expected)
+        if expected is None:
+            # 无法校验身份时不发信号，仅让调用方清理状态。
+            return True
+        return _terminate_owned_pid(pid, expected, grace_seconds=grace_seconds)
 
     def close_all(self) -> None:
         with self._lock:
@@ -662,30 +995,6 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
-
-
-def _terminate_pid(pid: int, *, grace_seconds: float) -> bool:
-    if not _pid_alive(pid):
-        return True
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return not _pid_alive(pid)
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            return True
-        time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-    deadline = time.monotonic() + max(0.2, grace_seconds)
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            return True
-        time.sleep(0.05)
-    return not _pid_alive(pid)
 
 
 class SSHBrowserRuntime:
@@ -1033,11 +1342,24 @@ class SSHBrowserRuntime:
         handle = self.transport.start_tunnel(local_port, remote_port)
         return self.tunnel_manager.add(handle)
 
-    def tunnel_alive(self, pid: int) -> bool:
-        return self.tunnel_manager.is_alive(pid)
+    def _tunnel_expectation(
+        self, local_port: int, remote_port: int
+    ) -> TunnelIdentityExpectation | None:
+        if int(local_port) <= 0 or int(remote_port) <= 0:
+            return None
+        return TunnelIdentityExpectation.from_config(
+            self.config, int(local_port), int(remote_port)
+        )
 
-    def close_tunnel(self, pid: int) -> bool:
-        return self.tunnel_manager.close(pid)
+    def tunnel_alive(self, pid: int, *, local_port: int = 0, remote_port: int = 0) -> bool:
+        return self.tunnel_manager.is_alive(
+            pid, expected=self._tunnel_expectation(local_port, remote_port)
+        )
+
+    def close_tunnel(self, pid: int, *, local_port: int = 0, remote_port: int = 0) -> bool:
+        return self.tunnel_manager.close(
+            pid, expected=self._tunnel_expectation(local_port, remote_port)
+        )
 
     def close_all_tunnels(self) -> None:
         self.tunnel_manager.close_all()
@@ -1052,9 +1374,9 @@ class SSHBrowserRuntime:
                 "set -eu\n"
                 f"d={quoted}\n"
                 'if [ -L "$d" ]; then echo "symlink root" >&2; exit 23; fi\n'
-                'mkdir -p -- "$d"\n'
+                'mkdir -p "$d"\n'
                 'if [ -L "$d" ] || [ ! -d "$d" ]; then echo "invalid root" >&2; exit 23; fi\n'
-                f"chmod {mode:o} -- \"$d\"\n"
+                f"chmod {mode:o} \"$d\"\n"
             )
         else:
             script = (
@@ -1063,6 +1385,37 @@ class SSHBrowserRuntime:
                 'if [ -L "$d" ] || [ ! -d "$d" ]; then echo "invalid root" >&2; exit 23; fi\n'
             )
         self._run_script(script, action="准备远端目录")
+
+    @staticmethod
+    def _shell_chain_check(segments: list[str]) -> str:
+        """生成在同一远端脚本内逐段校验祖先目录的函数（拒绝软链/非目录）。"""
+        lines = [
+            "check_chain() {",
+            '  p="$root"',
+            '  if [ -L "$p" ] || [ ! -d "$p" ]; then echo "invalid root" >&2; exit 23; fi',
+        ]
+        for segment in segments:
+            lines.extend([
+                f"  seg={shlex.quote(segment)}",
+                '  p="$p/$seg"',
+                '  if [ -L "$p" ]; then echo "symlink segment" >&2; exit 23; fi',
+                '  if [ ! -d "$p" ]; then echo "not a directory" >&2; exit 23; fi',
+            ])
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _relative_segments(root: str, path: str) -> list[str] | None:
+        root_clean = root.rstrip("/")
+        if path == root_clean:
+            return []
+        prefix = root_clean + "/"
+        if not path.startswith(prefix):
+            return None
+        segments = path[len(prefix):].split("/")
+        if any(not item or item in {".", ".."} for item in segments):
+            return None
+        return segments
 
     def ensure_subdir(
         self,
@@ -1077,27 +1430,30 @@ class SSHBrowserRuntime:
         if not segments or not _remote_segments_safe(segments):
             raise ValidationError("远程浏览器目录路径段不合法")
         full_path = "/".join([validated_root.rstrip("/"), *segments])
-        loop_lines = []
+        guard = self._shell_chain_check(list(segments))
+        create_lines = []
         for segment in segments:
-            quoted_segment = shlex.quote(segment)
-            loop_lines.append(
-                f"seg={quoted_segment}\n"
+            create_lines.append(
+                f"seg={shlex.quote(segment)}\n"
                 'p="$p/$seg"\n'
                 'if [ -L "$p" ]; then echo "symlink segment" >&2; exit 23; fi\n'
-                'if [ ! -e "$p" ]; then mkdir -- "$p"; fi\n'
-                'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "not a directory" >&2; exit 23; fi'
+                'if [ -e "$p" ] && [ ! -d "$p" ]; then echo "not a directory" >&2; exit 23; fi\n'
+                'if [ ! -e "$p" ]; then mkdir "$p"; fi\n'
+                'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "invalid directory" >&2; exit 23; fi'
             )
         script = (
             "set -eu\n"
             f"root={shlex.quote(validated_root)}\n"
-            'if [ -L "$root" ] || [ ! -d "$root" ]; then echo "invalid root" >&2; exit 23; fi\n'
-            "p=\"$root\"\n"
-            + "\n".join(loop_lines)
+            + guard
+            + 'p="$root"\n'
+            + "\n".join(create_lines)
             + "\n"
-            # 重新确认最终目录本身不是软链，再收紧属主与权限。
-            + 'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "invalid target" >&2; exit 23; fi\n'
-            + f"chown {int(uid)}:{int(gid)} -- \"$p\"\n"
-            + f"chmod {mode:o} -- \"$p\"\n"
+            # 创建完成后在 chown/chmod 前重新逐段校验全部祖先与最终目录。
+            + "check_chain\n"
+            + f"chown -h {int(uid)}:{int(gid)} \"$p\"\n"
+            + "check_chain\n"
+            + f"chmod {mode:o} \"$p\"\n"
+            + "check_chain\n"
         )
         self._run_script(script, action="准备远端目录")
         return full_path
@@ -1115,19 +1471,38 @@ class SSHBrowserRuntime:
     ) -> None:
         validated_root = normalize_remote_root_path(root, label="远端根路径", allow_empty=False)
         validated_path = normalize_remote_root_path(path, label="远端文件路径", allow_empty=False)
-        if validated_path != validated_root and not validated_path.startswith(validated_root.rstrip("/") + "/"):
-            raise ValidationError("远端受管文件路径越界")
+        relative = self._relative_segments(validated_root, validated_path)
+        if not relative:
+            raise ValidationError("远端受管文件路径越界或不能是根目录")
+        parent_segments = relative[:-1]
+        guard = self._shell_chain_check(parent_segments)
         target = shlex.quote(validated_path)
         script = (
             "set -eu\n"
+            f"root={shlex.quote(validated_root)}\n"
             f"target={target}\n"
-            'if [ -L "$target" ]; then echo "symlink target" >&2; exit 23; fi\n'
-            'tmp="${target}.agent-bridge-tmp.$$"\n'
-            "umask 077\n"
-            'cat > "$tmp"\n'
-            f"chown {int(uid)}:{int(gid)} -- \"$tmp\"\n"
-            f"chmod {mode:o} -- \"$tmp\"\n"
-            'mv -f -- "$tmp" "$target"\n'
+            + guard
+            # 在任何写/chown/chmod/mv 前在同一脚本内逐段校验所有祖先。
+            + "check_chain\n"
+            + 'if [ -L "$target" ]; then echo "symlink target" >&2; exit 23; fi\n'
+            + 'if [ -e "$target" ] && [ ! -f "$target" ]; then echo "target not a file" >&2; exit 23; fi\n'
+            + 'tmp=$(mktemp "${target}.agent-bridge-tmp.XXXXXX")\n'
+            + "trap 'rm -f \"$tmp\"' EXIT\n"
+            + "umask 077\n"
+            + 'cat > "$tmp"\n'
+            + "check_chain\n"
+            + 'if [ -L "$target" ]; then echo "symlink target" >&2; exit 23; fi\n'
+            + 'if [ -e "$target" ] && [ ! -f "$target" ]; then echo "target not a file" >&2; exit 23; fi\n'
+            + 'if [ -L "$tmp" ] || [ ! -f "$tmp" ]; then echo "invalid temp file" >&2; exit 23; fi\n'
+            + f"chown -h {int(uid)}:{int(gid)} \"$tmp\"\n"
+            + f"chmod {mode:o} \"$tmp\"\n"
+            # 替换前再次校验全部祖先与最终目标/临时文件，拒绝软链与类型变化。
+            + "check_chain\n"
+            + 'if [ -L "$target" ]; then echo "symlink target" >&2; exit 23; fi\n'
+            + 'if [ -e "$target" ] && [ ! -f "$target" ]; then echo "target not a file" >&2; exit 23; fi\n'
+            + 'if [ -L "$tmp" ] || [ ! -f "$tmp" ]; then echo "invalid temp file" >&2; exit 23; fi\n'
+            + 'mv -f "$tmp" "$target"\n'
+            + "trap - EXIT\n"
         )
         self._run_script(script, input_text=content, action=action)
 
@@ -1137,12 +1512,45 @@ class SSHBrowserRuntime:
             validated_path = normalize_remote_root_path(path, label="远端路径", allow_empty=False)
         except ValidationError:
             return False
-        if validated_path != validated_root and not validated_path.startswith(validated_root.rstrip("/") + "/"):
+        relative = self._relative_segments(validated_root, validated_path)
+        if not relative:
             return False
+        parent_segments = relative[:-1]
+        guard = self._shell_chain_check(parent_segments)
         target = shlex.quote(validated_path)
-        remove_cmd = "rm -rf --" if recursive else "rm -f --"
-        script = f"set -eu\n{remove_cmd} {target}\n"
+        if recursive:
+            remove_dir = (
+                '    check_chain\n'
+                '    if [ -L "$target" ]; then echo "symlink target" >&2; exit 23; fi\n'
+                '    rm -rf "$target"\n'
+            )
+        else:
+            remove_dir = '    echo "target is directory" >&2; exit 23\n'
+        script = (
+            "set -eu\n"
+            f"root={shlex.quote(validated_root)}\n"
+            f"target={target}\n"
+            + guard
+            + "check_chain\n"
+            + 'if [ -L "$target" ]; then echo "symlink target" >&2; exit 23; fi\n'
+            + 'if [ -e "$target" ]; then\n'
+            + '  if [ -d "$target" ]; then\n'
+            + remove_dir
+            + '  elif [ -f "$target" ]; then\n'
+            + '    check_chain\n'
+            + '    if [ -L "$target" ]; then echo "symlink target" >&2; exit 23; fi\n'
+            + '    rm -f "$target"\n'
+            + '  else\n'
+            + '    echo "unsupported target type" >&2; exit 23\n'
+            + '  fi\n'
+            + 'fi\n'
+        )
         result = self.transport.run_remote(script, timeout=min(self._timeout, 20.0))
+        if result.returncode == 23:
+            logger.warning(
+                "拒绝清理远端受管路径（软链/类型异常或越界） path=%s", path
+            )
+            return False
         return result.returncode == 0
 
     def summary(self) -> dict[str, Any]:
