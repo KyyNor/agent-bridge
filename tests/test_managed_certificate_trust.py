@@ -458,6 +458,206 @@ def test_path_readable_by_simulates_target_permissions(tmp_path: Path) -> None:
     )
 
 
+
+def test_trust_env_write_oserror_is_fail_soft(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    from agent_bridge.agent_workspace import safe_files
+
+    def boom(*args: Any, **kwargs: Any) -> bool:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(safe_files, "write_text_secure", boom)
+    with caplog.at_level(logging.WARNING):
+        assert managed_subprocess_trust_env(wm_paths) == {}
+    assert "写入异常" in caplog.text
+    assert not (wm_paths.run_dir / MANAGED_CA_BUNDLE_FILENAME).exists()
+
+
+def test_trust_env_bundle_path_is_directory_is_fail_soft(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    target_dir = tmp_path / "bundle-as-dir"
+    target_dir.mkdir()
+    bundle_path = target_dir / MANAGED_CA_BUNDLE_FILENAME
+    bundle_path.mkdir()
+    with caplog.at_level(logging.WARNING):
+        assert managed_subprocess_trust_env(wm_paths, bundle_dir=target_dir) == {}
+    assert "写入异常" in caplog.text
+    assert bundle_path.is_dir()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 可能绕过只读目录权限")
+def test_trust_env_readonly_bundle_dir_is_fail_soft(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    target_dir = tmp_path / "readonly-bundle-dir"
+    target_dir.mkdir()
+    target_dir.chmod(0o555)
+    try:
+        with caplog.at_level(logging.WARNING):
+            assert managed_subprocess_trust_env(wm_paths, bundle_dir=target_dir) == {}
+    finally:
+        target_dir.chmod(0o755)
+    assert "写入异常" in caplog.text
+
+
+def test_trust_env_skips_unchanged_bundle_write(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    from agent_bridge.agent_workspace import safe_files
+
+    original = safe_files.write_text_secure
+    writes: list[Path] = []
+
+    def spy(path: Path, *args: Any, **kwargs: Any) -> bool:
+        writes.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(safe_files, "write_text_secure", spy)
+    first = managed_subprocess_trust_env(wm_paths)
+    second = managed_subprocess_trust_env(wm_paths)
+    assert first == second
+    assert len(writes) == 1
+
+
+def test_bundle_copies_only_certificate_blocks_from_ssl_certfile(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    combined = tmp_path / "combined.pem"
+    combined.write_text(
+        "# SUPER-SECRET-COMMENT\n" + cert.read_text(encoding="utf-8")
+        + key.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    _write_config(wm_paths, _https_config_text(combined, key))
+    env = managed_subprocess_trust_env(wm_paths)
+    bundle = Path(env["SSL_CERT_FILE"])
+    text = bundle.read_text(encoding="utf-8")
+    assert cert.read_text(encoding="utf-8").strip() in text
+    assert "PRIVATE KEY" not in text
+    assert "SUPER-SECRET-COMMENT" not in text
+
+
+def test_system_ca_bundle_enumerates_capath(
+    tmp_path: Path,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert, _key = self_signed_cert
+    capath = tmp_path / "capath"
+    capath.mkdir()
+    (capath / "abcd1234.0").write_bytes(cert.read_bytes())
+    fake_verify = SimpleNamespace(
+        cafile=None,
+        openssl_cafile=None,
+        capath=str(capath),
+        openssl_capath=str(capath),
+    )
+    monkeypatch.setattr(core_config.ssl, "get_default_verify_paths", lambda: fake_verify)
+    text = core_config.system_ca_bundle_pem(env={})
+    assert cert.read_text(encoding="utf-8").strip() in text
+
+
+def test_system_ca_bundle_uses_ssl_cert_dir_env(
+    tmp_path: Path,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert, _key = self_signed_cert
+    cert_dir = tmp_path / "env-cert-dir"
+    cert_dir.mkdir()
+    (cert_dir / "enterprise.pem").write_bytes(cert.read_bytes())
+    fake_verify = SimpleNamespace(
+        cafile=None,
+        openssl_cafile=None,
+        capath=None,
+        openssl_capath=None,
+    )
+    monkeypatch.setattr(core_config.ssl, "get_default_verify_paths", lambda: fake_verify)
+    text = core_config.system_ca_bundle_pem(env={"SSL_CERT_DIR": str(cert_dir)})
+    assert cert.read_text(encoding="utf-8").strip() in text
+
+
+def test_system_ca_bundle_warns_for_nonempty_capath_without_pem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bad_dir = tmp_path / "bad-capath"
+    bad_dir.mkdir()
+    (bad_dir / "not-a-cert").write_text("plain text", encoding="utf-8")
+    fake_verify = SimpleNamespace(
+        cafile=None,
+        openssl_cafile=None,
+        capath=str(bad_dir),
+        openssl_capath=None,
+    )
+    monkeypatch.setattr(core_config.ssl, "get_default_verify_paths", lambda: fake_verify)
+    with caplog.at_level(logging.WARNING):
+        core_config.system_ca_bundle_pem(env={})
+    assert "capath 目录非空" in caplog.text
+
+
+def test_trust_env_without_system_roots_only_injects_node_extra_ca_certs(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    monkeypatch.setattr(core_config, "system_ca_bundle_pem", lambda env=None: "")
+    with caplog.at_level(logging.WARNING):
+        env = managed_subprocess_trust_env(wm_paths)
+    assert set(env) == {"NODE_EXTRA_CA_CERTS"}
+    bundle = Path(env["NODE_EXTRA_CA_CERTS"])
+    assert bundle.is_file()
+    assert cert.read_text(encoding="utf-8").strip() in bundle.read_text(encoding="utf-8")
+    assert "跳过替代语义变量注入" in caplog.text
+
+    fresh = AgentBridgePaths.from_root(wm_paths.root.parent / "no-system-roots-explicit-node")
+    _write_config(fresh, _https_config_text(cert, key))
+    assert (
+        managed_subprocess_trust_env(
+            fresh, base_env={"NODE_EXTRA_CA_CERTS": "/custom/node.pem"}
+        )
+        == {}
+    )
+    assert not (fresh.run_dir / MANAGED_CA_BUNDLE_FILENAME).exists()
+
+
 # -- 工作台 adapter --
 
 
@@ -842,6 +1042,51 @@ def test_agent_service_request_carries_merged_bundle_for_codex_like_runs(
     assert captured["request"].trust_env == {}
 
 
+
+def test_dsh_acp_run_uses_binding_bundle_and_skips_run_dir_bundle(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+
+    from agent_bridge.agent_runtime.registry import CodingAgentRegistry
+    from agent_bridge.agent_runtime.types import CodingAgentFinal, CodingAgentUpdate
+    from agent_bridge.app.service import AgentBridgeService
+
+    captured: dict[str, Any] = {}
+
+    class _FakeRun:
+        async def updates(self):
+            yield CodingAgentUpdate(final=CodingAgentFinal(result="done"))
+
+        async def abort(self) -> None:
+            pass
+
+    class _FakeDshAgent:
+        backend_key = "dsh"
+        display_name = "DSH"
+        source = "dsh_acp"
+        capabilities = None
+        supported_efforts = frozenset()
+
+        def start(self, request):
+            captured["request"] = request
+            return _FakeRun()
+
+    service = AgentBridgeService.create(wm_paths, {"root"}).agents
+    service.coding_agents = CodingAgentRegistry(
+        default_backend="dsh", agents=[_FakeDshAgent()]
+    )
+    result = asyncio.run(service.run(prompt="hi", agent_name="dsh-acp"))
+    assert result.ok is True
+    # DSH ACP 的受管 bundle 由 resolver 按目标 Linux 用户配置目录写入，
+    # AgentService 不应再为它生成服务用户 run/ 下的无关 bundle。
+    assert captured["request"].trust_env == {}
+    assert not (wm_paths.run_dir / MANAGED_CA_BUNDLE_FILENAME).exists()
+
 def test_opencode_run_passes_trust_env_to_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1012,6 +1257,7 @@ def main(envelope):
         "SSL_CERT_FILE": os.environ.get("SSL_CERT_FILE", ""),
         "REQUESTS_CA_BUNDLE": os.environ.get("REQUESTS_CA_BUNDLE", ""),
         "TLS_DISABLED": os.environ.get("NODE_TLS_REJECT_UNAUTHORIZED", ""),
+        "API_BASE": os.environ.get("AGENT_BRIDGE_API_BASE", ""),
     }
 '''
 
@@ -1052,6 +1298,7 @@ def test_script_runtime_injects_merged_bundle_in_https_and_preserves_explicit(
         "SSL_CERT_FILE": bundle_path,
         "REQUESTS_CA_BUNDLE": bundle_path,
         "TLS_DISABLED": "",
+        "API_BASE": "https://127.0.0.1:9443",
     }
     bundle = Path(bundle_path)
     text = bundle.read_text(encoding="utf-8")
@@ -1083,4 +1330,105 @@ def test_script_runtime_injects_merged_bundle_in_https_and_preserves_explicit(
         "SSL_CERT_FILE": "",
         "REQUESTS_CA_BUNDLE": "",
         "TLS_DISABLED": "",
+        "API_BASE": "http://127.0.0.1:8765",
     }
+
+
+
+def test_script_runtime_preserves_api_base_when_bundle_write_fails(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    from agent_bridge.app.service import AgentBridgeService
+    from agent_bridge.agent_workspace import safe_files
+
+    service = AgentBridgeService.create(wm_paths, {"root"})
+    service.scripts.upsert_script(
+        actor="root",
+        script_key="system.env_echo",
+        name="Env Echo",
+        description="",
+        language="python",
+        code=_SCRIPT_ENV_ECHO,
+        input_schema={"type": "object", "properties": {}, "additionalProperties": True},
+        status="active",
+        owner_type="system",
+        owner_key="",
+    )
+
+    def boom(*args: Any, **kwargs: Any) -> bool:
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(safe_files, "write_text_secure", boom)
+    with caplog.at_level(logging.WARNING):
+        result = service.scripts.test_script(
+            actor="root",
+            script_key="system.env_echo",
+            script_params={},
+            timeout_seconds=20,
+        )["result"]
+    assert result["API_BASE"] == "https://127.0.0.1:9443"
+    assert result["NODE_EXTRA_CA_CERTS"] == ""
+    assert result["SSL_CERT_FILE"] == ""
+    assert result["REQUESTS_CA_BUNDLE"] == ""
+    assert "写入异常" in caplog.text
+
+
+def test_script_runtime_env_isolates_trust_injection_errors(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    from agent_bridge.app.service import AgentBridgeService
+    from agent_bridge.system_config.scripts import service as scripts_service_module
+
+    service = AgentBridgeService.create(wm_paths, {"root"})
+
+    def boom(paths: Any) -> dict[str, str]:
+        raise OSError("trust injection failed")
+
+    monkeypatch.setattr(
+        scripts_service_module, "managed_subprocess_trust_env", boom
+    )
+    with caplog.at_level(logging.WARNING):
+        env = service.scripts._runtime_env(
+            "root", {"workflow": {"enabled": False}}, None
+        )
+    assert env["AGENT_BRIDGE_API_BASE"] == "https://127.0.0.1:9443"
+    for var in MANAGED_SUBPROCESS_CA_ENV_VARS:
+        assert var not in env
+    assert "证书信任注入失败" in caplog.text
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 可能绕过只读目录权限")
+def test_script_runtime_env_keeps_api_base_with_readonly_bundle_dir(
+    wm_paths: AgentBridgePaths,
+    self_signed_cert: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_trust_env(monkeypatch)
+    cert, key = self_signed_cert
+    _write_config(wm_paths, _https_config_text(cert, key))
+    from agent_bridge.app.service import AgentBridgeService
+
+    service = AgentBridgeService.create(wm_paths, {"root"})
+    wm_paths.run_dir.mkdir(parents=True, exist_ok=True)
+    wm_paths.run_dir.chmod(0o555)
+    try:
+        env = service.scripts._runtime_env(
+            "root", {"workflow": {"enabled": False}}, None
+        )
+    finally:
+        wm_paths.run_dir.chmod(0o755)
+    assert env["AGENT_BRIDGE_API_BASE"] == "https://127.0.0.1:9443"
+    for var in MANAGED_SUBPROCESS_CA_ENV_VARS:
+        assert var not in env

@@ -450,9 +450,14 @@ MANAGED_SUBPROCESS_CA_ENV_VARS = (
 MANAGED_CA_BUNDLE_FILENAME = ".agent-bridge-ca-bundle.pem"
 
 _SYSTEM_CA_BUNDLE_CACHE: dict[tuple[str, int, int], tuple[str, ...]] = {}
+_SYSTEM_CA_DIRECTORY_CACHE: dict[tuple[str, int], tuple[str, ...]] = {}
 _PEM_CERTIFICATE_RE = re.compile(
     r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL
 )
+# capath / SSL_CERT_DIR 目录枚举上限：避免误指向巨型目录时拖慢启动或占用过多内存。
+_MAX_CA_DIRECTORY_ENTRIES = 512
+_MAX_CA_DIRECTORY_FILE_BYTES = 1024 * 1024
+_MAX_CA_DIRECTORY_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 def _pem_certificate_blocks(text: str) -> tuple[str, ...]:
@@ -461,10 +466,14 @@ def _pem_certificate_blocks(text: str) -> tuple[str, ...]:
     )
 
 
-def _read_ca_file_certificates(candidate: Path) -> tuple[str, ...] | None:
+def _read_ca_file_certificates(
+    candidate: Path, *, max_bytes: int | None = None
+) -> tuple[str, ...] | None:
     try:
         info = candidate.stat()
         if not stat.S_ISREG(info.st_mode):
+            return None
+        if max_bytes is not None and info.st_size > max_bytes:
             return None
         cache_key = (str(candidate), info.st_mtime_ns, info.st_size)
         cached = _SYSTEM_CA_BUNDLE_CACHE.get(cache_key)
@@ -482,26 +491,111 @@ def _read_ca_file_certificates(candidate: Path) -> tuple[str, ...] | None:
     return blocks
 
 
-def system_ca_bundle_pem() -> str:
-    """读取系统/公共根 CA PEM（系统 CA 文件 + certifi 公共根，按证书去重）。"""
+def _read_ca_directory_certificates(directory: Path) -> tuple[str, ...]:
+    """枚举 capath / SSL_CERT_DIR 目录中的 PEM 证书（限制条目数、单文件与总大小）。"""
+    try:
+        dir_info = directory.stat()
+    except OSError:
+        return ()
+    if not stat.S_ISDIR(dir_info.st_mode):
+        return ()
+    dir_cache_key = (str(directory), dir_info.st_mtime_ns)
+    cached = _SYSTEM_CA_DIRECTORY_CACHE.get(dir_cache_key)
+    if cached is not None:
+        return cached
+    blocks: list[str] = []
+    seen: set[str] = set()
+    entries_seen = 0
+    total_bytes = 0
+    truncated = False
+    try:
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                if entries_seen >= _MAX_CA_DIRECTORY_ENTRIES:
+                    truncated = True
+                    break
+                entries_seen += 1
+                try:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                    size = entry.stat(follow_symlinks=True).st_size
+                except OSError:
+                    continue
+                if size > _MAX_CA_DIRECTORY_FILE_BYTES:
+                    truncated = True
+                    continue
+                if total_bytes + size > _MAX_CA_DIRECTORY_TOTAL_BYTES:
+                    truncated = True
+                    break
+                total_bytes += size
+                certs = _read_ca_file_certificates(
+                    Path(entry.path), max_bytes=_MAX_CA_DIRECTORY_FILE_BYTES
+                )
+                if not certs:
+                    continue
+                for block in certs:
+                    if block not in seen:
+                        seen.add(block)
+                        blocks.append(block)
+    except OSError as exc:
+        logger.warning(
+            "系统 CA capath 目录不可读，已跳过 path=%s 原因=%s", directory, exc
+        )
+        return ()
+    if entries_seen and not blocks:
+        logger.warning(
+            "系统 CA capath 目录非空但未读取到有效 PEM 证书，可能被忽略 path=%s entries=%d",
+            directory,
+            entries_seen,
+        )
+    if truncated:
+        logger.warning(
+            "系统 CA capath 目录枚举达到限制已截断，部分根证书可能未纳入合并包 path=%s "
+            "limit_entries=%s limit_file_bytes=%s limit_total_bytes=%s",
+            directory,
+            _MAX_CA_DIRECTORY_ENTRIES,
+            _MAX_CA_DIRECTORY_FILE_BYTES,
+            _MAX_CA_DIRECTORY_TOTAL_BYTES,
+        )
+    result = tuple(blocks)
+    if len(_SYSTEM_CA_DIRECTORY_CACHE) >= 16:
+        _SYSTEM_CA_DIRECTORY_CACHE.clear()
+    _SYSTEM_CA_DIRECTORY_CACHE[dir_cache_key] = result
+    return result
+
+
+def _append_unique_path(candidates: list[Path], raw: object) -> None:
+    text = str(raw or "").strip()
+    if not text:
+        return
+    candidate = Path(text).expanduser()
+    if candidate not in candidates:
+        candidates.append(candidate)
+
+
+def system_ca_bundle_pem(env: Mapping[str, str] | None = None) -> str:
+    """读取系统/公共根 CA PEM（CA 文件、capath/SSL_CERT_DIR 目录 + certifi，按证书去重）。"""
+    caller_env = os.environ if env is None else env
     verify = ssl.get_default_verify_paths()
-    candidates: list[Path] = []
+    file_candidates: list[Path] = []
     for raw in (verify.cafile, verify.openssl_cafile):
-        if raw:
-            candidate = Path(str(raw))
-            if candidate not in candidates:
-                candidates.append(candidate)
+        _append_unique_path(file_candidates, raw)
+    for raw in str(caller_env.get("SSL_CERT_FILE") or "").split(os.pathsep):
+        _append_unique_path(file_candidates, raw)
+    dir_candidates: list[Path] = []
+    for raw in (verify.capath, verify.openssl_capath):
+        _append_unique_path(dir_candidates, raw)
+    for raw in str(caller_env.get("SSL_CERT_DIR") or "").split(os.pathsep):
+        _append_unique_path(dir_candidates, raw)
     try:
         import certifi  # type: ignore[import-not-found]
 
-        certifi_path = Path(certifi.where())
-        if certifi_path not in candidates:
-            candidates.append(certifi_path)
+        _append_unique_path(file_candidates, certifi.where())
     except Exception:
         pass
     unique_blocks: list[str] = []
     seen: set[str] = set()
-    for candidate in candidates:
+    for candidate in file_candidates:
         blocks = _read_ca_file_certificates(candidate)
         if not blocks:
             continue
@@ -509,10 +603,15 @@ def system_ca_bundle_pem() -> str:
             if block not in seen:
                 seen.add(block)
                 unique_blocks.append(block)
+    for directory in dir_candidates:
+        blocks = _read_ca_directory_certificates(directory)
+        for block in blocks:
+            if block not in seen:
+                seen.add(block)
+                unique_blocks.append(block)
     if not unique_blocks:
         logger.warning(
-            "未能读取系统/公共根 CA 包（cafile=%s capath=%s），受管合并 CA 包仅含服务器证书；"
-            "外部 HTTPS 信任可能受影响",
+            "未能读取系统/公共根 CA（cafile=%s capath=%s），外部 HTTPS 替代信任不可用",
             verify.cafile or "-",
             verify.capath or "-",
         )
@@ -520,12 +619,26 @@ def system_ca_bundle_pem() -> str:
     return "\n".join(unique_blocks) + "\n"
 
 
-def _build_managed_ca_bundle_text(certfile: str) -> str:
-    """生成「系统根 CA + ssl_certfile」合并 PEM；证书链原样保留。"""
-    server_pem = Path(certfile).read_text(encoding="utf-8", errors="replace").strip()
-    system_pem = system_ca_bundle_pem().strip()
-    parts = [part for part in (system_pem, server_pem) if part]
-    return "\n".join(parts) + "\n"
+def _build_managed_ca_bundle_text(
+    certfile: str, *, env: Mapping[str, str] | None = None
+) -> tuple[str, bool]:
+    """生成合并 PEM（只提取 CERTIFICATE 块，系统/公共根 + 服务器证书，去重）。
+
+    返回 ``(text, has_system_roots)``；证书文件里的私钥/注释等非证书内容不会
+    被复制到目标用户可读的合并包中。
+    """
+    raw_cert = Path(certfile).read_text(encoding="utf-8", errors="replace")
+    server_blocks = _pem_certificate_blocks(raw_cert)
+    if not server_blocks:
+        raise ValueError(f"ssl_certfile 未包含 PEM CERTIFICATE 块: {certfile}")
+    system_blocks = _pem_certificate_blocks(system_ca_bundle_pem(env))
+    unique_blocks: list[str] = []
+    seen: set[str] = set()
+    for block in (*system_blocks, *server_blocks):
+        if block not in seen:
+            seen.add(block)
+            unique_blocks.append(block)
+    return "\n".join(unique_blocks) + "\n", bool(system_blocks)
 
 
 def _mode_allows(info: os.stat_result, *, uid: int, gid: int, mask: int) -> bool:
@@ -573,9 +686,24 @@ def _path_readable_by(path: Path, *, uid: int, gid: int) -> bool:
 
 
 def _write_managed_ca_bundle(path: Path, text: str, *, uid: int, gid: int) -> bool:
-    """以安全原子写入方式生成受管 CA 包（0600，归属目标用户/当前用户）。"""
+    """以安全原子写入方式生成受管 CA 包（0600，归属目标用户/当前用户）。
+
+    内容与权限未变化时跳过重写，避免每次启动/运行重复写约数百 KB 并 fsync。
+    """
     from agent_bridge.agent_workspace import safe_files
 
+    try:
+        info = path.lstat()
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == uid
+            and stat.S_IMODE(info.st_mode) == 0o600
+        ):
+            existing = safe_files.read_text_secure(path, label="受管合并 CA 包")
+            if existing == text:
+                return True
+    except OSError:
+        pass
     return safe_files.write_text_secure(
         path,
         text,
@@ -597,15 +725,20 @@ def managed_subprocess_trust_env(
 
     - ``http`` 模式或未配置 ``server.toml`` 时返回空字典；``https`` 模式缺少/
       非法证书会在 :func:`load_server_config` 明确抛错，不会静默跳过。
-    - 生成「系统根 CA + ``ssl_certfile``」合并 CA 包到受管路径（默认
+    - 生成「系统/公共根 CA + ``ssl_certfile``」合并 CA 包到受管路径（默认
       ``paths.run_dir/.agent-bridge-ca-bundle.pem``；工作台/ACP 传入目标配置
-      目录以获得目标用户可读路径），供三项变量共同指向。
+      目录以获得目标用户可读路径），供变量共同指向；只提取证书块，不复制
+      私钥或注释等非证书内容。
+    - 系统/公共根 CA 来源包括系统 CA 文件、capath/``SSL_CERT_DIR`` 目录（受限
+      枚举）与 certifi；若全部不可读则不注入替代语义变量
+      ``SSL_CERT_FILE``/``REQUESTS_CA_BUNDLE``，仅按需注入追加语义
+      ``NODE_EXTRA_CA_CERTS`` 并记录 warning。
     - 仅注入调用方未显式设置的变量（已有非空值一律保留）；显式设置的值可能
       使用「替代」语义，调用方需自行保证同时包含系统根与服务器证书信任锚。
     - 返回的 ``ssl_certfile`` 内容必须包含信任锚（自签叶子证书本身或根 CA）；
       仅叶子+中间证书且根 CA 不在系统信任库时客户端仍会校验失败。
-    - 合并包写入失败或对目标 uid/gid 不可读时记录明确 warning 并跳过注入，
-      避免把不可读路径交给子进程后静默失败。
+    - 合并包读取/写入失败、异常或对目标 uid/gid 不可读时记录明确 warning
+      并跳过注入，不让工作台启动或 Agent/脚本运行失败。
     """
     config = load_optional_server_config(paths)
     if config is None or not config.is_https:
@@ -621,21 +754,47 @@ def managed_subprocess_trust_env(
     if not config.ssl_certfile:
         raise ValueError("https 模式缺少 ssl_certfile")
     certfile = config.ssl_certfile
-    resolved_paths = paths or AgentBridgePaths.from_root()
-    target_dir = Path(bundle_dir) if bundle_dir is not None else resolved_paths.run_dir
-    bundle_path = target_dir / MANAGED_CA_BUNDLE_FILENAME
-    uid = os.geteuid() if target_uid is None else int(target_uid)
-    gid = os.getegid() if target_gid is None else int(target_gid)
     try:
-        bundle_text = _build_managed_ca_bundle_text(certfile)
-    except OSError as exc:
+        bundle_text, has_system_roots = _build_managed_ca_bundle_text(
+            certfile, env=caller_env
+        )
+    except (OSError, ValueError) as exc:
         logger.warning(
             "读取 ssl_certfile 生成受管合并 CA 包失败，跳过证书信任注入 cert=%s 原因=%s",
             certfile,
             exc,
         )
         return {}
-    if not _write_managed_ca_bundle(bundle_path, bundle_text, uid=uid, gid=gid):
+    if not has_system_roots:
+        replacement_missing = [
+            name for name in missing if name != "NODE_EXTRA_CA_CERTS"
+        ]
+        if replacement_missing:
+            logger.warning(
+                "未能读取系统/公共根 CA，跳过替代语义变量注入 variables=%s cert=%s；"
+                "仅按需注入追加语义 NODE_EXTRA_CA_CERTS",
+                ",".join(replacement_missing),
+                certfile,
+            )
+        missing = [name for name in missing if name == "NODE_EXTRA_CA_CERTS"]
+        if not missing:
+            return {}
+    resolved_paths = paths or AgentBridgePaths.from_root()
+    target_dir = Path(bundle_dir) if bundle_dir is not None else resolved_paths.run_dir
+    bundle_path = target_dir / MANAGED_CA_BUNDLE_FILENAME
+    uid = os.geteuid() if target_uid is None else int(target_uid)
+    gid = os.getegid() if target_gid is None else int(target_gid)
+    try:
+        written = _write_managed_ca_bundle(bundle_path, bundle_text, uid=uid, gid=gid)
+    except Exception as exc:
+        logger.warning(
+            "受管合并 CA 包写入异常，跳过证书信任注入 path=%s 原因=%s: %s",
+            bundle_path,
+            type(exc).__name__,
+            exc,
+        )
+        return {}
+    if not written:
         logger.warning(
             "受管合并 CA 包写入失败（或目标路径为软链），跳过证书信任注入 path=%s",
             bundle_path,

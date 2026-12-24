@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -31,6 +32,8 @@ from agent_bridge.storage.sqlite import SQLiteStore
 from agent_bridge.system_config.scripts.runtime_support import render_runner, render_runtime_helper
 from agent_bridge.system_config.scripts.syntax import check_python_syntax
 
+
+logger = logging.getLogger(__name__)
 
 SCRIPT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 OWNER_TYPES = {"workflow", "skill", "profile", "system"}
@@ -879,9 +882,19 @@ class ScriptService:
         try:
             config = load_server_config(self.paths)
             base_url = f"{config.scheme}://127.0.0.1:{config.port}"
-            trust_env = managed_subprocess_trust_env(self.paths)
         except Exception:
             base_url = ""
+        # 证书信任注入失败不能连带清空有效的 AGENT_BRIDGE_API_BASE。
+        try:
+            trust_env = managed_subprocess_trust_env(self.paths)
+        except Exception as exc:
+            logger.warning(
+                "脚本运行环境证书信任注入失败，保留 AGENT_BRIDGE_API_BASE 但跳过证书变量 "
+                "root=%s 原因=%s: %s",
+                self.paths.root,
+                type(exc).__name__,
+                exc,
+            )
             trust_env = {}
         workflow = envelope.get("workflow") if isinstance(envelope.get("workflow"), dict) else {}
         env = {

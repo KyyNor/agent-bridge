@@ -324,7 +324,14 @@ class AgentService:
                     owner_group_key=owner_group_key,
                 ),
                 on_native_message=on_message,
-                trust_env=managed_subprocess_trust_env(self.paths),
+                # DSH ACP 由 resolver 绑定按目标 Linux 用户生成可读合并包；
+                # 不再为它生成未被使用的服务用户 run/ 包，也避免绑定降级时
+                # 回退到降权子进程读不到的路径。
+                trust_env=(
+                    {}
+                    if getattr(coding_agent, "source", None) == "dsh_acp"
+                    else managed_subprocess_trust_env(self.paths)
+                ),
             )
             if self.control_registry.is_stop_requested(run_key):
                 raise AgentRunStopped
