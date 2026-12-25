@@ -233,26 +233,34 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 **DeepSeek Harness（DSH）**、**Pi Agent**、**DSH Bots**（`@kadaliao/dsh-bots`）
 与 **Orca**（桌面 AppImage 的 `serve` / Web 模式）。
 
-**Web 工作台当前临时停用（保留恢复开关）**：前端集中开关
-`lib/workspaceBrowser.ts` 的 `WEB_WORKSPACE_ENABLED=false` 使
-`currentWebWorkspaceUnavailableReason()` 返回
-「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页模式按钮按
-`WORKSPACE_MODE_ORDER` 排列为「远程浏览器」「网页终端」「Web 工作台」，Web 按钮
-位于末尾、禁用并展示原因。默认界面优先远程浏览器（后端报告可用即可，纯 HTTP 非回环地址同样支持），
-不可用时回退网页终端，终端不可用的 Agent（DSH Bots/Orca）再保留现有降级；全部模式
-不可用时选择页禁用「进入」并展示无可用界面原因。Web 禁用不参与默认选择。
-`normalizeWorkspaceMode` 对缺省/未知值在传入可用性时按可用性回退，否则返回
-`defaultWorkspaceMode()`（`browser`，仅显式不可用原因才回退 `terminal`），但显式
-`mode=web` 保留原值，`WorkspaceLiveView` 在调用授权前拒绝并展示停用原因；
-快捷入口未显式指定 `mode` 时由 `/workspace/live` 读取 `/agents` 的
-`supports_browser`/`browser_available`/`supports_terminal` 决定默认/回退
-（远程浏览器不可用回退网页终端），全部不可用时展示错误与「返回工作台入口」，
-默认远程浏览器启动失败且终端可用时提供「改用网页终端」；回退网页终端或改用终端时
-将有效 scope 收敛为 `personal` 并同步路由 query（网页终端仅支持个人范围）。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
-在公共路由 `POST /api/v1/agent-workspace/workspace/authorize` 与 `/runtime/ensure`
-（含 `/api/v1/dsh/*` 别名）校验 `mode=web` 并抛出 `ValidationError`，不触碰/启动
-runtime。状态查询、停止、工作台反向代理与远程浏览器会话路由（内部直接调用 runtime
-授权/启动其容器使用的 Web 页面）保持不变；恢复时两处开关同时改为 `true`。
+**Web 工作台统一 UA 守门**：`agent_workspace/web_mode.py` 定义
+`ISOLATED_CLIENT_UA_PREFIX="AgentBridgeClient/"`、`ISOLATED_CLIENT_UA_TOKEN="AgentBridgeClient/1.0"`
+与 `is_isolated_client_user_agent()`（大小写敏感、前后需边界/分隔符）。`WEB_WORKSPACE_ENABLED=True`
+保留为总开关（显式 `False` 仍可一键全局关闭）。公开路由
+`POST /api/v1/agent-workspace/workspace/authorize` 与 `/runtime/ensure`（含 `/api/v1/dsh/*`
+别名）在 `mode=web` 时校验请求的 `User-Agent`，不满足抛 `ValidationError` 且不触碰 runtime；
+`mode=terminal` 不受影响。`api/workspace_proxy.py` 对所有工作台前缀与逃逸请求（HTTP/WebSocket，
+全部 Agent 个人/共享）统一校验同一 UA：HTTP 返回 403 中文提示页（`Cache-Control: no-store`），
+WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` 排列为「远程浏览器」「网页终端」
+「Web 工作台」；普通浏览器默认远程浏览器（不可用回退网页终端），Web 卡片可选中但主按钮变为
+「复制隔离客户端链接」；隔离客户端内默认 Web（保留 Chrome 111+ 内核能力检查）并直接进入。
+`POST /api/v1/agent-workspace/client/handoff`（登录 + 同源，普通浏览器可调）校验
+`agent`/`scope`（含 `supports_shared`）、`sso_secret` 与能力平面可读性但不启动 runtime，
+签发 5 分钟、一次性、只存 SHA-256 摘要的进程内票据（`agent_workspace/client_handoff.py`
+`ClientHandoffTicketRegistry`，同一用户仅保留最新票据），`next_path` 白名单仅允许
+`/agent-bridge/workspace/live?...&mode=web`（禁止开放重定向）；返回 `handoff_path`、
+`handoff_url` 与 `expires_in_seconds`。`GET /agent-client/bootstrap?ticket=...` 先强校验隔离
+客户端 UA（不满足返回 403 且不消费票据，防止误粘贴浪费/绕过），再校验 `sso_secret`（缺失
+503 且不消费），消费票据后签发 12 小时 HttpOnly SSO Cookie（`secure=identity.config.cookie_secure`、
+`SameSite=lax`、`Path=/`）并 303 跳转 `next_path`，响应带 `Cache-Control: no-store`、
+`Referrer-Policy: no-referrer`；日志继续把 `ticket=` 脱敏为 `ticket=***`。`/agent-client`
+必须加入 `RESERVED_PATH_PREFIXES`。`WorkspaceLiveView` 显式 `mode=web` 在普通浏览器内于授权前
+拒绝并提示使用隔离客户端；缺省模式解析把普通浏览器的 Web 视为不可直接进入，保持
+远程浏览器 → 网页终端回落，隔离客户端内 Web 优先。快捷入口未显式指定 `mode` 时由
+`/workspace/live` 读取 `/agents` 的 `supports_browser`/`browser_available`/`supports_terminal`
+决定默认/回退；默认远程浏览器启动失败且终端可用时提供「改用网页终端」；回退网页终端或改用
+终端时将有效 scope 收敛为 `personal` 并同步路由 query（网页终端仅支持个人范围）；全部模式
+不可用时展示错误与「返回工作台入口」。状态查询、停止与远程浏览器会话路由保持不变。
 架构分两层：
 
 - `agent_workspace/` 是**通用 runtime**：进程生命周期、状态文件、端口分配、就绪探测、
@@ -349,7 +357,7 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   工作台 WebSocket（含前缀路由 `/agent-workspace-orca*/ws`）在入口强制同源 Origin
   校验（缺失或跨域以 1008 关闭）。引导页会在登录态 HTML 中下发配对 offer 的
   `deviceToken`/`publicKeyB64` 字段（剥离回环 endpoint 与裸配对 URL），文档不得声称
-  这些字段不进入浏览器响应。Orca 仅提供 Web 工作台（当前直接入口临时停用，经远程浏览器
+  这些字段不进入浏览器响应。Orca 仅提供 Web 工作台（需在专用隔离客户端中打开，或经远程浏览器
   使用），不注册 `TERMINAL_ADAPTERS`；远程浏览器会话 schema 与 `ALLOWED_NEXT_PREFIXES`
   必须覆盖 `orca` 与 `/agent-workspace-orca/`、`/agent-workspace-orca-shared/`，进入时先按
   所选 Profile/范围授权并启动/复用 Orca runtime。
@@ -557,7 +565,7 @@ Chromium 超过 10 秒停留在 Stopping），Docker 保持 `rm -f` 原行为，
 映射 Linux 用户）、默认中文语言环境 `LANG=zh_CN.UTF-8` / `LC_ALL=zh_CN.UTF-8` /
 `LANGUAGE=zh_CN:zh`（定义于 `browser_service.py` 的 `BROWSER_LOCALE`/`BROWSER_LANGUAGE`；
 LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 locale 执行 `localedef`，
-固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`，Selkies 2.3.1 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，侧栏视频设置可调整并立即生效、按浏览器 localStorage 持久化；`SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`/`SELKIES_MANUAL_RESOLUTION` 由 `browser_resolution_env` 按当前业务用户的远程浏览器分辨率偏好生成（保存在服务端 `browser_user_preferences` 表，通过 `GET/PUT /api/v1/agent-workspace/browser/preferences` 读写，按用户隔离；支持 `auto`、`1280x720`、`1600x900`（默认）、`1920x1080`）：固定分辨率写对应宽高并设 `SELKIES_MANUAL_RESOLUTION=true`（Selkies 2.3.1 手动分辨率会令 `manual_resolution.locked=true` 并禁用/忽略侧栏分辨率调整，无法同时固定默认分辨率且开放界面调分辨率）；`auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且**不传** `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`（Selkies 2.3.1 只要看到任一宽高设置即锁定手动模式，即使 `SELKIES_MANUAL_RESOLUTION=false` 也忽略客户端 resize；实测仅写 false 时 1280×720/1024×768 均可动态调整），由 Selkies 跟随客户端窗口动态调整；分辨率偏好纳入 `config_digest`，容器运行期间不热改，偏好变化后下次进入会停止旧容器并重建（home 与 `/config` 保留），`BROWSER_MANAGED_CONFIG_REVISION=8` 使升级前容器下次进入重建一次以去掉残留宽高并应用受管流参数与 HTTP 不安全来源放行规则；不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；`SELKIES_UI_LAYOUT=default` 以枚举单值锁定左侧默认布局并隐藏布局切换（不是 `default|locked`，后者不锁定），避免 Chrome 90 丢弃 Tailwind v4 `@layer utilities` 后切到顶部/右上角布局侧栏消失，已存 `ui_layout=wish/edge` 因 allowed 仅含 default 自动回退；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
+固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`，Selkies 2.3.1 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，侧栏视频设置可调整并立即生效、按浏览器 localStorage 持久化；`SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`/`SELKIES_MANUAL_RESOLUTION` 由 `browser_resolution_env` 按当前业务用户的远程浏览器分辨率偏好生成（保存在服务端 `browser_user_preferences` 表，通过 `GET/PUT /api/v1/agent-workspace/browser/preferences` 读写，按用户隔离；支持 `auto`、`1280x720`、`1600x900`（默认）、`1920x1080`）：固定分辨率写对应宽高并设 `SELKIES_MANUAL_RESOLUTION=true`（Selkies 2.3.1 手动分辨率会令 `manual_resolution.locked=true` 并禁用/忽略侧栏分辨率调整，无法同时固定默认分辨率且开放界面调分辨率）；`auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且**不传** `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`（Selkies 2.3.1 只要看到任一宽高设置即锁定手动模式，即使 `SELKIES_MANUAL_RESOLUTION=false` 也忽略客户端 resize；实测仅写 false 时 1280×720/1024×768 均可动态调整），由 Selkies 跟随客户端窗口动态调整；分辨率偏好纳入 `config_digest`，容器运行期间不热改，偏好变化后下次进入会停止旧容器并重建（home 与 `/config` 保留），`BROWSER_MANAGED_CONFIG_REVISION=9` 使升级前容器下次进入重建一次以应用受管流参数、HTTP 不安全来源放行规则与隔离客户端 UA 启动脚本；容器另把 `run/browser-runtimes/agent-bridge-ua`（一行 `set -- "--user-agent=Mozilla/5.0 ... Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0" "$@"`，0644；远端写远端数据根同名文件）只读挂载到 `/etc/chromium.d/agent-bridge-ua`，由镜像 `/usr/bin/chromium` 在解析参数前 `source /etc/chromium.d/*` 并以带引号 `"$@"` 启动真实二进制，禁止把含空格 UA 放进未加引号的 `CHROME_CLI`；不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；`SELKIES_UI_LAYOUT=default` 以枚举单值锁定左侧默认布局并隐藏布局切换（不是 `default|locked`，后者不锁定），避免 Chrome 90 丢弃 Tailwind v4 `@layer utilities` 后切到顶部/右上角布局侧栏消失，已存 `ui_layout=wish/edge` 因 allowed 仅含 default 自动回退；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
 `SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`，去掉窗口标题栏与边框）、`SELKIES_DESKTOP=true` + `SELKIES_WM=true` + `SELKIES_SESSION_SWITCH=false|locked` + `SELKIES_WM_BUTTONS=none` + `SELKIES_WM_MENUS=false` + `SELKIES_WM_KEYBINDS=true`（Selkies 2.3.1 内建窗口管理器桌面壳提供顶部 26px 任务栏，仅保留已打开目标窗口标题按钮且左键切换，无最小化/关闭按钮；`BROWSER_DESKTOP_ENV` 隐藏时钟/音量/显示桌面按钮/托盘/分页器并固定顶部不自动隐藏，位置为 `SELKIES_DESKTOP_PANEL_POSITION=top`（Selkies 2.3.1 仅支持 bottom/top，不支持 left/right），窗口最大化后自动让出顶部 26px 工作区（1600×874），不遮挡页面；`BROWSER_DESKTOP_ENV` 与 `wm_rc_xml` 一并纳入 `config_digest`；服务将受管 `run/browser-runtimes/wm-rc.xml`（0644，目录 0700，内容纳入 `config_digest`）只读挂载到 `/etc/xdg/labwc/rc.xml` 与 `/etc/xdg/openbox/rc.xml`（Selkies WM 只读取系统 XDG 配置，不读取 `/config` 下的用户 rc.xml）：所有窗口 `<maximized>yes</maximized>`，保留 `Alt+Tab`/`Alt+Shift+Tab` 切换（`NextWindow`/`PreviousWindow`），并把 `C-w`、`C-S-w`、`C-F4`、`A-F4`、`C-S-q`、`C-t`、`C-S-t`、`C-S-n` 绑定到 `Execute /usr/bin/true` 由 WM 吞掉，禁止误关窗口/新增标签；已知限制：右键任务栏按钮仍有桌面壳窗口菜单（含关闭）与左端开始菜单（文件/设置），`SELKIES_MODE=websockets` 下不修改该内置行为；服务端 `stop_user_session` 仍通过容器 CLI 清理。桌面壳任务栏兼容 1600×900 手动分辨率，无需恢复地址栏/标题栏）、`CHROME_CLI=<启动参数> --app=<引导 URL>`
 （chromeless 应用窗口：无地址栏/标签栏/标题栏，页面占满 Selkies 画面（默认固定 1600×900，自适应随客户端窗口）；固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run --lang=zh-CN --accept-lang=zh-CN,zh`，https
 模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`，http 模式下自身访问地址为非回环 HTTP 时追加 `--unsafely-treat-insecure-origin-as-secure=<纯 origin>`（hostname 为 `localhost`/`127.0.0.1`/`::1` 或 HTTPS 不追加；origin 拒绝空白/凭据以防参数拆分，使容器内 Chromium 打开工作台页面仍保持 `window.isSecureContext === true`）：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
@@ -680,7 +688,7 @@ Origin/Referer、重写 Location）；`api/routes/workspace_browser.py` 提供�
 HTTPS 反代下 WS 同源校验接受 uvicorn 代理头给出的 wss scheme）。代理目标只能来自当前
 用户已登记的容器状态，不接受客户端端口；`require_proxy_target`（兼容入口
 `require_target`）会复核当前小组映射并在归属或开关变化时回收容器，缓存 5 秒且慢
-Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 必须加入 `RESERVED_PATH_PREFIXES`，
+Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 与 `/agent-client` 必须加入 `RESERVED_PATH_PREFIXES`，
 避免被工作台逃逸路由认领。容器只作浏览器隔离（不挂宿主敏感目录之外的内容、不隔离
 出口），不是强信任边界；宿主 root/Docker 管理员仍可读取密钥，容器内页面可访问挂载的
 Linux 用户 home，必须在文档中如实说明。
@@ -906,7 +914,7 @@ DSH 专属语义（`dsh/`）：
   `RESERVED_PATH_PREFIXES`（`/api/v1`、`/agent-bridge`、`/agent-workspace`、
   `/agent-workspace-shared`、`/agent-workspace-pi`、`/agent-workspace-pi-shared`、
   `/agent-workspace-dshbot`、`/agent-workspace-dshbot-shared`、
-  `/agent-workspace-orca`、`/agent-workspace-orca-shared`、
+  `/agent-workspace-orca`、`/agent-workspace-orca-shared`、`/agent-browser`、`/agent-client`、
   `/static/capabilities`、`/dashboard`、`/memory-dashboard`、`/health`）永不参与
   逃逸路由。记忆键升级为「路径 → 最近认领的 (agent, scope)」，不同 Agent 的同
   名嵌套路径互不串扰。根导航 token 换取与刷新按 `agent` 解析对应 runtime

@@ -144,6 +144,12 @@ class WorkspaceBrowserSessionRequest(DshWorkspaceAuthorizeRequest):
     agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot|orca)$")
 
 
+class WorkspaceClientHandoffRequest(DshWorkspaceAuthorizeRequest):
+    """隔离客户端一次性直达链接签发参数：目标 Agent、范围与能力平面。"""
+
+    agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot|orca)$")
+
+
 class WorkspaceBrowserPreferencesRequest(BaseModel):
     """当前业务用户的远程浏览器偏好（分辨率与运行位置，可单独更新）。"""
 

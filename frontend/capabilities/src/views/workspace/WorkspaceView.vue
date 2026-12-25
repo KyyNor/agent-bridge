@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import {
+  WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
   WORKSPACE_MODE_ORDER,
   currentRemoteBrowserUnavailableReason,
   currentWebWorkspaceUnavailableReason,
   defaultWorkspaceMode,
   defaultWorkspaceModeForAvailability,
   hasAvailableWorkspaceMode,
+  isRunningInIsolatedClient,
   workspaceNoAvailableModeReason,
   type WorkspaceMode,
   type WorkspaceModeAvailability,
 } from '../../lib/workspaceBrowser'
+import { copyTextToClipboard } from '../../lib/clipboard'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ExternalLink } from '@lucide/vue'
@@ -55,6 +58,8 @@ const selectedProfile = ref('')
 const agent = ref<WorkspaceAgent>(DEFAULT_WORKSPACE_AGENT)
 const scope = ref<WorkspaceScope>('personal')
 const webUnavailableReason = currentWebWorkspaceUnavailableReason()
+const isolatedClient = isRunningInIsolatedClient()
+const webClientGuide = isolatedClient ? '' : WEB_WORKSPACE_CLIENT_REQUIRED_REASON
 const browserSecurityReason = computed(() => currentRemoteBrowserUnavailableReason())
 const mode = ref<WorkspaceMode>(defaultWorkspaceMode(browserSecurityReason.value))
 // 初始默认模式要等 Agent 目录返回远程浏览器可用性后再落定，期间用户不可操作。
@@ -62,6 +67,8 @@ const ready = ref(false)
 const runtime = ref<DshRuntimeStatus | null>(null)
 const actionError = ref('')
 const stopping = ref(false)
+const copyingHandoff = ref(false)
+const copyNotice = ref('')
 
 const activeProfiles = computed(() => profiles.value.filter(profile => profile.status === 'active'))
 const running = computed(() => isWorkspaceAlive(runtime.value?.status))
@@ -163,13 +170,15 @@ const noAvailableModeReason = computed(() => hasAvailableMode.value
       webUnavailableReason: webUnavailableReason,
     }))
 
-/** 当前模式不可用时的回落：远程浏览器 → 网页终端 → Web 工作台（可用时）。 */
+/** 当前模式不可用时的回落：远程浏览器 → 网页终端（隔离客户端内 Web 优先）。 */
 function fallbackWorkspaceMode(): WorkspaceMode {
-  return defaultWorkspaceModeForAvailability(modeAvailability.value)
+  return defaultWorkspaceModeForAvailability(modeAvailability.value, isolatedClient)
 }
 
 watch(mode, () => {
   if (!ready.value) return
+  actionError.value = ''
+  copyNotice.value = ''
   if (mode.value === 'terminal') scope.value = 'personal'
   if (mode.value === 'browser' && !browserAvailable.value) {
     mode.value = fallbackWorkspaceMode()
@@ -287,6 +296,37 @@ function openWorkspace() {
   })
 }
 
+/** 普通浏览器选中 Web 工作台时，签发一次性直达链接并复制到剪贴板。 */
+async function copyClientHandoffLink() {
+  if (copyingHandoff.value) return
+  copyingHandoff.value = true
+  copyNotice.value = ''
+  actionError.value = ''
+  try {
+    writePreferredSelection({ agent: agent.value, scope: scope.value, profileKey: selectedProfile.value })
+    const handoff = await api.createWorkspaceClientHandoff({
+      agent: agent.value,
+      scope: scope.value,
+      profile_key: selectedProfile.value || null,
+    })
+    const copied = await copyTextToClipboard(handoff.handoff_url || handoff.handoff_path)
+    if (!copied) throw new Error('复制到剪贴板失败，请允许剪贴板权限后重试。')
+    copyNotice.value = '已复制直达链接（5 分钟内有效），切换到隔离客户端即可自动打开'
+  } catch (e: any) {
+    actionError.value = e.message || '复制直达链接失败'
+  } finally {
+    copyingHandoff.value = false
+  }
+}
+
+function handlePrimaryAction() {
+  if (mode.value === 'web' && !isolatedClient) {
+    void copyClientHandoffLink()
+    return
+  }
+  openWorkspace()
+}
+
 async function stopRuntime() {
   if (scope.value === 'shared'
     && !window.confirm(`停止小组共享 ${agentLabel.value} 会影响同组的其他成员，确定停止吗？`)) {
@@ -378,6 +418,8 @@ async function stopRuntime() {
             </div>
             <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
             <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。点击「远程浏览器」右侧齿轮可设置运行位置（本地 / 远程）与分辨率（按账号保存，下次启动生效）。</p>
+            <p v-else-if="mode === 'web' && webClientGuide" class="mt-2 text-xs text-muted-foreground">{{ webClientGuide }}</p>
+            <p v-else-if="mode === 'web' && !webUnavailableReason" class="mt-2 text-xs text-muted-foreground">原生 Web 工作台在专用隔离客户端中打开。</p>
           </fieldset>
         </div>
 
@@ -401,18 +443,26 @@ async function stopRuntime() {
         <div class="flex flex-wrap items-center gap-3 border-t border-border pt-5">
           <Button
             size="sm"
-            :disabled="!hasAvailableMode"
+            :disabled="!hasAvailableMode || (mode === 'web' && !isolatedClient && copyingHandoff)"
             :aria-describedby="!hasAvailableMode ? 'workspace-no-available-mode' : undefined"
-            @click="openWorkspace()"
+            @click="handlePrimaryAction()"
           >
-            <ExternalLink :size="14" aria-hidden="true" />进入 {{ agentLabel }}
+            <ExternalLink :size="14" aria-hidden="true" />{{
+              mode === 'web' && !isolatedClient
+                ? (copyingHandoff ? '正在复制...' : '复制隔离客户端链接')
+                : `进入 ${agentLabel}`
+            }}
           </Button>
           <span v-if="hasAvailableMode" class="text-xs text-muted-foreground">
             {{ mode === 'browser'
               ? '在新标签页打开远程浏览器。容器按需启动，首次启动可能需要约一分钟。'
-              : '在新标签页打开。工作台未运行时，启动约需 10 秒。' }}
+              : mode === 'web' && !isolatedClient
+                ? '链接 5 分钟内有效且只能使用一次。'
+                : '在新标签页打开。工作台未运行时，启动约需 10 秒。' }}
           </span>
-          <p v-else id="workspace-no-available-mode" role="alert" class="text-xs text-warning-soft-fg">{{ noAvailableModeReason }}</p>
+          <p v-if="copyNotice" role="status" class="text-xs text-primary">{{ copyNotice }}</p>
+          <p v-else-if="mode === 'web' && !isolatedClient && actionError" role="alert" class="text-xs text-destructive">{{ actionError }}</p>
+          <p v-else-if="!hasAvailableMode" id="workspace-no-available-mode" role="alert" class="text-xs text-warning-soft-fg">{{ noAvailableModeReason }}</p>
         </div>
       </CardContent>
     </Card>

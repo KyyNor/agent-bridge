@@ -1,0 +1,156 @@
+"""隔离客户端一次性直达链接：签发接口与 UA 强校验的引导兑换端点。"""
+
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+from urllib.parse import urlencode
+
+import jwt
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from agent_bridge.access_control.identity import RequestIdentityResolver
+from agent_bridge.agent_workspace.client_handoff import (
+    CLIENT_HANDOFF_BOOTSTRAP_PATH,
+    CLIENT_HANDOFF_SESSION_TTL_MINUTES,
+    CLIENT_HANDOFF_TTL_SECONDS,
+    build_client_handoff_next_path,
+)
+from agent_bridge.agent_workspace.scopes import (
+    normalize_workspace_agent,
+    normalize_workspace_scope,
+)
+from agent_bridge.agent_workspace.web_mode import (
+    WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
+    is_isolated_client_user_agent,
+)
+from agent_bridge.api.routes.workspace_terminal import require_same_origin
+from agent_bridge.api.schemas import WorkspaceClientHandoffRequest
+from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable
+from agent_bridge.core.timeutil import utc_now
+
+logger = logging.getLogger(__name__)
+
+
+def _client_error_html(message: str, *, status_code: int = 400) -> HTMLResponse:
+    body = (
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"referrer\" content=\"no-referrer\">"
+        "<title>隔离客户端</title></head><body style=\"font-family: sans-serif; padding: 2rem;\">"
+        f"<h1>无法打开隔离客户端链接</h1><p>{message}</p></body></html>"
+    )
+    return HTMLResponse(
+        content=body,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+def _sign_client_session(identity_resolver: RequestIdentityResolver, entry: dict) -> str:
+    config = identity_resolver.config
+    if not config.sso_secret:
+        raise BackendUnavailable("Agent Bridge 未配置 SSO 密钥，无法为隔离客户端写入登录态")
+    now = utc_now()
+    payload = {
+        config.user_id_claim: entry["user_id"],
+        config.user_name_claim: entry["user_name"],
+        "iat": now,
+        "exp": now + timedelta(minutes=CLIENT_HANDOFF_SESSION_TTL_MINUTES),
+    }
+    return jwt.encode(payload, config.sso_secret, algorithm=config.sso_algorithm)
+
+
+def create_client_routes(service, identity_resolver: RequestIdentityResolver) -> APIRouter:
+    router = APIRouter()
+
+    def identity(request: Request):
+        return identity_resolver.resolve(request)
+
+    @router.post("/api/v1/agent-workspace/client/handoff")
+    def issue_client_handoff(
+        payload: WorkspaceClientHandoffRequest,
+        request: Request,
+        current_identity=Depends(identity),
+    ) -> dict:
+        require_same_origin(request)
+        if not identity_resolver.config.sso_secret:
+            raise BackendUnavailable("Agent Bridge 未配置 SSO 密钥，无法签发隔离客户端登录态")
+        agent = normalize_workspace_agent(payload.agent)
+        scope = normalize_workspace_scope(payload.scope)
+        runtime = service.workspace_runtime(agent, mode="web")
+        profile_key = runtime.validate_workspace_selection(
+            current_identity.user_id,
+            profile_key=payload.profile_key,
+            scope=scope,
+        )
+        next_path = build_client_handoff_next_path(
+            agent=agent, scope=scope, profile_key=profile_key
+        )
+        ticket = service.workspace_client_handoff.issue(
+            user_id=current_identity.user_id,
+            user_name=current_identity.user_name,
+            next_path=next_path,
+        )
+        handoff_path = f"{CLIENT_HANDOFF_BOOTSTRAP_PATH}?{urlencode({'ticket': ticket})}"
+        handoff_url = f"{request.url.scheme}://{request.url.netloc}{handoff_path}"
+        logger.info(
+            "隔离客户端直达链接已签发 user=%s agent=%s scope=%s profile=%s",
+            current_identity.user_id,
+            agent,
+            scope,
+            profile_key or "-",
+        )
+        return {
+            "handoff_path": handoff_path,
+            "handoff_url": handoff_url,
+            "expires_in_seconds": int(CLIENT_HANDOFF_TTL_SECONDS),
+        }
+
+    @router.get(CLIENT_HANDOFF_BOOTSTRAP_PATH)
+    def client_bootstrap(
+        request: Request,
+        ticket: str = Query(min_length=1, max_length=512),
+    ) -> Response:
+        # UA 强校验必须在消费票据之前：普通浏览器误粘贴链接时不浪费一次性票据。
+        if not is_isolated_client_user_agent(request.headers.get("user-agent")):
+            logger.warning("拒绝非隔离客户端打开引导链接（未携带合法隔离客户端 UA）")
+            return _client_error_html(
+                f"{WEB_WORKSPACE_CLIENT_REQUIRED_REASON}。", status_code=403
+            )
+        # 先校验签发前提再消费一次性票据：配置缺失时不让票据白白作废。
+        if not identity_resolver.config.sso_secret:
+            return _client_error_html(
+                "Agent Bridge 未配置 SSO 密钥，无法为隔离客户端写入登录态。",
+                status_code=503,
+            )
+        entry = service.workspace_client_handoff.consume(ticket)
+        if entry is None:
+            return _client_error_html(
+                "直达链接无效或已过期，请返回 Agent Bridge 重新复制。", status_code=403
+            )
+        try:
+            token = _sign_client_session(identity_resolver, entry)
+        except AgentBridgeError as exc:
+            return _client_error_html(exc.message, status_code=exc.status_code)
+        config = identity_resolver.config
+        response = RedirectResponse(url=str(entry["next_path"]), status_code=303)
+        response.set_cookie(
+            config.cookie_name,
+            token,
+            max_age=CLIENT_HANDOFF_SESSION_TTL_MINUTES * 60,
+            httponly=True,
+            secure=config.cookie_secure,
+            samesite="lax",
+            path="/",
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        logger.info(
+            "隔离客户端 SSO 引导完成 user=%s next=%s",
+            entry.get("user_id"),
+            entry.get("next_path"),
+        )
+        return response
+
+    return router

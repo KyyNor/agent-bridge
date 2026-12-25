@@ -2423,7 +2423,7 @@ def test_dsh_runtime_api_flow(service, home, passwd_lookup, monkeypatch) -> None
     monkeypatch.setattr("agent_bridge.agent_workspace.web_mode.WEB_WORKSPACE_ENABLED", True)
     configure_runtime(service)
     client = TestClient(create_app(service.paths, {"root"}))
-    headers_user = {"X-Agent-Bridge-User": "user1"}
+    headers_user = {"X-Agent-Bridge-User": "user1", "User-Agent": "Mozilla/5.0 AgentBridgeClient/1.0"}
     headers_root = {"X-Agent-Bridge-User": "root"}
 
     # create_app 会基于同一数据目录装配新的 service；进程类 fakes 需装在 app 实例上

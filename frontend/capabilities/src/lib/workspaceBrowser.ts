@@ -4,16 +4,44 @@ import { workspaceAgentLabel, workspaceAgentSupportsTerminal } from './workspace
 /** Web 工作台采用 Chrome 111 基线；未知内核保守检测必要特性。 */
 const MIN_WEB_CHROMIUM_VERSION = 111
 
-/** Web 工作台临时停用开关：保留完整代码路径，恢复时改为 true 即可。
- *  后端对应开关在 `agent_bridge/agent_workspace/web_mode.py`。
- *  仅禁用入口模式；网页终端与远程浏览器（内部复用工作台页面）保持可用。 */
-export const WEB_WORKSPACE_ENABLED = false
+/** Web 工作台总开关：UA 守门由后端与前端一致执行；显式改为 false 仍可一键禁用。 */
+export const WEB_WORKSPACE_ENABLED = true
 export const WEB_WORKSPACE_DISABLED_REASON = 'Web 工作台已临时禁用，请使用网页终端或远程浏览器。'
+
+/** 隔离客户端专属 User-Agent 标识；远程浏览器容器内 Chromium 也注入同一标识。 */
+export const ISOLATED_CLIENT_UA_PREFIX = 'AgentBridgeClient/'
+export const ISOLATED_CLIENT_UA_TOKEN = 'AgentBridgeClient/1.0'
+export const WEB_WORKSPACE_CLIENT_REQUIRED_REASON =
+  'Web 工作台需在专用隔离客户端中打开；点击下方按钮复制一次性直达链接，切换到隔离客户端即可自动打开（也可在客户端内按 Ctrl+V 粘贴）。'
+
+const ISOLATED_CLIENT_UA_PATTERN = /(?:^|[^A-Za-z0-9._/-])AgentBridgeClient\/\d+(?:\.\d+)*(?![A-Za-z0-9._-])/
 
 export type WorkspaceMode = 'web' | 'terminal' | 'browser'
 
 /** 选择页界面模式按钮的展示顺序：远程浏览器第一，网页终端第二，Web 工作台最后。 */
 export const WORKSPACE_MODE_ORDER: readonly WorkspaceMode[] = ['browser', 'terminal', 'web']
+
+function currentUserAgent(): string {
+  return typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+    ? navigator.userAgent
+    : ''
+}
+
+/** 大小写敏感，标识前后必须是边界或分隔符，避免误匹配其它 UA 文本。 */
+export function isIsolatedClientUserAgent(userAgent: string | null | undefined): boolean {
+  return typeof userAgent === 'string' && ISOLATED_CLIENT_UA_PATTERN.test(userAgent)
+}
+
+export function isRunningInIsolatedClient(): boolean {
+  return isIsolatedClientUserAgent(currentUserAgent())
+}
+
+/** 普通浏览器需要复制直达链接到隔离客户端；隔离客户端内返回 null。 */
+export function currentWebWorkspaceClientRequirementReason(
+  userAgent: string = currentUserAgent(),
+): string | null {
+  return isIsolatedClientUserAgent(userAgent) ? null : WEB_WORKSPACE_CLIENT_REQUIRED_REASON
+}
 
 /** 远程浏览器已支持纯 HTTP：代理层会改写 Selkies 预检脚本回落到 jpeg 编码器，
  *  容器内 Chromium 也显式放行内部访问 origin，因此客户端不再要求安全上下文。
@@ -30,11 +58,12 @@ export function currentRemoteBrowserUnavailableReason(): string | null {
   return null
 }
 
-/** 默认界面：远程浏览器可用时优先，显式不可用原因下回退网页终端。
- *  Web 工作台禁用不参与默认选择；`reason` 允许调用方复用已计算好的不可用原因。 */
+/** 默认界面：隔离客户端内原生 Web 优先；普通浏览器保持远程浏览器优先，不可用回落网页终端。 */
 export function defaultWorkspaceMode(
   browserUnavailableReason: string | null = currentRemoteBrowserUnavailableReason(),
+  isolatedClient: boolean = isRunningInIsolatedClient(),
 ): WorkspaceMode {
+  if (isolatedClient && currentWebWorkspaceUnavailableReason() === null) return 'web'
   return browserUnavailableReason ? 'terminal' : 'browser'
 }
 
@@ -83,11 +112,15 @@ export function hasAvailableWorkspaceMode(availability: WorkspaceModeAvailabilit
   return availability.browserAvailable || availability.terminalSupported || availability.webAvailable
 }
 
-/** 按当前可用性选择默认或回落界面：远程浏览器 → 网页终端 → Web 工作台 → 网页终端。 */
-export function defaultWorkspaceModeForAvailability(availability: WorkspaceModeAvailability): WorkspaceMode {
+/** 按当前可用性选择默认或回落界面。
+ *  隔离客户端内原生 Web 优先；普通浏览器保持远程浏览器 → 网页终端，不默认直开 Web。 */
+export function defaultWorkspaceModeForAvailability(
+  availability: WorkspaceModeAvailability,
+  isolatedClient: boolean = isRunningInIsolatedClient(),
+): WorkspaceMode {
+  if (isolatedClient && availability.webAvailable) return 'web'
   if (availability.browserAvailable) return 'browser'
   if (availability.terminalSupported) return 'terminal'
-  if (availability.webAvailable) return 'web'
   return 'terminal'
 }
 
@@ -112,7 +145,6 @@ export function workspaceScopeForMode(scope: WorkspaceScope, mode: WorkspaceMode
 export function parseWorkspaceMode(value: unknown): WorkspaceMode | null {
   if (value === 'terminal') return 'terminal'
   if (value === 'browser') return 'browser'
-  // 显式 mode=web 仍原样返回，直达页会展示明确的停用原因。
   if (value === 'web') return 'web'
   return null
 }
@@ -126,7 +158,25 @@ export function normalizeWorkspaceMode(
   if (availability) return defaultWorkspaceModeForAvailability(availability)
   return defaultWorkspaceMode()
 }
-export function webWorkspaceUnavailableReason(ua: string, features: { hasOwn: boolean; clone: boolean; colorMix: boolean }): string | null {
+
+export interface WebWorkspaceFeatureFlags {
+  hasOwn: boolean
+  clone: boolean
+  colorMix: boolean
+}
+
+function currentWebWorkspaceFeatures(): WebWorkspaceFeatureFlags {
+  return {
+    hasOwn: typeof Object !== 'undefined' && 'hasOwn' in Object,
+    clone: typeof structuredClone === 'function',
+    colorMix: typeof CSS !== 'undefined' && CSS.supports('color', 'color-mix' + '(in srgb, red, blue)'),
+  }
+}
+
+export function webWorkspaceUnavailableReason(
+  ua: string,
+  features: WebWorkspaceFeatureFlags,
+): string | null {
   const chrome = /(?:Chrome|Chromium)\/(\d+)/.exec(ua)
   if (chrome && Number(chrome[1]) < MIN_WEB_CHROMIUM_VERSION) {
     return `浏览器内核版本低于 Chrome ${MIN_WEB_CHROMIUM_VERSION}，无法使用 Web 模式。`
@@ -136,11 +186,25 @@ export function webWorkspaceUnavailableReason(ua: string, features: { hasOwn: bo
   }
   return null
 }
-export function currentWebWorkspaceUnavailableReason(): string | null {
+
+/** Web 工作台硬不可用原因。
+ *  普通浏览器不直开 Web，返回 null 让入口可选中并改为复制直达链接；
+ *  隔离客户端内才执行内核与特性检查，不可用时返回明确原因。 */
+export function currentWebWorkspaceUnavailableReason(
+  userAgent: string = currentUserAgent(),
+  features: WebWorkspaceFeatureFlags = currentWebWorkspaceFeatures(),
+): string | null {
   if (!WEB_WORKSPACE_ENABLED) return WEB_WORKSPACE_DISABLED_REASON
-  return webWorkspaceUnavailableReason(navigator.userAgent, {
-    hasOwn: 'hasOwn' in Object,
-    clone: typeof structuredClone === 'function',
-    colorMix: typeof CSS !== 'undefined' && CSS.supports('color', 'color-mix' + '(in srgb, red, blue)'),
-  })
+  if (!isIsolatedClientUserAgent(userAgent)) return null
+  return webWorkspaceUnavailableReason(userAgent, features)
+}
+
+/** 直达页自动进入 Web 工作台的可用性：普通浏览器无法直开，返回需使用隔离客户端的说明。 */
+export function currentWebWorkspaceDirectUnavailableReason(
+  userAgent: string = currentUserAgent(),
+  features: WebWorkspaceFeatureFlags = currentWebWorkspaceFeatures(),
+): string | null {
+  if (!WEB_WORKSPACE_ENABLED) return WEB_WORKSPACE_DISABLED_REASON
+  if (!isIsolatedClientUserAgent(userAgent)) return WEB_WORKSPACE_CLIENT_REQUIRED_REASON
+  return webWorkspaceUnavailableReason(userAgent, features)
 }

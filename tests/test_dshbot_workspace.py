@@ -414,8 +414,16 @@ def _identity_resolver() -> RequestIdentityResolver:
     return RequestIdentityResolver(IdentityConfig())
 
 
+_CLIENT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0"
+)
+
+
 def _http_scope(path: str, user: str = "user1", query: str = "", **extra: str) -> dict:
     headers = [(b"x-agent-bridge-user", user.encode("utf-8"))]
+    extra = dict(extra)
+    extra.setdefault("user_agent", _CLIENT_UA)
     for name, value in extra.items():
         headers.append((name.replace("_", "-").encode("latin-1"), value.encode("utf-8")))
     return {

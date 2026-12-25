@@ -17,7 +17,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
@@ -76,22 +76,28 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
 
     def authorize_workspace(
         payload: DshWorkspaceAuthorizeRequest,
+        request: Request,
         agent: str = "dsh",
         mode: str = "web",
         current_actor: str = Depends(actor),
     ) -> dict[str, Any]:
-        require_web_workspace_enabled(mode)
+        require_web_workspace_enabled(
+            mode, user_agent=request.headers.get("user-agent")
+        )
         return service.workspace_runtime(agent, mode=mode).authorize_workspace(
             current_actor, profile_key=payload.profile_key, scope=payload.scope
         )
 
     def ensure_runtime(
+        request: Request,
         agent: str = "dsh",
         scope: str = "personal",
         mode: str = "web",
         current_actor: str = Depends(actor),
     ) -> dict[str, Any]:
-        require_web_workspace_enabled(mode)
+        require_web_workspace_enabled(
+            mode, user_agent=request.headers.get("user-agent")
+        )
         return service.workspace_runtime(agent, mode=mode).ensure_running(current_actor, scope=scope)
 
     def stop_runtime(

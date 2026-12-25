@@ -328,7 +328,7 @@ def test_authorize_api_endpoint_allows_omitting_profile(service, home, passwd_lo
     client = TestClient(create_app(service.paths, {"root"}))
     app_service = client.app.state.agent_bridge_service
     install_fakes(app_service, home, passwd_lookup, monkeypatch)
-    headers_user = {"X-Agent-Bridge-User": "user1"}
+    headers_user = {"X-Agent-Bridge-User": "user1", "User-Agent": _CLIENT_UA}
 
     response = client.post(
         "/api/v1/dsh/workspace/authorize", headers=headers_user, json={"profile_key": "safe"}
@@ -582,10 +582,18 @@ class _FakeBridgeService:
         self.dsh = dsh
 
 
+_CLIENT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0"
+)
+
+
 def _http_scope(path: str, user: str | None = "user1", query: str = "", **extra: str) -> dict:
     headers = []
     if user is not None:
         headers.append((b"x-agent-bridge-user", user.encode("utf-8")))
+    extra = dict(extra)
+    extra.setdefault("user_agent", _CLIENT_UA)
     for name, value in extra.items():
         headers.append((name.replace("_", "-").encode("latin-1"), value.encode("utf-8")))
     return {
@@ -1098,7 +1106,11 @@ def test_workspace_proxy_relays_websocket(service, home, passwd_lookup, monkeypa
 
         with client.websocket_connect(
             "/agent-workspace/ws",
-            headers={"X-Agent-Bridge-User": "user1", "Origin": "http://testserver"},
+            headers={
+                "X-Agent-Bridge-User": "user1",
+                "Origin": "http://testserver",
+                "User-Agent": _CLIENT_UA,
+            },
         ) as websocket:
             websocket.send_text("你好，workspace")
             assert websocket.receive_text() == "你好，workspace"
@@ -1121,5 +1133,5 @@ def test_workspace_proxy_websocket_rejects_without_identity(service) -> None:
 
     client = TestClient(create_app(service.paths, {"root"}))
     with pytest.raises(Exception):
-        with client.websocket_connect("/agent-workspace/ws"):
+        with client.websocket_connect("/agent-workspace/ws", headers={"User-Agent": _CLIENT_UA}):
             pass  # pragma: no cover - 未识别身份必须直接关闭

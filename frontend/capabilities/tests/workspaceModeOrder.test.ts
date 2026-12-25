@@ -52,10 +52,10 @@ test('进入 /workspace 默认选中远程浏览器，不可用时回退网页�
   // 初始值按远程浏览器安全上下文给出，Agent 目录返回后再按完整可用性落定。
   assert.match(view, /const mode = ref<WorkspaceMode>\(defaultWorkspaceMode\(browserSecurityReason\.value\)\)/)
   assert.match(view, /await loadAgents\(\)[\s\S]*?const resolvedMode = fallbackWorkspaceMode\(\)[\s\S]*?mode\.value = resolvedMode/)
-  assert.match(view, /defaultWorkspaceModeForAvailability\(modeAvailability\.value\)/)
+  assert.match(view, /defaultWorkspaceModeForAvailability\(modeAvailability\.value/)
   assert.match(view, /workspaceAgentModeAvailability|browserAvailable: browserAvailable\.value/)
   assert.match(view, /resolvedMode === 'terminal' \? 'personal' : preferred\.scope/)
-  // 纯函数矩阵：浏览器可用优先；不可用回退终端；Web 仅在终端也不可用且启用时兜底。
+  // 纯函数矩阵：普通浏览器远程浏览器优先，不可用回退终端，不默认直开 Web。
   assert.equal(defaultWorkspaceModeForAvailability({
     browserAvailable: true,
     terminalSupported: false,
@@ -70,7 +70,12 @@ test('进入 /workspace 默认选中远程浏览器，不可用时回退网页�
     browserAvailable: false,
     terminalSupported: false,
     webAvailable: true,
-  }), 'web')
+  }), 'terminal')
+  assert.equal(defaultWorkspaceModeForAvailability({
+    browserAvailable: false,
+    terminalSupported: false,
+    webAvailable: true,
+  }, true), 'web')
   assert.equal(defaultWorkspaceModeForAvailability({
     browserAvailable: false,
     terminalSupported: false,

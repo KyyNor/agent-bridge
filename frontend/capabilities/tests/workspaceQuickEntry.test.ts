@@ -300,10 +300,10 @@ test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent �
     defaultWorkspaceModeForAgent('dsh', descriptor('dsh', { supports_browser: false })),
     'terminal',
   )
-  // Web 工作台恢复时，浏览器不可用且终端不支持才兜底到 Web。
+  // 普通浏览器下保持远程浏览器 → 终端的回落，不默认直开 Web（Web 需复制直达链接）。
   assert.equal(
     defaultWorkspaceModeForAgent('orca', descriptor('orca', { browser_available: false }), { webUnavailableReason: null }),
-    'web',
+    'terminal',
   )
 })
 

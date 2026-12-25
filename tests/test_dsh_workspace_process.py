@@ -83,10 +83,15 @@ def client(wm_paths, tmp_path, monkeypatch):
 
 def test_workspace_full_flow_with_real_process(client) -> None:
     client, config_dir = client
-    headers_user = {"X-Agent-Bridge-User": "user1"}
+    headers_user = {
+        "X-Agent-Bridge-User": "user1",
+        "User-Agent": "Mozilla/5.0 AgentBridgeClient/1.0",
+    }
 
-    # 未识别身份：代理直接拒绝
-    assert client.get("/agent-workspace/").status_code == 401
+    # 未识别身份：代理直接拒绝（带合法隔离客户端 UA 以跳过 UA 守门）
+    assert client.get(
+        "/agent-workspace/", headers={"User-Agent": "Mozilla/5.0 AgentBridgeClient/1.0"}
+    ).status_code == 401
 
     # 选择能力平面并进入工作台（真实子进程启动）
     authorized = client.post(
@@ -204,4 +209,7 @@ def test_workspace_full_flow_with_real_process(client) -> None:
     stopped = client.post("/api/v1/dsh/runtime/stop", headers=headers_user)
     assert stopped.json()["stopped"] is True
     time.sleep(0.2)
-    assert client.get("/agent-workspace/", headers={"X-Agent-Bridge-User": "user2"}).status_code == 403
+    assert client.get(
+        "/agent-workspace/",
+        headers={"X-Agent-Bridge-User": "user2", "User-Agent": "Mozilla/5.0 AgentBridgeClient/1.0"},
+    ).status_code == 403

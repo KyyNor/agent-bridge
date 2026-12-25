@@ -332,8 +332,10 @@ def test_model_catalog_rejects_invalid_edits(client, extra, status) -> None:
     assert client.get(path, headers=headers).json()["model_configs"] == []
 
 
-def test_web_workspace_mode_is_temporarily_disabled(client) -> None:
-    """Web 工作台临时停用：授权/启动入口明确拒绝且不触碰 runtime，终端保持可用。"""
+def test_web_workspace_mode_requires_isolated_client_ua(client, monkeypatch) -> None:
+    """Web 工作台：授权/启动入口在 UA 守门校验失败时拒绝且不触碰 runtime，终端保持可用。"""
+    import agent_bridge.agent_workspace.web_mode as web_mode
+
     service = client.app.state.agent_bridge_service
     calls: list[tuple] = []
 
@@ -355,6 +357,7 @@ def test_web_workspace_mode_is_temporarily_disabled(client) -> None:
 
     service.workspace_runtime = lambda agent, mode="web": FakeRuntime()
     headers = {"X-Agent-Bridge-User": "user1"}
+    client_headers = {**headers, "User-Agent": web_mode.ISOLATED_CLIENT_UA_TOKEN}
 
     for method, path, body in (
         ("post", "/api/v1/agent-workspace/workspace/authorize?agent=dsh&mode=web", {"profile_key": None}),
@@ -367,9 +370,33 @@ def test_web_workspace_mode_is_temporarily_disabled(client) -> None:
             kwargs["json"] = body
         response = getattr(client, method)(path, **kwargs)
         assert response.status_code == 400, response.text
-        assert "Web 工作台已临时禁用" in response.text
-        assert "网页终端" in response.text and "远程浏览器" in response.text
-    assert calls == [], "停用校验必须在查询/启动 runtime 之前结束"
+        assert "专用隔离客户端" in response.text
+        assert "远程浏览器" in response.text and "网页终端" in response.text
+    assert calls == [], "UA 守门必须在查询/启动 runtime 之前结束"
+
+    # 携带合法隔离客户端 UA 放行。
+    authorized = client.post(
+        "/api/v1/agent-workspace/workspace/authorize?agent=dsh&mode=web",
+        headers=client_headers,
+        json={"profile_key": None, "scope": "personal"},
+    )
+    assert authorized.status_code == 200, authorized.text
+    ensured = client.post(
+        "/api/v1/agent-workspace/runtime/ensure?agent=dsh&mode=web",
+        headers=client_headers,
+    )
+    assert ensured.status_code == 200, ensured.text
+    assert calls == [("authorize", "user1", None, "personal"), ("ensure", "user1", "personal")]
+
+    # 显式关闭总开关时，即使隔离客户端 UA 也被拒绝。
+    monkeypatch.setattr(web_mode, "WEB_WORKSPACE_ENABLED", False)
+    disabled = client.post(
+        "/api/v1/agent-workspace/workspace/authorize?agent=dsh&mode=web",
+        headers=client_headers,
+        json={"profile_key": None, "scope": "personal"},
+    )
+    assert disabled.status_code == 400, disabled.text
+    assert "Web 工作台已临时禁用" in disabled.text
 
     terminal = client.post(
         "/api/v1/agent-workspace/workspace/authorize?agent=dsh&mode=terminal",
@@ -377,4 +404,3 @@ def test_web_workspace_mode_is_temporarily_disabled(client) -> None:
         json={"profile_key": None, "scope": "personal"},
     )
     assert terminal.status_code == 200, terminal.text
-    assert calls == [("authorize", "user1", None, "personal")]
