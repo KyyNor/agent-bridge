@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import errno
+import ipaddress
 import hashlib
 import json
 import logging
@@ -37,7 +38,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -202,7 +203,7 @@ BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
 BROWSER_POLICY_STATE_SUBDIR = "policies"
 # 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径、GPU 透传、
 # 分辨率环境或挂载变更时递增，使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
-BROWSER_MANAGED_CONFIG_REVISION = 7
+BROWSER_MANAGED_CONFIG_REVISION = 8
 # 窗口切换：Selkies 2.3.1 自带窗口管理器与桌面壳（selkies-desktop）。以桌面壳模式启动
 # 后在画面顶部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
 # 不提供最小化/关闭按钮；rc.xml 挂载到镜像读取的 XDG 配置路径，保持窗口最大化、
@@ -259,13 +260,89 @@ _USER_ID_PATTERN = re.compile(r"^[^/\\\s]+$")
 _TICKET_QUERY_PATTERN = re.compile(r"(ticket=)[^&\s'\"]+", re.IGNORECASE)
 # Chromium 仅放行指定公钥指纹（SPKI SHA-256 Base64）对应的证书；禁止全局忽略证书错误。
 CHROME_SPKI_FLAG = "--ignore-certificate-errors-spki-list"
+# HTTP 模式下容器内 Chromium 访问的非回环内网/主机地址：显式视为安全上下文，保证
+# crypto.subtle、设备密钥持久化等能力不降级；仅传入单个纯 origin，不含路径或空白。
+CHROME_INSECURE_ORIGIN_FLAG = "--unsafely-treat-insecure-origin-as-secure"
+_CHROME_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_CHROME_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def chromium_launch_args(url: str, *, chrome_spki: str | None = None) -> list[str]:
-    """构造容器内 Chromium 的启动参数（含 chromeless `--app=` 与可选证书 SPKI 放行）。"""
+def chromium_insecure_secure_origin(internal_base: str) -> str | None:
+    """http 内部地址且 hostname 非原生安全上下文时返回需放行的纯 origin。
+
+    从解析后的 hostname 与可选 port 重建 origin，只接受合法 DNS/IPv4 字符集或
+    经 ``ipaddress`` 校验的 IPv6 字面量，天然拒绝逗号（Chromium 多 origin 分隔）、
+    控制字符、空白、shell glob 与特殊字符，避免参数拆分或注入。
+    """
+    base = str(internal_base or "").strip()
+    if not base or base.lower().startswith("https://"):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in base):
+        logger.warning(
+            "远程浏览器内部地址包含控制字符，跳过 Chromium 不安全来源放行参数 base=%s",
+            sanitize_browser_text(base, max_chars=200),
+        )
+        return None
+    try:
+        parts = urlsplit(base)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        logger.warning(
+            "远程浏览器内部地址解析失败，跳过 Chromium 不安全来源放行参数 base=%s 原因=%s",
+            sanitize_browser_text(base, max_chars=200),
+            exc,
+        )
+        return None
+    if parts.scheme.lower() != "http" or not hostname:
+        return None
+    normalized_host = hostname.strip().lower()
+    if normalized_host in _CHROME_LOOPBACK_HOSTS:
+        return None
+    if parts.username is not None or parts.password is not None:
+        logger.warning("远程浏览器内部地址包含凭据，跳过 Chromium 不安全来源放行参数")
+        return None
+    if ":" in normalized_host:
+        try:
+            address = ipaddress.ip_address(normalized_host)
+        except ValueError:
+            logger.warning(
+                "远程浏览器内部地址 IPv6 字面量非法，跳过 Chromium 不安全来源放行参数 base=%s",
+                sanitize_browser_text(base, max_chars=200),
+            )
+            return None
+        if address.version != 6:
+            logger.warning(
+                "远程浏览器内部地址主机名不合法，跳过 Chromium 不安全来源放行参数 base=%s",
+                sanitize_browser_text(base, max_chars=200),
+            )
+            return None
+        netloc = f"[{normalized_host}]"
+    else:
+        if not _CHROME_HOSTNAME_RE.fullmatch(normalized_host):
+            logger.warning(
+                "远程浏览器内部地址包含不安全字符，跳过 Chromium 不安全来源放行参数 base=%s",
+                sanitize_browser_text(base, max_chars=200),
+            )
+            return None
+        netloc = normalized_host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return f"http://{netloc}"
+
+
+def chromium_launch_args(
+    url: str,
+    *,
+    chrome_spki: str | None = None,
+    insecure_origin: str | None = None,
+) -> list[str]:
+    """构造容器内 Chromium 的启动参数（chromeless `--app=` 与可选证书/不安全来源放行）。"""
     args = BROWSER_CHROMIUM_STARTUP_FLAGS.split()
     if chrome_spki:
         args.append(f"{CHROME_SPKI_FLAG}={chrome_spki}")
+    if insecure_origin:
+        args.append(f"{CHROME_INSECURE_ORIGIN_FLAG}={insecure_origin}")
     args.append(f"{BROWSER_CHROMIUM_APP_FLAG}{url}")
     return args
 
@@ -923,6 +1000,7 @@ class DockerCliBrowserRuntime:
         uid: int,
         gid: int,
         chrome_spki: str | None = None,
+        insecure_origin: str | None = None,
     ) -> bool:
         """在容器内以目标 Linux 用户身份用同一 profile/显示环境打开 URL。
 
@@ -935,7 +1013,9 @@ class DockerCliBrowserRuntime:
         只记录已脱敏日志并返回 ``False``，但 detached 进程实际导航是否成功由调用方
         通过新票据消费确认，不能仅凭此返回值判断。
         """
-        extra_args = chromium_launch_args(url, chrome_spki=chrome_spki)
+        extra_args = chromium_launch_args(
+            url, chrome_spki=chrome_spki, insecure_origin=insecure_origin
+        )
         args = [
             "exec", "-d",
             "-u", f"{uid}:{gid}",
@@ -1744,11 +1824,13 @@ class BrowserContainerService:
             internal_base = self._internal_base_url(config)
             gpu_plan = self._gpu_plan(config)
         chrome_spki = self._chrome_cert_spki(internal_base)
+        insecure_origin = chromium_insecure_secure_origin(internal_base)
         resolution = self._configs.browser_resolution_for_user(normalized_user)
         config_digest = self._config_digest(
             config,
             internal_base,
             chrome_spki,
+            insecure_origin=insecure_origin,
             download_dir=download_dir,
             gpu_plan=gpu_plan,
             resolution=resolution,
@@ -1820,6 +1902,7 @@ class BrowserContainerService:
                         identity=identity,
                         internal_base=internal_base,
                         chrome_spki=chrome_spki,
+                        insecure_origin=insecure_origin,
                     )
                     if switched is not None:
                         return self._session_payload(switched)
@@ -1859,6 +1942,7 @@ class BrowserContainerService:
                         internal_base=internal_base,
                         config_digest=config_digest,
                         chrome_spki=chrome_spki,
+                        insecure_origin=insecure_origin,
                         gpu_plan=gpu_plan,
                         resolution=resolution,
                         runtime_location=location,
@@ -2166,6 +2250,7 @@ class BrowserContainerService:
         internal_base: str,
         chrome_spki: str | None = None,
         *,
+        insecure_origin: str | None = None,
         download_dir: Path,
         gpu_plan: dict[str, Any] | None = None,
         resolution: str | None = None,
@@ -2204,6 +2289,8 @@ class BrowserContainerService:
             "cpus": cpus,
             "internal_base_url": internal_base,
             "cert_spki_sha256": chrome_spki,
+            "chrome_insecure_origin": insecure_origin,
+            "stream_env": dict(BROWSER_STREAM_ENV),
             "managed_config_revision": BROWSER_MANAGED_CONFIG_REVISION,
             "download_dir": str(download_dir),
             "download_policy": browser_download_policy(download_dir),
@@ -2310,6 +2397,7 @@ class BrowserContainerService:
         identity,
         internal_base: str,
         chrome_spki: str | None = None,
+        insecure_origin: str | None = None,
     ) -> dict[str, Any] | None:
         """复用存量容器，把容器内 Chromium 导航到新目标的一次性引导 URL。"""
         ref = str(state.get("container_id") or state.get("container_name") or "")
@@ -2334,6 +2422,7 @@ class BrowserContainerService:
                     uid=identity.uid,
                     gid=identity.gid,
                     chrome_spki=chrome_spki,
+                    insecure_origin=insecure_origin,
                 )
             )
         except Exception as exc:
@@ -2401,6 +2490,7 @@ class BrowserContainerService:
         internal_base: str,
         config_digest: str,
         chrome_spki: str | None = None,
+        insecure_origin: str | None = None,
         gpu_plan: dict[str, Any] | None = None,
         resolution: str = DEFAULT_BROWSER_RESOLUTION,
         runtime_location: str = "local",
@@ -2588,6 +2678,7 @@ class BrowserContainerService:
                     user_id=user_id,
                     config=effective_config,
                     chrome_spki=chrome_spki,
+                    insecure_origin=insecure_origin,
                     gpu_plan=attempt_plan,
                     resolution=resolution,
                     runtime_location="remote" if is_remote else "local",
@@ -2780,6 +2871,7 @@ class BrowserContainerService:
         user_id: str,
         config: dict[str, Any],
         chrome_spki: str | None = None,
+        insecure_origin: str | None = None,
         gpu_plan: dict[str, Any] | None = None,
         resolution: str = DEFAULT_BROWSER_RESOLUTION,
         runtime_location: str = "local",
@@ -2801,7 +2893,11 @@ class BrowserContainerService:
         # LinuxServer Chromium 的 autostart 以未加引号的 ``wrapped-chromium ${CHROME_CLI}``
         # 展开多个参数，且 wrapper 自带 ``--user-data-dir``；以 ``--app=<URL>`` 打开
         # 无地址栏/标签栏的 chromeless 应用窗口。
-        chrome_cli = " ".join(chromium_launch_args(bootstrap_url, chrome_spki=chrome_spki))
+        chrome_cli = " ".join(
+            chromium_launch_args(
+                bootstrap_url, chrome_spki=chrome_spki, insecure_origin=insecure_origin
+            )
+        )
         resolved_wm_rc = wm_rc_path if wm_rc_path is not None else self._write_wm_rc_file()
         home_source = home_mount_source if home_mount_source is not None else identity.home
         resolved_publish_port = port if publish_port is None else publish_port

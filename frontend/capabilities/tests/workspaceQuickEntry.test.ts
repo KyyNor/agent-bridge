@@ -15,7 +15,6 @@ import {
   workspaceLiveQuery,
   type WorkspaceTabOpener,
 } from '../src/lib/workspaceQuickEntry.ts'
-import { REMOTE_BROWSER_INSECURE_CONTEXT_REASON } from '../src/lib/workspaceBrowser.ts'
 
 const SELECTION_KEY = 'agent-bridge:dsh-workspace:selection'
 const LEGACY_KEY = 'agent-bridge:dsh-workspace:profile'
@@ -226,12 +225,12 @@ test('同一标签页写入记忆会通知订阅者，取消订阅后不再通�
 
 test('默认界面优先远程浏览器，远程浏览器不可用时回退网页终端', () => {
   assert.equal(defaultWorkspaceMode(null), 'browser')
-  assert.equal(defaultWorkspaceMode(REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
-  // 无 window（Node/SSR）时无法判定为非安全上下文，默认远程浏览器。
+  assert.equal(defaultWorkspaceMode('远程浏览器不可用'), 'terminal')
+  // 无 window（Node/SSR）时默认远程浏览器。
   assert.equal(defaultWorkspaceMode(), 'browser')
 })
 
-test('默认界面按浏览器安全上下文选择远程浏览器或网页终端', () => {
+test('默认界面不再按安全上下文回退：HTTP 非本机地址仍默认远程浏览器', () => {
   const secure = installWindowStub()
   try {
     assert.equal(defaultWorkspaceMode(), 'browser')
@@ -244,19 +243,9 @@ test('默认界面按浏览器安全上下文选择远程浏览器或网页终�
     hostname: '10.0.0.222',
   })
   try {
-    assert.equal(defaultWorkspaceMode(), 'terminal')
-  } finally {
-    insecure.restore()
-  }
-  const localhost = installWindowStub({}, {
-    isSecureContext: false,
-    protocol: 'http:',
-    hostname: 'localhost',
-  })
-  try {
     assert.equal(defaultWorkspaceMode(), 'browser')
   } finally {
-    localhost.restore()
+    insecure.restore()
   }
 })
 
@@ -291,17 +280,17 @@ test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent �
       agent,
     )
   }
-  // 非安全上下文与后端不可用一致：DSH/Pi 回退终端；不支持终端的 Agent 仍不可用。
+  // 显式不可用原因与后端不可用一致：DSH/Pi 回退终端；不支持终端的 Agent 仍不可用。
   assert.equal(
-    defaultWorkspaceModeForAgent('dsh', descriptor('dsh'), { browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON }),
+    defaultWorkspaceModeForAgent('dsh', descriptor('dsh'), { browserSecurityReason: '远程浏览器不可用' }),
     'terminal',
   )
   assert.equal(
-    defaultWorkspaceModeForAgent('pi', descriptor('pi'), { browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON }),
+    defaultWorkspaceModeForAgent('pi', descriptor('pi'), { browserSecurityReason: '远程浏览器不可用' }),
     'terminal',
   )
   assert.equal(
-    defaultWorkspaceModeForAgent('dshbot', descriptor('dshbot'), { browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON }),
+    defaultWorkspaceModeForAgent('dshbot', descriptor('dshbot'), { browserSecurityReason: '远程浏览器不可用' }),
     'terminal',
   )
   // 目录缺失或 supports_browser=false 时保守不选远程浏览器。

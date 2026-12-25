@@ -15,35 +15,22 @@ export type WorkspaceMode = 'web' | 'terminal' | 'browser'
 /** 选择页界面模式按钮的展示顺序：远程浏览器第一，网页终端第二，Web 工作台最后。 */
 export const WORKSPACE_MODE_ORDER: readonly WorkspaceMode[] = ['browser', 'terminal', 'web']
 
-/** 远程浏览器依赖 Selkies 视频流，要求浏览器处于安全上下文（HTTPS 或 localhost）。 */
-export const REMOTE_BROWSER_INSECURE_CONTEXT_REASON =
-  '远程浏览器通过 Selkies 视频流传输，需要 HTTPS 或 localhost 访问 Agent Bridge；当前为普通 HTTP 地址，请改用 HTTPS 地址打开。'
-const LOCAL_SECURE_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+/** 远程浏览器已支持纯 HTTP：代理层会改写 Selkies 预检脚本回落到 jpeg 编码器，
+ *  容器内 Chromium 也显式放行内部访问 origin，因此客户端不再要求安全上下文。
+ *  保留 helper 形状供入口与直达页统一判定（当前恒返回 null）。 */
 export interface RemoteBrowserContext {
   isSecureContext: boolean
   protocol: string
   hostname: string
 }
-export function remoteBrowserSecurityReason(context: RemoteBrowserContext): string | null {
-  if (context.isSecureContext) return null
-  if (context.protocol === 'https:') return null
-  if (LOCAL_SECURE_HOSTNAMES.has(context.hostname.toLowerCase())) return null
-  return REMOTE_BROWSER_INSECURE_CONTEXT_REASON
+export function remoteBrowserSecurityReason(_context: RemoteBrowserContext): string | null {
+  return null
 }
 export function currentRemoteBrowserUnavailableReason(): string | null {
-  if (typeof window === 'undefined') return null
-  const location = window.location
-  const secure = typeof window.isSecureContext === 'boolean'
-    ? window.isSecureContext
-    : location?.protocol === 'https:'
-  return remoteBrowserSecurityReason({
-    isSecureContext: secure,
-    protocol: location?.protocol || '',
-    hostname: location?.hostname || '',
-  })
+  return null
 }
 
-/** 默认界面：远程浏览器可用时优先，安全上下文不可用时回退网页终端。
+/** 默认界面：远程浏览器可用时优先，显式不可用原因下回退网页终端。
  *  Web 工作台禁用不参与默认选择；`reason` 允许调用方复用已计算好的不可用原因。 */
 export function defaultWorkspaceMode(
   browserUnavailableReason: string | null = currentRemoteBrowserUnavailableReason(),

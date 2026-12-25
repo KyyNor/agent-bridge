@@ -49,6 +49,7 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS,
     BROWSER_WM_RC_FILENAME,
     BROWSER_WM_RC_MOUNTS,
+    CHROME_INSECURE_ORIGIN_FLAG,
     CHROME_SPKI_FLAG,
     PODMAN_STOP_GRACE_SECONDS,
     BrowserBootstrapTicketRegistry,
@@ -60,8 +61,14 @@ from agent_bridge.agent_workspace.browser_service import (
     browser_download_policy,
     browser_wm_rc_xml,
     certificate_spki_sha256_base64,
+    chromium_insecure_secure_origin,
+    chromium_launch_args,
     prepare_browser_download_dir,
     sanitize_browser_text,
+)
+from agent_bridge.api.workspace_browser_proxy import (
+    SELKIES_CORE_JS_PATH,
+    patch_selkies_core_js,
 )
 from agent_bridge.core.logging import redact_ticket_query
 from agent_bridge.core.domain import BackendUnavailable, ValidationError
@@ -192,6 +199,7 @@ class FakeDocker:
         uid: int,
         gid: int,
         chrome_spki: str | None = None,
+        insecure_origin: str | None = None,
     ) -> bool:
         if self.block_open_url:
             self.open_url_started.set()
@@ -203,6 +211,7 @@ class FakeDocker:
                 "uid": uid,
                 "gid": gid,
                 "chrome_spki": chrome_spki,
+                "insecure_origin": insecure_origin,
             })
             result = self.open_url_result
         if result and self.consume_open_url_ticket:
@@ -1809,22 +1818,23 @@ def test_browser_api_accepts_orca_and_bootstraps_orca_workspace(browser_app) -> 
         assert shared.json()["target_path"] == "/agent-workspace-orca-shared/"
 
 
-def test_browser_api_rejects_insecure_external_http_and_allows_local_or_proxy_https(browser_app) -> None:
+def test_browser_api_accepts_non_loopback_http_local_and_proxy_https(browser_app) -> None:
+    """HTTP 非回环地址也能创建会话（Selkies 预检由代理改写回落 jpeg），不再要求安全上下文。"""
     app, _service, docker, _home = browser_app
     headers = {"X-Agent-Bridge-User": "user1"}
     with TestClient(app, base_url="http://10.0.0.222:18080") as client:
-        rejected = client.post(
+        created = client.post(
             "/api/v1/agent-workspace/browser/session",
             headers=headers,
-            json={"agent": "orca", "scope": "personal"},
+            json={"agent": "orca", "scope": "personal", "profile_key": None},
         )
-        assert rejected.status_code == 400, rejected.text
-        assert "HTTPS" in rejected.json()["detail"]
-        assert docker.runs == []
+        assert created.status_code == 200, created.text
+        assert created.json()["browser_url"] == f"{BROWSER_PROXY_PREFIX}/"
+        assert len(docker.runs) == 1
         proxied = client.post(
             "/api/v1/agent-workspace/browser/session",
             headers={**headers, "X-Forwarded-Proto": "https"},
-            json={"agent": "orca", "scope": "personal"},
+            json={"agent": "orca", "scope": "personal", "profile_key": None},
         )
         assert proxied.status_code == 200, proxied.text
     with TestClient(app, base_url="http://127.0.0.1:18080") as client:
@@ -1841,19 +1851,6 @@ def test_browser_api_rejects_insecure_external_http_and_allows_local_or_proxy_ht
             json={"agent": "pi", "scope": "personal"},
         )
         assert secure.status_code == 200, secure.text
-
-
-def test_secure_context_helper_cases() -> None:
-    from agent_bridge.api.routes.workspace_browser import browser_request_secure_context_ok
-
-    assert browser_request_secure_context_ok("https", "10.0.0.222:18443")
-    assert browser_request_secure_context_ok("wss", "10.0.0.222:18443")
-    assert browser_request_secure_context_ok("http", "localhost:18080")
-    assert browser_request_secure_context_ok("http", "127.0.0.1:18080")
-    assert browser_request_secure_context_ok("http", "[::1]:18080")
-    assert browser_request_secure_context_ok("http", "10.0.0.222:18080", "https")
-    assert not browser_request_secure_context_ok("http", "10.0.0.222:18080")
-    assert not browser_request_secure_context_ok("http", "10.0.0.222:18080", "http")
 
 
 def test_browser_proxy_accepts_https_origin_behind_tls_reverse_proxy(browser_app) -> None:
@@ -3895,6 +3892,7 @@ class FakeSSHTransport:
         self.busy_ports: set[int] = set()
         self.run_error: str | None = None
         self.script_reject = False
+        self.ticket_consumer = None
 
     def run_remote(self, command: str, *, input_text=None, timeout=None) -> RemoteCommandResult:
         self.commands.append({"command": command, "input": input_text, "timeout": timeout})
@@ -3986,6 +3984,12 @@ class FakeSSHTransport:
             return RemoteCommandResult(0, "ready\n", "")
         if args[:1] == ["exec"]:
             self.exec_calls.append(args)
+            if self.ticket_consumer is not None:
+                for token in args:
+                    if token.startswith("--app=") and "ticket=" in token:
+                        ticket = parse_qs(urlsplit(token[len("--app="):]).query).get("ticket", [None])[0]
+                        if ticket:
+                            self.ticket_consumer(ticket)
             return RemoteCommandResult(0, "", "")
         return RemoteCommandResult(0, "", "")
 
@@ -4685,6 +4689,33 @@ def test_remote_digest_tracks_runtime_remote_config_and_resolution(
         remote_config=remote_config,
     )
     assert base != local
+    # 远程模式同样是 http 内部地址：chrome_insecure_origin 进入 digest。
+    assert base != service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        insecure_origin="http://10.0.0.1:8765",
+        download_dir=download,
+        runtime_location="remote",
+        remote_config=remote_config,
+    )
+    assert service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        insecure_origin="http://10.0.0.1:8765",
+        download_dir=download,
+        runtime_location="remote",
+        remote_config=remote_config,
+    ) != service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        insecure_origin=None,
+        download_dir=download,
+        runtime_location="remote",
+        remote_config=remote_config,
+    )
     assert base != service.browser._config_digest(
         config,
         REMOTE_INTERNAL_BASE,
@@ -5304,3 +5335,429 @@ def test_remote_managed_file_scripts_reject_symlinks_and_recheck_ancestors(tmp_p
     assert not subdir.exists()
     assert runtime.remove_managed_path(str(target), root=str(root)) is True
     assert not target.exists()
+
+
+# 固定镜像 lscr.io/linuxserver/chromium:version-4e17f678 中
+# /usr/share/selkies/web/selkies-core.js 的预检函数原文（commit 当时实测提取）。
+_REAL_SELKIES_PREFLIGHT_SNIPPET = (
+    "function yu(){return Pc(),window.isSecureContext?"
+    "(window.VideoDecoder===void 0?"
+    "(console.warn(`VideoDecoder API unavailable: the stream is pinned to the jpeg encoder.`),"
+    "bu()):console.log(`Pre-flight checks passed: Secure context and VideoDecoder API are available.`),!0)"
+    ":(console.error(`FATAL: Not in a secure context. WebCodecs require HTTPS.`),"
+    "J&&(J.textContent=`Error: This application requires a secure connection (HTTPS). Please check the URL.`,"
+    "J.classList.remove(`hidden`)),Ga&&Ga.classList.add(`hidden`),!1)}"
+    "function bu(){H=`jpeg`,fo(`jpeg`,`no WebCodecs VideoDecoder`)}"
+)
+
+
+def test_patch_selkies_core_js_rewrites_only_insecure_branch() -> None:
+    patched = patch_selkies_core_js(_REAL_SELKIES_PREFLIGHT_SNIPPET)
+    assert patched is not None
+    # 安全上下文分支（WebCodecs 可用 / VideoDecoder 缺失）保持原样。
+    assert "VideoDecoder===void 0?(console.warn(`VideoDecoder API unavailable" in patched
+    assert "console.log(`Pre-flight checks passed: Secure context and VideoDecoder API are available.`),!0" in patched
+    assert "function bu(){H=`jpeg`,fo(`jpeg`,`no WebCodecs VideoDecoder`)}" in patched
+    # 不安全上下文分支不再报错中止，改为告警并调用捕获到的 jpeg 回落函数成功返回。
+    assert "FATAL: Not in a secure context" not in patched
+    assert (
+        "console.warn(`Selkies: insecure context; falling back to jpeg encoder.`),bu(),!0"
+    ) in patched
+    assert patched.startswith("function yu(){return Pc(),window.isSecureContext?(")
+
+    # 回落函数名从预检表达式的字面量锚点捕获，不写死压缩变量名。
+    renamed = _REAL_SELKIES_PREFLIGHT_SNIPPET.replace("bu", "q7")
+    renamed_patched = patch_selkies_core_js(renamed)
+    assert renamed_patched is not None
+    assert (
+        "console.warn(`Selkies: insecure context; falling back to jpeg encoder.`),q7(),!0"
+    ) in renamed_patched
+    assert "function q7(){H=`jpeg`" in renamed_patched
+
+    # 上游改版/结构不匹配（含多次命中）必须返回 None，由调用方原样透传。
+    assert patch_selkies_core_js("console.log('selkies');") is None
+    assert patch_selkies_core_js(_REAL_SELKIES_PREFLIGHT_SNIPPET * 2) is None
+    broken = _REAL_SELKIES_PREFLIGHT_SNIPPET.replace(
+        "FATAL: Not in a secure context. WebCodecs require HTTPS.", "new message"
+    )
+    assert patch_selkies_core_js(broken) is None
+
+
+def test_browser_proxy_patches_selkies_core_js_over_http_and_passes_through_https(
+    browser_app, caplog
+) -> None:
+    app, service, _docker, _home = browser_app
+    headers = {"X-Agent-Bridge-User": "user1"}
+    with TestClient(app, base_url="http://10.0.0.222:18080") as client:
+        created = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "dsh", "scope": "personal", "profile_key": None},
+        )
+        assert created.status_code == 200, created.text
+        state = service.browser._read_state("user1")
+        port = state["port"]
+        expected_authorization = _basic_auth_header(state["selkies_password"])
+        upstream_url = f"http://127.0.0.1:{port}{SELKIES_CORE_JS_PATH}"
+        with respx.mock(assert_all_called=False) as mock:
+            upstream = mock.get(upstream_url).mock(
+                return_value=httpx.Response(
+                    200,
+                    text=_REAL_SELKIES_PREFLIGHT_SNIPPET,
+                    headers={
+                        "content-type": "application/javascript",
+                        "etag": '"selkies-v1"',
+                        "cache-control": "max-age=3600",
+                    },
+                )
+            )
+            response = client.get(
+                SELKIES_CORE_JS_PATH,
+                headers={
+                    **headers,
+                    "Origin": "http://10.0.0.222:18080",
+                    "If-None-Match": '"old-etag"',
+                    "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT",
+                },
+            )
+            assert response.status_code == 200
+            assert "falling back to jpeg encoder" in response.text
+            assert "FATAL: Not in a secure context" not in response.text
+            assert response.headers.get("etag") is None
+            assert response.headers["cache-control"] == "no-cache"
+            assert int(response.headers["content-length"]) == len(response.content)
+            sent = upstream.calls.last.request
+            assert sent.headers.get("if-none-match") is None
+            assert sent.headers.get("if-modified-since") is None
+            assert sent.headers.get("accept-encoding") == "identity"
+            assert sent.headers.get("authorization") == expected_authorization
+            assert "cookie" not in sent.headers
+
+        # 正则未命中（上游改版）：告警并原样返回，不损坏 JS。
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(upstream_url).mock(
+                return_value=httpx.Response(
+                    200,
+                    text="console.log('future-selkies');",
+                    headers={"content-type": "application/javascript"},
+                )
+            )
+            with caplog.at_level(
+                logging.WARNING, logger="agent_bridge.api.workspace_browser_proxy"
+            ):
+                passthrough = client.get(
+                    SELKIES_CORE_JS_PATH,
+                    headers={**headers, "Origin": "http://10.0.0.222:18080"},
+                )
+            assert passthrough.status_code == 200
+            assert passthrough.text == "console.log('future-selkies');"
+            assert any("未匹配安全上下文预检结构" in r.getMessage() for r in caplog.records)
+
+    # HTTPS 模式（含 HTTPS 反代后 scope.scheme=https）原样透传，不触发改写。
+    with TestClient(app, base_url="https://testserver") as client:
+        created = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "dsh", "scope": "personal", "profile_key": None},
+        )
+        assert created.status_code == 200, created.text
+        state = service.browser._read_state("user1")
+        upstream_url = f"http://127.0.0.1:{state['port']}{SELKIES_CORE_JS_PATH}"
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(upstream_url).mock(
+                return_value=httpx.Response(
+                    200,
+                    text=_REAL_SELKIES_PREFLIGHT_SNIPPET,
+                    headers={
+                        "content-type": "application/javascript",
+                        "etag": '"selkies-v1"',
+                    },
+                )
+            )
+            response = client.get(
+                SELKIES_CORE_JS_PATH,
+                headers={**headers, "Origin": "https://testserver"},
+            )
+            assert response.status_code == 200
+            assert response.text == _REAL_SELKIES_PREFLIGHT_SNIPPET
+            assert response.headers.get("etag") == '"selkies-v1"'
+
+
+def test_browser_proxy_selkies_core_js_error_and_passthrough_branches(
+    browser_app, caplog
+) -> None:
+    app, service, _docker, _home = browser_app
+    headers = {"X-Agent-Bridge-User": "user1"}
+    with TestClient(app, base_url="http://10.0.0.222:18080") as client:
+        created = client.post(
+            "/api/v1/agent-workspace/browser/session",
+            headers=headers,
+            json={"agent": "dsh", "scope": "personal", "profile_key": None},
+        )
+        assert created.status_code == 200, created.text
+        state = service.browser._read_state("user1")
+        upstream_url = f"http://127.0.0.1:{state['port']}{SELKIES_CORE_JS_PATH}"
+        request_headers = {**headers, "Origin": "http://10.0.0.222:18080"}
+
+        # 非 200（例如上游缺失/错误）：不改写响应体，仍去缓存校验并重算长度。
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(upstream_url).mock(
+                return_value=httpx.Response(
+                    404,
+                    text="not found",
+                    headers={"content-type": "text/plain", "etag": '"missing"'},
+                )
+            )
+            not_found = client.get(SELKIES_CORE_JS_PATH, headers=request_headers)
+            assert not_found.status_code == 404
+            assert not_found.text == "not found"
+            assert not_found.headers.get("etag") is None
+            assert not_found.headers["cache-control"] == "no-cache"
+            assert int(not_found.headers["content-length"]) == len(b"not found")
+
+        # 非 UTF-8 响应体：记录 warning 并原样返回原始字节，不损坏内容。
+        with respx.mock(assert_all_called=False) as mock:
+            raw = b"\xff\xfeconsole.log('non-utf8')"
+            mock.get(upstream_url).mock(
+                return_value=httpx.Response(
+                    200,
+                    content=raw,
+                    headers={
+                        "content-type": "application/javascript",
+                        "etag": '"raw"',
+                    },
+                )
+            )
+            with caplog.at_level(
+                logging.WARNING, logger="agent_bridge.api.workspace_browser_proxy"
+            ):
+                passthrough = client.get(SELKIES_CORE_JS_PATH, headers=request_headers)
+            assert passthrough.status_code == 200
+            assert passthrough.content == raw
+            assert passthrough.headers.get("etag") is None
+            assert passthrough.headers["cache-control"] == "no-cache"
+            assert any("不是 UTF-8" in r.getMessage() for r in caplog.records)
+
+        # 上游连接异常：返回明确 502，不抛未处理异常。
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(upstream_url).mock(side_effect=httpx.ConnectError("boom"))
+            failed = client.get(SELKIES_CORE_JS_PATH, headers=request_headers)
+            assert failed.status_code == 502
+            assert "remote browser proxy failed" in failed.text
+
+
+def test_chromium_insecure_origin_and_launch_args(caplog) -> None:
+    assert (
+        chromium_insecure_secure_origin("http://host.docker.internal:8765")
+        == "http://host.docker.internal:8765"
+    )
+    assert (
+        chromium_insecure_secure_origin("http://10.0.0.222:8765/agent-browser/")
+        == "http://10.0.0.222:8765"
+    )
+    # 合法非回环 IPv6 字面量按纯 origin 重建（保留 [ipv6] 结构）。
+    assert (
+        chromium_insecure_secure_origin("http://[2001:db8::1]:8765/agent-browser/")
+        == "http://[2001:db8::1]:8765"
+    )
+    # 原生安全上下文（回环/HTTPS）不追加；空白/凭据/非法 IPv6/逗号/控制字符/
+    # shell 特殊字符地址一律拒绝，防止参数拆分、多 origin 注入或崩溃。
+    for value in (
+        "http://localhost:8765",
+        "http://127.0.0.1:8765",
+        "http://[::1]:8765",
+        "https://host.docker.internal:8765",
+        "",
+        "http://bad host:8765",
+        "http://user:pass@host.docker.internal:8765",
+        "http://[::gg]:8765",
+        "http://[2001:db8::1:8765",
+        "http://host,other:8765",
+        "http://host*:8765",
+        "http://host;rm:8765",
+        "http://host\x00:8765",
+        "http://host\n:8765",
+    ):
+        assert chromium_insecure_secure_origin(value) is None, value
+    assert any(
+        "跳过 Chromium 不安全来源放行参数" in r.getMessage() for r in caplog.records
+    )
+    args = chromium_launch_args(
+        "http://host.docker.internal:8765/agent-browser/bootstrap?ticket=t",
+        insecure_origin="http://host.docker.internal:8765",
+    )
+    assert args[-1] == (
+        BROWSER_CHROMIUM_APP_FLAG
+        + "http://host.docker.internal:8765/agent-browser/bootstrap?ticket=t"
+    )
+    assert f"{CHROME_INSECURE_ORIGIN_FLAG}=http://host.docker.internal:8765" in args
+    assert not any(token.startswith(CHROME_SPKI_FLAG) for token in args)
+    https_args = chromium_launch_args(
+        "https://host.docker.internal:8765/agent-browser/bootstrap?ticket=t",
+        chrome_spki="spki-value",
+    )
+    assert f"{CHROME_SPKI_FLAG}=spki-value" in https_args
+    assert not any(token.startswith(CHROME_INSECURE_ORIGIN_FLAG) for token in https_args)
+
+
+def test_http_mode_chrome_cli_and_target_switch_use_insecure_origin_flag(
+    service, linux_home
+) -> None:
+    _configure(service, home=linux_home)
+    docker = _install_fakes(service, home=linux_home)
+    session = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+        runtime_started_at="2026-12-22T00:00:00+00:00",
+    )
+    assert session["status"] == "running"
+    args = docker.runs[0]["args"]
+    assert _env_value(args, "SELKIES_AUDIO_ENABLED") in {"false", "false|locked"}
+    chrome_cli = _env_value(args, "CHROME_CLI")
+    parts = chrome_cli.split(" ")
+    assert f"{CHROME_INSECURE_ORIGIN_FLAG}=http://host.docker.internal:8765" in parts
+    assert not any(token.startswith(CHROME_SPKI_FLAG) for token in parts)
+    # 切换目标复用容器时 open_url 同样携带该参数。
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="pi",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-pi/",
+        runtime_started_at="2026-12-22T00:00:00+00:00",
+    )
+    assert docker.open_url_calls
+    assert docker.open_url_calls[-1]["insecure_origin"] == "http://host.docker.internal:8765"
+    assert docker.open_url_calls[-1]["chrome_spki"] is None
+
+
+def test_http_mode_loopback_internal_base_does_not_add_insecure_origin_flag(
+    service, linux_home
+) -> None:
+    _configure(service, home=linux_home)
+    for value in ("http://127.0.0.1:8765", "http://localhost:8765"):
+        service.dsh_configs.save_runtime_config(
+            "root",
+            web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
+            idle_timeout_minutes=120,
+            base_url="http://model.internal/v1",
+            available_models=["gpt-x"],
+            browser_internal_base_url=value,
+        )
+        docker = _install_fakes(service, home=linux_home)
+        service.browser.ensure_session(
+            "user1",
+            user_name="用户一",
+            agent="dsh",
+            scope="personal",
+            profile_key=None,
+            target_path="/agent-workspace/",
+        )
+        chrome_cli = _env_value(docker.runs[-1]["args"], "CHROME_CLI")
+        assert CHROME_INSECURE_ORIGIN_FLAG not in chrome_cli, value
+
+
+def test_config_digest_tracks_browser_stream_env_and_insecure_origin(
+    service, linux_home, monkeypatch
+) -> None:
+    from agent_bridge.agent_workspace import browser_service as browser_module
+
+    _configure(service, home=linux_home)
+    config = service.browser._config()
+    download = browser_download_dir(linux_home, "user1")
+    base = service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        insecure_origin="http://host.docker.internal:8765",
+        download_dir=download,
+    )
+    # 切换 http/https 或修改 internal_base_url 导致不安全来源放行参数变化 → digest 变化。
+    assert base != service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        insecure_origin=None,
+        download_dir=download,
+    )
+    assert base != service.browser._config_digest(
+        config,
+        "http://10.0.0.222:8765",
+        None,
+        insecure_origin="http://10.0.0.222:8765",
+        download_dir=download,
+    )
+    # 音频等流参数纳入 digest，升级后旧容器自动重建一次。
+    monkeypatch.setattr(
+        browser_module,
+        "BROWSER_STREAM_ENV",
+        tuple(
+            (name, "true|locked" if name == "SELKIES_AUDIO_ENABLED" else value)
+            for name, value in browser_module.BROWSER_STREAM_ENV
+        ),
+    )
+    changed = service.browser._config_digest(
+        config,
+        "http://host.docker.internal:8765",
+        None,
+        insecure_origin="http://host.docker.internal:8765",
+        download_dir=download,
+    )
+    assert changed != base
+
+
+def test_remote_target_switch_reuses_container_and_passes_insecure_origin(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    transport.ticket_consumer = service.browser.consume_bootstrap_ticket
+
+    started_at = "2026-12-22T00:00:00+00:00"
+    first = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+        runtime_started_at=started_at,
+    )
+    assert first["status"] == "running"
+    assert len(transport.runs) == 1
+    container_id = transport.runs[0]["container_id"]
+    initial_cli = _env_value(transport.runs[0]["args"], "CHROME_CLI")
+    assert f"{CHROME_INSECURE_ORIGIN_FLAG}=http://10.0.0.1:8765" in initial_cli.split(" ")
+    assert not any(
+        token.startswith(CHROME_SPKI_FLAG) for token in initial_cli.split(" ")
+    )
+
+    # 远程模式仅切换工作台目标：复用容器并经由 SSH exec 携带同一不安全来源参数。
+    second = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="pi",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace-pi/",
+        runtime_started_at=started_at,
+    )
+    assert second["status"] == "running"
+    assert len(transport.runs) == 1, "目标切换不应销毁重建远程容器"
+    assert container_id in transport.containers
+    assert transport.containers[container_id]["running"] is True
+    assert service.browser._read_state("user1")["target_path"] == "/agent-workspace-pi/"
+    assert transport.exec_calls
+    exec_args = transport.exec_calls[-1]
+    assert f"{CHROME_INSECURE_ORIGIN_FLAG}=http://10.0.0.1:8765" in exec_args
+    assert not any(token.startswith(CHROME_SPKI_FLAG) for token in exec_args)
+    assert any(
+        token.startswith(BROWSER_CHROMIUM_APP_FLAG + "http://10.0.0.1:8765")
+        for token in exec_args
+    )

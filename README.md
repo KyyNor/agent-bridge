@@ -152,9 +152,9 @@ Orca 个人：/agent-workspace-orca/    Orca 小组：/agent-workspace-orca-shar
 
 进入「Agent 工作台」后，先选择 Coding Agent 和界面，再选择工作空间范围与能力平面。
 界面按钮依次为「远程浏览器」「网页终端」「Web 工作台」，进入页面默认选中远程浏览器
-（需处于 HTTPS 或 localhost 安全上下文且后端报告远程浏览器可用）；远程浏览器不可用时
+（后端报告远程浏览器可用即可，纯 HTTP 非回环地址同样支持）；远程浏览器不可用时
 回退网页终端，终端不可用的 Agent 再保留现有降级。若远程浏览器与网页终端均不可用
-（例如非安全上下文下的 DSH Bots/Orca），「进入」按钮禁用并显示无可用界面原因。
+（例如远程浏览器运行或镜像不可用时的 DSH Bots/Orca），「进入」按钮禁用并显示无可用界面原因。
 Web 工作台禁用不参与默认选择。侧栏快捷入口与不带 `mode` 的 `/workspace/live`
 也会读取 `/agents` 的远程浏览器可用性后决定默认/回退界面，不会在远程浏览器不可用时
 直接进入报错页；回退网页终端时自动把范围收敛为个人并同步 URL（终端仅支持个人范围），
@@ -385,8 +385,9 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   与 WebSocket 握手注入 `Authorization`，直连容器端口无凭据返回 401。
 - 容器内默认使用中文语言环境：启动参数注入 `LANG=zh_CN.UTF-8`、`LC_ALL=zh_CN.UTF-8`、
   `LANGUAGE=zh_CN:zh`，并通过 `CHROME_CLI` 向 Chromium 传 `--lang=zh-CN` 与
-  `--accept-lang=zh-CN,zh`（位于 crash restore 抑制参数之后、https 模式 SPKI 参数与
-  `--app=<引导 URL>` 之前，引导 URL 始终作为最后的 `--app=` 参数）。固定镜像的 LinuxServer 入口在检测到 `LC_ALL` 时会派生
+  `--accept-lang=zh-CN,zh`（位于 crash restore 抑制参数之后、https 模式 SPKI 参数或
+  http 模式不安全来源放行参数与 `--app=<引导 URL>` 之前，引导 URL 始终作为最后的
+  `--app=` 参数）。固定镜像的 LinuxServer 入口在检测到 `LC_ALL` 时会派生
   `LANG`/`LANGUAGE`，若系统缺少对应 locale 则用 `localedef` 生成；镜像已预装 Noto Sans CJK
   中文字体与 Chromium `zh-CN` 语言包，中文界面与页面字体可正常显示。该设置只影响远程浏览器
   容器，不改变宿主机、工作台后端或网页终端；目前不提供管理界面配置项，如需更换默认语言，
@@ -410,8 +411,8 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   误传宽高的配置实测均锁定 1600×900 并忽略 resize）。分辨率偏好纳入容器 `config_digest`，
   容器运行期间不热改：保存后显示“下次启动生效（将重建浏览器容器）”，再次进入远程浏览器时
   若已有容器与当前偏好不一致会停止旧容器并重建，已挂载的 home 与 `/config` 数据保留；
-  受管配置版本已递增一次（`BROWSER_MANAGED_CONFIG_REVISION=7`），升级后已有「自适应」
-  容器会在下次进入时重建以去掉残留的宽高参数；首次使用默认仍为固定 1600×900。同时关闭音频、麦克风、摄像头与
+  受管配置版本已递增一次（`BROWSER_MANAGED_CONFIG_REVISION=8`），升级后已有容器会在下次
+  进入时重建以应用受管流参数与不安全来源放行规则；首次使用默认仍为固定 1600×900。同时关闭音频、麦克风、摄像头与
   游戏手柄：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
   `NO_WEBCAM=true`、`SELKIES_WEBCAM_ENABLED=false|locked`、`NO_GAMEPAD=true`、
   `SELKIES_GAMEPAD_ENABLED=false|locked`。**同用户多页面共享**：保留
@@ -471,8 +472,9 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   启动到新目标并在消费票据后完成切换；若 exec 启动失败、超时/异常、或票据在超时内未被
   消费（Chromium 崩溃/卡死、锁残留、显示异常等），服务会撤销未消费票据、不更新目标
   状态并回落到回收并重建容器。容器配置在下次会话启动时生效：镜像、内存、CPU、内部访问
-  地址、小组归属/映射 Linux 用户、用户分辨率偏好、下载目录/受管浏览器规则版本或 https
-  证书 SPKI 变化、容器已停止或 Selkies 不健康、正在停止/回收时仍先回收旧容器再重建；
+  地址、小组归属/映射 Linux 用户、用户分辨率偏好、下载目录、受管流参数、http 模式不安全
+  来源放行参数、受管浏览器规则版本或 https 证书 SPKI 变化、容器已停止或 Selkies 不健康、
+  正在停止/回收时仍先回收旧容器再重建；
   仅空闲阈值变化不会重建。**旧应用窗口影响**：切换
   目标不会关闭旧的无边框应用窗口，旧工作台页面仍在同一 Chromium 中运行，其后台请求可能继续刷新
   旧工作台 runtime 的活跃时间，甚至把已停止的旧 runtime 按需拉起；需要时请手动关闭旧
@@ -491,20 +493,37 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   `${CHROME_CLI}` 展开为多个参数，且其 wrapper 已带 `--user-data-dir`，因此 flag 生效。
   该参数只放行这一张服务器证书，**不安装 CA，也不使用全局 `--ignore-certificate-errors`**；
   本机用户浏览器对自签证书仍可能需要手动确认（除非已信任该 CA/证书）。http 模式不追加
-  该参数。指纹按证书路径与 mtime/size 缓存，`ssl_certfile` 内容变化后重新计算并因容器
+  SPKI 参数。指纹按证书路径与 mtime/size 缓存，`ssl_certfile` 内容变化后重新计算并因容器
   复用指纹变化触发重建。证书公钥指纹解析失败时记录 warning 并保持原行为（不追加参数），
   不阻断容器启动。若显式配置的 `browser_internal_base_url` 指向外部 HTTPS 反向代理且证书
   与 `ssl_certfile` 不同，仍需在容器内安装该反代的内部 CA 或改用 `mode = "https"` 直连。
+  **http 模式自动放行容器内访问地址**：当 `browser_internal_base_url` 推导或配置为
+  `http://` 且 hostname 不是原生安全上下文（如 `host.docker.internal` 或内网 IP）时，
+  `CHROME_CLI` 追加 `--unsafely-treat-insecure-origin-as-secure=<scheme>://<netloc>`（仅纯
+  origin，拒绝空白或凭据以免参数拆分），使容器内 Chromium 打开 Orca/DSH/Pi 时仍保持完整
+  `window.isSecureContext === true`（`crypto.subtle` 与设备密钥持久化零降级）；回环
+  `localhost`/`127.0.0.1`/`::1` 与 HTTPS 不追加。该参数纳入 `config_digest`，切换
+  http/https 或修改内部访问地址会触发容器重建。
   远程浏览器要求
   `[identity] sso_secret` 已配置：引导端点用它签发 12 小时 HttpOnly SSO Cookie（容器内
   地址为 HTTPS 时带 `Secure`）。
-  **访问协议前提（必须）**：当前镜像的 Selkies 2.3.1 客户端要求浏览器处于安全上下文，
-  视频流只能通过 **HTTPS** 或本机 `localhost` / `127.0.0.1` / `::1` 使用。通过非本机
-  HTTP 地址（例如 `http://10.0.0.222:18080/`）访问时，`/workspace` 会禁用远程浏览器按钮并
-  显示中文原因，默认界面回退网页终端，`POST /api/v1/agent-workspace/browser/session` 返回明确 400 提示；HTTPS
-  反向代理（浏览器看到 HTTPS）不受影响，需按上文保留 `Host` 与 `X-Forwarded-Proto: https`
-  并让 uvicorn 信任代理来源。HTTP 下 Selkies 侧栏文件上传/下载仍可工作，但同样建议使用
-  HTTPS。
+  **HTTP 与 HTTPS 访问均支持**：外部浏览器在纯 HTTP 非回环地址（例如
+  `http://10.0.0.222:18080/`）访问时 `window.isSecureContext === false`，镜像自带的
+  Selkies 2.3.1 预检会直接报错中止。Agent Bridge 代理在 `GET /agent-browser/selkies-core.js`
+  且请求 scheme 非 HTTPS 时拉取容器上游脚本（去掉 `If-None-Match`/`If-Modified-Since`/
+  `Accept-Encoding` 避免 304 或压缩绕过），以稳定字面量锚定预检三元表达式并仅改写
+  `window.isSecureContext` 的 false 分支：改为 `console.warn` 后调用镜像原生的 jpeg 回落
+  函数返回成功，使 Selkies 自动协商 `jpeg` 编码并通过 `ws://` + Canvas 出帧；安全上下文
+  分支（`window.VideoDecoder === undefined` 与正常 WebCodecs）原样保留，因此本机回环访问
+  仍可走完整 WebCodecs H.264。响应去掉 `content-encoding`/`content-length`/`etag`、按改写
+  后 UTF-8 字节重算 `content-length` 并加 `Cache-Control: no-cache`；HTTPS 请求原样流式
+  透传；正则未命中（上游镜像改版）时记录 warning 并原样返回响应体（响应头仍去掉
+  `etag`/`Cache-Control` 等缓存校验头、按原始字节重算 `content-length` 并加
+  `Cache-Control: no-cache`），不损坏 JS。HTTP 非安全上下文下，浏览器自动剪贴板同步受
+  W3C 规范限制仍会降级为 Selkies 侧栏剪贴板框（文件上传/下载不受影响）；容器内 Chromium
+  因显式放行内部 origin 仍保持安全上下文。会话接口与 `/workspace` 不再要求
+  客户端安全上下文；HTTPS 反向代理（浏览器看到 HTTPS）仍按上文保留 `Host` 与
+  `X-Forwarded-Proto: https` 并让 uvicorn 信任代理来源。
 - 生产环境通过 HTTPS 反向代理暴露 Agent Bridge 时使用默认 http 监听模式，代理必须保留原始 `Host` 并传递
   `X-Forwarded-Proto: https`，且 uvicorn 必须信任该代理来源（`server start` 启动的
   uvicorn 默认开启 `--proxy-headers`，默认仅信任本机回环代理；反向代理在其他地址时

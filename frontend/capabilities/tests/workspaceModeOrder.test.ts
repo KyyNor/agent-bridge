@@ -4,7 +4,6 @@ import { resolve } from 'node:path'
 import test from 'node:test'
 
 import {
-  REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
   WORKSPACE_MODE_ORDER,
   defaultWorkspaceModeForAvailability,
   hasAvailableWorkspaceMode,
@@ -84,7 +83,7 @@ test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH
     assert.equal(defaultWorkspaceModeForAgent(agent, descriptor(agent)), 'browser', agent)
     assert.equal(
       defaultWorkspaceModeForAgent(agent, descriptor(agent), {
-        browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
+        browserSecurityReason: '远程浏览器不可用',
       }),
       'terminal',
       agent,
@@ -99,7 +98,7 @@ test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH
     assert.equal(defaultWorkspaceModeForAgent(agent, descriptor(agent)), 'browser', agent)
     assert.equal(
       defaultWorkspaceModeForAgent(agent, descriptor(agent), {
-        browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
+        browserSecurityReason: '远程浏览器不可用',
       }),
       'terminal',
       agent,

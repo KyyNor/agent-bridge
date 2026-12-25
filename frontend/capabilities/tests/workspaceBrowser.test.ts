@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
   WEB_WORKSPACE_DISABLED_REASON,
   WEB_WORKSPACE_ENABLED,
   WORKSPACE_MODE_ORDER,
+  currentRemoteBrowserUnavailableReason,
   currentWebWorkspaceUnavailableReason,
   defaultWorkspaceMode,
   defaultWorkspaceModeForAvailability,
@@ -38,14 +38,14 @@ test('未知内核按特性检测；Web 工作台临时停用时按钮顺序与�
   assert.equal(normalizeWorkspaceMode('browser'), 'browser')
   // 显式 mode=web 保留原值，直达页据此展示停用原因。
   assert.equal(normalizeWorkspaceMode('web'), 'web')
-  // 缺省或未知值默认远程浏览器（非安全上下文时回退网页终端）。
+  // 缺省或未知值默认远程浏览器。
   assert.equal(normalizeWorkspaceMode('bad'), 'browser')
   assert.equal(normalizeWorkspaceMode(undefined), 'browser')
 })
 
 test('默认模式按可用性回落：远程浏览器 → 网页终端 → Web 工作台', () => {
   assert.equal(defaultWorkspaceMode(null), 'browser')
-  assert.equal(defaultWorkspaceMode(REMOTE_BROWSER_INSECURE_CONTEXT_REASON), 'terminal')
+  assert.equal(defaultWorkspaceMode('远程浏览器不可用'), 'terminal')
   assert.equal(defaultWorkspaceModeForAvailability({
     browserAvailable: true,
     terminalSupported: true,
@@ -116,7 +116,7 @@ test('Agent 目录可用性组合：安全上下文、browser_available、终端
     webAvailable: false,
   })
   assert.deepEqual(workspaceAgentModeAvailability('dsh', descriptor(), {
-    browserSecurityReason: REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
+    browserSecurityReason: '远程浏览器不可用',
     webUnavailableReason: WEB_WORKSPACE_DISABLED_REASON,
   }), {
     browserAvailable: false,
@@ -175,21 +175,12 @@ test('Agent 目录可用性组合：安全上下文、browser_available、终端
   assert.equal(workspaceScopeForMode('shared', 'web'), 'shared')
 })
 
-test('远程浏览器要求安全上下文：HTTPS、localhost 与回环地址允许，外部 HTTP 禁用并说明原因', () => {
+test('远程浏览器不再要求客户端安全上下文：非本机 HTTP 也可用', () => {
   const context = (isSecureContext: boolean, protocol: string, hostname: string) => ({
     isSecureContext, protocol, hostname,
   })
   assert.equal(remoteBrowserSecurityReason(context(true, 'https:', '10.0.0.222')), null)
-  // 反向代理终止 TLS 时浏览器看到 HTTPS（isSecureContext=true），不受影响。
-  assert.equal(remoteBrowserSecurityReason(context(true, 'https:', 'bridge.internal')), null)
-  assert.equal(remoteBrowserSecurityReason(context(true, 'http:', 'localhost')), null)
   assert.equal(remoteBrowserSecurityReason(context(false, 'http:', 'localhost')), null)
-  assert.equal(remoteBrowserSecurityReason(context(false, 'http:', '127.0.0.1')), null)
-  assert.equal(remoteBrowserSecurityReason(context(false, 'http:', '[::1]')), null)
-  assert.equal(
-    remoteBrowserSecurityReason(context(false, 'http:', '10.0.0.222')),
-    REMOTE_BROWSER_INSECURE_CONTEXT_REASON,
-  )
-  assert.match(REMOTE_BROWSER_INSECURE_CONTEXT_REASON, /HTTPS/)
-  assert.match(REMOTE_BROWSER_INSECURE_CONTEXT_REASON, /localhost/)
+  assert.equal(remoteBrowserSecurityReason(context(false, 'http:', '10.0.0.222')), null)
+  assert.equal(currentRemoteBrowserUnavailableReason(), null)
 })

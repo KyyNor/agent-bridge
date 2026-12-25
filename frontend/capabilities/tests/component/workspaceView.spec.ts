@@ -219,13 +219,12 @@ describe('WorkspaceView 组件渲染', () => {
     expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeDefined()
   })
 
-  it('非安全上下文下禁用远程浏览器并默认回退网页终端', async () => {
+  it('HTTP 非本机访问不再因客户端安全上下文禁用远程浏览器，默认仍选中远程浏览器', async () => {
     setBrowserContext('http://10.0.0.222/workspace', false)
     const wrapper = await mountView()
 
-    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('true')
-    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
-    expect(wrapper.find('#workspace-browser-unavailable').text()).toContain('HTTPS')
+    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('true')
+    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeUndefined()
   })
 
   it('不支持终端的 Agent 在远程浏览器可用时默认选中远程浏览器并禁用网页终端', async () => {
