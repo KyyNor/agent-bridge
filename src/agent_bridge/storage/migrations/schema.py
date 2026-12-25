@@ -505,6 +505,8 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "browser_remote_ssh_target": "TEXT NOT NULL DEFAULT ''",
             "browser_remote_ssh_port": "INTEGER NOT NULL DEFAULT 22",
             "browser_remote_ssh_key_path": "TEXT NOT NULL DEFAULT ''",
+            # Agent Bridge 直连远端浏览器端口的可选主机（空则沿用 SSH host）。
+            "browser_remote_proxy_host": "TEXT NOT NULL DEFAULT ''",
             "browser_remote_data_root": "TEXT NOT NULL DEFAULT '/var/lib/agent-bridge/browser'",
             "browser_remote_home_root": "TEXT NOT NULL DEFAULT ''",
             "browser_remote_port_pool": "TEXT NOT NULL DEFAULT '58900-58949'",

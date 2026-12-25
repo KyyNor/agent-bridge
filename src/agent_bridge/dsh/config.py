@@ -42,6 +42,7 @@ from agent_bridge.agent_workspace.browser_remote import (
     normalize_remote_internal_base_url,
     normalize_remote_memory_mb,
     normalize_remote_port_pool,
+    normalize_remote_proxy_host,
     normalize_remote_root_path,
     normalize_remote_ssh_key_path,
     normalize_remote_ssh_port,
@@ -798,6 +799,7 @@ class DshConfigService:
         browser_remote_ssh_port: int | None = None,
         browser_remote_ssh_key_path: str | None = None,
         clear_browser_remote_ssh_key_path: bool = False,
+        browser_remote_proxy_host: str | None = None,
         browser_remote_data_root: str | None = None,
         browser_remote_home_root: str | None = None,
         browser_remote_port_pool: str | None = None,
@@ -955,6 +957,11 @@ class DshConfigService:
                 resolved_remote_key_path = ""
             elif browser_remote_ssh_key_path is not None and str(browser_remote_ssh_key_path) != "":
                 resolved_remote_key_path = normalize_remote_ssh_key_path(browser_remote_ssh_key_path)
+            resolved_remote_proxy_host = normalize_remote_proxy_host(
+                current["browser_remote_proxy_host"]
+                if browser_remote_proxy_host is None
+                else browser_remote_proxy_host
+            )
             resolved_remote_data_root = normalize_remote_root_path(
                 current["browser_remote_data_root"]
                 if browser_remote_data_root is None
@@ -1036,6 +1043,7 @@ class DshConfigService:
                 browser_remote_ssh_target=resolved_remote_target,
                 browser_remote_ssh_port=resolved_remote_port,
                 browser_remote_ssh_key_path=resolved_remote_key_path,
+                browser_remote_proxy_host=resolved_remote_proxy_host,
                 browser_remote_data_root=resolved_remote_data_root,
                 browser_remote_home_root=resolved_remote_home_root,
                 browser_remote_port_pool=resolved_remote_port_pool,
@@ -1305,6 +1313,12 @@ class DshConfigService:
             "",
             label="SSH 私钥路径",
         )
+        remote_proxy_host = _saved_remote_value(
+            normalize_remote_proxy_host,
+            raw.get("browser_remote_proxy_host") or "",
+            "",
+            label="远端代理主机地址",
+        )
         try:
             remote_data_root = normalize_remote_root_path(
                 raw.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT,
@@ -1383,6 +1397,7 @@ class DshConfigService:
             "browser_remote_ssh_target": remote_ssh_target,
             "browser_remote_ssh_port": remote_ssh_port,
             "browser_remote_ssh_key_path": remote_ssh_key_path,
+            "browser_remote_proxy_host": remote_proxy_host,
             "browser_remote_data_root": remote_data_root,
             "browser_remote_home_root": remote_home_root,
             "browser_remote_port_pool": remote_port_pool,
@@ -1427,6 +1442,7 @@ class DshConfigService:
                 "ssh_port": int(config.get("browser_remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT),
                 # 私钥仅以路径保存在服务私有配置中，不下发 API/日志。
                 "ssh_key_path": str(config.get("browser_remote_ssh_key_path") or ""),
+                "proxy_host": str(config.get("browser_remote_proxy_host") or ""),
                 "data_root": str(config.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT),
                 "home_root": str(config.get("browser_remote_home_root") or ""),
                 "port_pool": str(config.get("browser_remote_port_pool") or DEFAULT_REMOTE_PORT_POOL),
@@ -1471,6 +1487,7 @@ class DshConfigService:
             "browser_remote_ssh_target": str(config.get("browser_remote_ssh_target") or ""),
             "browser_remote_ssh_port": int(config.get("browser_remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT),
             "browser_remote_ssh_key_path_set": bool(config.get("browser_remote_ssh_key_path")),
+            "browser_remote_proxy_host": str(config.get("browser_remote_proxy_host") or ""),
             "browser_remote_data_root": str(config.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT),
             "browser_remote_home_root": str(config.get("browser_remote_home_root") or ""),
             "browser_remote_port_pool": str(config.get("browser_remote_port_pool") or DEFAULT_REMOTE_PORT_POOL),
@@ -1526,6 +1543,7 @@ class DshConfigService:
             "browser_remote_ssh_port": int(config.get("browser_remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT),
             # 快照包含私钥路径原值，以便发现其他页面对该配置的修改；不回显客户端。
             "browser_remote_ssh_key_path": str(config.get("browser_remote_ssh_key_path") or ""),
+            "browser_remote_proxy_host": str(config.get("browser_remote_proxy_host") or ""),
             "browser_remote_data_root": str(config.get("browser_remote_data_root") or DEFAULT_REMOTE_DATA_ROOT),
             "browser_remote_home_root": str(config.get("browser_remote_home_root") or ""),
             "browser_remote_port_pool": str(config.get("browser_remote_port_pool") or DEFAULT_REMOTE_PORT_POOL),

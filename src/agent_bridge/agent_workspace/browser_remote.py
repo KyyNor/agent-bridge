@@ -1,33 +1,33 @@
-"""远程浏览器「远程容器运行时」阶段 A：SSH 全远端操作与本地端口转发。
+"""远程浏览器「远程容器运行时」阶段 A：SSH 管理远端容器与内网直连浏览器流量。
 
-本模块把远程容器生命周期的所有动作收敛在 SSH 边界内：远端 ``docker`` / ``podman``
-命令（run/inspect/rm/ps/logs/exec/network/image）、受管文件写入（``/config``、
-下载策略、Selkies 密钥、``wm-rc.xml``）、就绪探测所需的本地端口转发，以及隧道
-进程生命周期管理。代理层仍连接本机回环端口，因此 ``/agent-browser/`` 代理、同源
-校验、Selkies Basic Auth 与一次性引导票据逻辑保持不变。
+本模块把远程容器**管理操作**收敛在 SSH 边界内：远端 ``docker`` / ``podman``
+命令（run/inspect/rm/ps/logs/exec/network/image）与受管文件写入（``/config``、
+下载策略、Selkies 密钥、``wm-rc.xml``）经 SSH 执行。Selkies 视频流与代理流量
+不再走 SSH 本地端口转发：远端容器把 Selkies 端口发布到远端宿主机
+``0.0.0.0:<remote_port>:3000``，Agent Bridge 的 ``/agent-browser/**`` 代理与就绪
+探测直接连接 ``http://<远端可达主机>:<remote_port>``（内网直连，仍是 Agent
+Bridge 代理目标）。``SELKIES_ALLOWED_ORIGINS`` 与代理改写后的 Origin 均使用该
+远端 target origin，随机 Selkies Basic Auth 保护保持不变。
 
 阶段 A 只支持 CPU 软件编码：远端容器不追加 GPU 参数、不探测远端 GPU，也不改变
 本地 GPU 逻辑。SSH 私钥只保存路径，不进入日志、API 响应或前端；所有远端路径经
 严格校验并 shell 引号转义，拒绝软链、越界与注入。远端不可达时返回明确错误，
-不删除本地状态或其他用户的容器。
+不删除本地状态或其他用户的容器。旧版本状态中的 ``tunnel_pid`` 等本地转发字段
+在读取时直接忽略，不尝试终止任何进程。
 """
 
 from __future__ import annotations
 
-import hashlib
+import ipaddress
 import logging
 import math
-import os
 import re
 import shlex
-import signal
-import socket
 import subprocess
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import urlparse
 
 from agent_bridge.agent_workspace.browser_gpu import empty_gpu_capabilities
@@ -55,15 +55,8 @@ REMOTE_MEMORY_MAX_MB = 65536
 REMOTE_CPU_MIN = 1
 REMOTE_CPU_MAX = 64
 
-# 本地隧道端口池与本地容器端口池（48900-48949）互斥，也与远端端口池隔离。
-BROWSER_TUNNEL_PORT_BASE = 49900
-BROWSER_TUNNEL_PORT_POOL_SIZE = 50
 BROWSER_REMOTE_STATE_DIR_NAME = "browser-remote"
 BROWSER_REMOTE_KNOWN_HOSTS_NAME = "known_hosts"
-# SSH 隧道进程环境标记：用于校验持久化 tunnel_pid 仍是本服务启动的隧道，
-# 并在服务重启后按本实例标记回收孤儿转发进程（不误杀 PID 复用的无关进程）。
-BROWSER_TUNNEL_MARK_ENV = "AGENT_BRIDGE_BROWSER_TUNNEL"
-BROWSER_TUNNEL_MARK_PREFIX = "agent-bridge-browser-tunnel"
 BROWSER_REMOTE_PROFILE_SUBDIR = "profiles"
 BROWSER_REMOTE_POLICY_SUBDIR = "policies"
 BROWSER_REMOTE_SECRET_SUBDIR = "secrets"
@@ -72,8 +65,6 @@ BROWSER_REMOTE_CONTAINER_NAME_PREFIX = "agent-bridge-browser"
 
 SSH_CONNECT_TIMEOUT_SECONDS = 10.0
 SSH_COMMAND_TIMEOUT_SECONDS = 60.0
-SSH_TUNNEL_READY_TIMEOUT_SECONDS = 10.0
-SSH_TUNNEL_CLOSE_GRACE_SECONDS = 3.0
 
 _SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*$")
 _SSH_HOST_RE = re.compile(
@@ -113,6 +104,46 @@ def normalize_remote_ssh_target(value: Any) -> str:
     if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host):
         raise ValidationError("远程 SSH 主机名或 IP 格式不合法")
     return target
+
+
+def normalize_remote_proxy_host(value: Any) -> str:
+    """校验 Agent Bridge 直连远端浏览器端口使用的主机地址（为空表示沿用 SSH host）。
+
+    允许主机名、IPv4 与 IPv6（带方括号 ``[::1]`` 或裸 ``::1``，统一规范为带方括号）。
+    不接受 scheme、端口、用户名或空白，避免把 URL 片段写进配置。
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if any(ord(ch) < 32 or ch.isspace() for ch in raw) or len(raw) > 256:
+        raise ValidationError("远端代理主机地址格式不合法")
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            address = ipaddress.IPv6Address(raw[1:-1])
+        except ValueError as exc:
+            raise ValidationError("远端代理主机地址必须是主机名或 IP") from exc
+        return f"[{address.compressed}]"
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        if raw.startswith("-") or not _SSH_HOST_RE.fullmatch(raw) or any(ch in raw for ch in ":@"):
+            raise ValidationError("远端代理主机地址必须是主机名或 IP")
+        return raw
+    if address.version == 6:
+        return f"[{address.compressed}]"
+    return address.compressed
+
+
+def resolve_remote_proxy_host(ssh_target: Any, proxy_host: Any = "") -> str:
+    """解析代理主机：优先显式配置，否则取 SSH 目标中的 host/IP 部分。"""
+    explicit = normalize_remote_proxy_host(proxy_host)
+    if explicit:
+        return explicit
+    target = str(ssh_target or "").strip()
+    if not target:
+        return ""
+    host = target.split("@", 1)[1] if "@" in target else target
+    return normalize_remote_proxy_host(host)
 
 
 def normalize_remote_ssh_port(value: Any) -> int:
@@ -285,6 +316,25 @@ class RemoteBrowserConfig:
     memory_mb: int
     internal_base_url: str
     known_hosts_path: str
+    proxy_host: str = ""
+
+    def __post_init__(self) -> None:
+        # 直接构造配置时也按 SSH host 推导代理主机，避免遗漏显式配置。
+        if not self.proxy_host and self.ssh_target:
+            try:
+                derived = resolve_remote_proxy_host(self.ssh_target, "")
+            except ValidationError:
+                derived = ""
+            object.__setattr__(self, "proxy_host", derived)
+
+    def proxy_target(self, port: int) -> str:
+        """远端 Selkies 的直接访问 target（代理与探测共用）。"""
+        if not self.proxy_host:
+            raise ValidationError("远端代理主机地址尚未配置")
+        return f"http://{self.proxy_host}:{int(port)}"
+
+    def proxy_origin(self, port: int) -> str:
+        return self.proxy_target(port)
 
     @classmethod
     def from_config(
@@ -294,8 +344,9 @@ class RemoteBrowserConfig:
             return None
         try:
             start, end = parse_remote_port_pool(remote.get("port_pool"))
+            ssh_target = normalize_remote_ssh_target(remote.get("ssh_target"))
             return cls(
-                ssh_target=normalize_remote_ssh_target(remote.get("ssh_target")),
+                ssh_target=ssh_target,
                 ssh_port=normalize_remote_ssh_port(remote.get("ssh_port") or DEFAULT_REMOTE_SSH_PORT),
                 ssh_key_path=normalize_remote_ssh_key_path(remote.get("ssh_key_path")),
                 data_root=normalize_remote_root_path(
@@ -314,6 +365,7 @@ class RemoteBrowserConfig:
                     remote.get("internal_base_url")
                 ),
                 known_hosts_path=known_hosts_path,
+                proxy_host=resolve_remote_proxy_host(ssh_target, remote.get("proxy_host")),
             )
         except ValidationError as exc:
             logger.warning("远程浏览器配置不完整或非法，暂不可启用：%s", exc)
@@ -324,8 +376,15 @@ class RemoteBrowserConfig:
         cls, state: dict[str, Any], *, known_hosts_path: str
     ) -> RemoteBrowserConfig:
         start, end = parse_remote_port_pool(state.get("remote_port_pool") or DEFAULT_REMOTE_PORT_POOL)
+        ssh_target = str(state.get("remote_endpoint") or "")
+        try:
+            proxy_host = resolve_remote_proxy_host(
+                ssh_target, state.get("remote_proxy_host") or ""
+            )
+        except ValidationError:
+            proxy_host = ""
         return cls(
-            ssh_target=str(state.get("remote_endpoint") or ""),
+            ssh_target=ssh_target,
             ssh_port=int(state.get("remote_ssh_port") or DEFAULT_REMOTE_SSH_PORT),
             ssh_key_path=str(state.get("remote_key_path") or ""),
             data_root=str(state.get("remote_data_root") or DEFAULT_REMOTE_DATA_ROOT),
@@ -336,6 +395,7 @@ class RemoteBrowserConfig:
             memory_mb=int(state.get("memory_mb") or DEFAULT_REMOTE_MEMORY_MB),
             internal_base_url=str(state.get("internal_base_url") or ""),
             known_hosts_path=known_hosts_path,
+            proxy_host=proxy_host,
         )
 
     def state_fields(self) -> dict[str, Any]:
@@ -347,10 +407,15 @@ class RemoteBrowserConfig:
             "remote_data_root": self.data_root,
             "remote_home_root": self.home_root,
             "remote_port_pool": f"{self.port_pool_start}-{self.port_pool_end}",
+            "remote_proxy_host": self.proxy_host,
         }
 
     def digest_fields(self) -> dict[str, Any]:
-        """进入 ``config_digest`` 的远程配置字段（不落明文状态）。"""
+        """进入 ``config_digest`` 的远程配置字段（不落明文状态）。
+
+        ``proxy_mode`` 固定为直连；旧版经 SSH 本地转发的容器 digest 不含该字段，
+        升级后自然不兼容并重建为直接发布端口的新容器。
+        """
         return {
             "ssh_target": self.ssh_target,
             "ssh_port": self.ssh_port,
@@ -362,6 +427,8 @@ class RemoteBrowserConfig:
             "cpus": self.cpus,
             "memory_mb": self.memory_mb,
             "internal_base_url": self.internal_base_url,
+            "proxy_host": self.proxy_host,
+            "proxy_mode": "direct",
         }
 
     def fingerprint(self) -> tuple[Any, ...]:
@@ -377,6 +444,7 @@ class RemoteBrowserConfig:
             self.memory_mb,
             self.internal_base_url,
             self.known_hosts_path,
+            self.proxy_host,
         )
 
     def port_pool_text(self) -> str:
@@ -479,348 +547,8 @@ def _ensure_known_hosts_file(known_hosts_path: str) -> None:
         logger.warning("创建 SSH known_hosts 目录失败 path=%s 原因=%s", path.parent, exc)
 
 
-def _tunnel_instance_id(known_hosts_path: str) -> str:
-    return hashlib.sha256(str(known_hosts_path or "").encode("utf-8")).hexdigest()[:16]
-
-
-def tunnel_marker_prefix(known_hosts_path: str) -> str:
-    return f"{BROWSER_TUNNEL_MARK_PREFIX}|{_tunnel_instance_id(known_hosts_path)}|"
-
-
-def tunnel_marker(
-    config: RemoteBrowserConfig, local_port: int, remote_port: int
-) -> str:
-    return "|".join([
-        BROWSER_TUNNEL_MARK_PREFIX,
-        _tunnel_instance_id(config.known_hosts_path),
-        config.ssh_target,
-        str(int(config.ssh_port)),
-        str(int(local_port)),
-        str(int(remote_port)),
-    ])
-
-
-def _parse_tunnel_marker(marker: str) -> tuple[str, int, int, int] | None:
-    parts = str(marker or "").split("|")
-    if len(parts) != 6 or parts[0] != BROWSER_TUNNEL_MARK_PREFIX:
-        return None
-    try:
-        ssh_port, local_port, remote_port = int(parts[3]), int(parts[4]), int(parts[5])
-    except ValueError:
-        return None
-    if ssh_port <= 0 or local_port <= 0 or remote_port <= 0 or not parts[2]:
-        return None
-    return parts[2], ssh_port, local_port, remote_port
-
-
-@dataclass(frozen=True)
-class TunnelIdentityExpectation:
-    """校验持久化 PID 是否仍是本次配置启动的 SSH 隧道。"""
-
-    marker: str
-    local_port: int
-    remote_port: int
-    ssh_target: str
-    ssh_port: int
-    ssh_key_path: str
-    known_hosts_path: str
-
-    @classmethod
-    def from_config(
-        cls, config: RemoteBrowserConfig, local_port: int, remote_port: int
-    ) -> "TunnelIdentityExpectation":
-        return cls(
-            marker=tunnel_marker(config, local_port, remote_port),
-            local_port=int(local_port),
-            remote_port=int(remote_port),
-            ssh_target=config.ssh_target,
-            ssh_port=int(config.ssh_port),
-            ssh_key_path=config.ssh_key_path,
-            known_hosts_path=config.known_hosts_path,
-        )
-
-
-def _parse_env_entries(entries: list[str]) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for entry in entries:
-        if "=" not in entry:
-            continue
-        key, value = entry.split("=", 1)
-        if key:
-            result[key] = value
-    return result
-
-
-def _read_linux_process_identity(pid: int) -> dict[str, Any] | None:
-    proc = Path(f"/proc/{int(pid)}")
-    try:
-        uid = proc.stat().st_uid
-        cmdline = proc.joinpath("cmdline").read_bytes()
-        environ = proc.joinpath("environ").read_bytes()
-    except OSError:
-        return None
-    args = [
-        item.decode("utf-8", errors="replace")
-        for item in cmdline.split(b"\0")
-        if item
-    ]
-    env = _parse_env_entries([
-        item.decode("utf-8", errors="replace")
-        for item in environ.split(b"\0")
-        if item
-    ])
-    return {"pid": int(pid), "uid": uid, "args": args, "environ": env}
-
-
-def _read_ps_process_identity(pid: int) -> dict[str, Any] | None:
-    try:
-        result = subprocess.run(
-            ["ps", "eww", "-p", str(int(pid)), "-o", "uid=,command="],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    line = (result.stdout or "").strip()
-    if not line:
-        return None
-    try:
-        uid_text, raw = line.split(None, 1)
-        uid = int(uid_text)
-    except ValueError:
-        return None
-    marker = ""
-    for token in raw.split():
-        if token.startswith(f"{BROWSER_TUNNEL_MARK_ENV}="):
-            marker = token.split("=", 1)[1]
-            break
-    return {
-        "pid": int(pid),
-        "uid": uid,
-        "args": None,
-        "raw_args": raw,
-        "environ": {BROWSER_TUNNEL_MARK_ENV: marker} if marker else None,
-    }
-
-
-def _process_identity(pid: int) -> dict[str, Any] | None:
-    """读取进程身份：Linux 用 /proc，其它平台回退 ps（无 /proc 时环境标记可能缺失）。"""
-    if not _pid_alive(pid):
-        return None
-    if Path("/proc").is_dir():
-        return _read_linux_process_identity(pid)
-    return _read_ps_process_identity(pid)
-
-
-def _identity_matches(identity: dict[str, Any] | None, expected: TunnelIdentityExpectation) -> bool:
-    if not identity:
-        return False
-    uid = identity.get("uid")
-    if uid is None or int(uid) != os.geteuid():
-        return False
-    environ = identity.get("environ")
-    if not environ or environ.get(BROWSER_TUNNEL_MARK_ENV) != expected.marker:
-        return False
-    forward = f"127.0.0.1:{int(expected.local_port)}:127.0.0.1:{int(expected.remote_port)}"
-    args = identity.get("args")
-    if isinstance(args, list):
-        if not args or Path(str(args[0])).name != "ssh":
-            return False
-        if "-N" not in args:
-            return False
-
-        def _arg_after(flag: str) -> str | None:
-            for index, token in enumerate(args):
-                if token == flag and index + 1 < len(args):
-                    return str(args[index + 1])
-            return None
-
-        if _arg_after("-L") != forward:
-            return False
-        if str(expected.ssh_target) not in args:
-            return False
-        if _arg_after("-p") != str(int(expected.ssh_port)):
-            return False
-        if expected.ssh_key_path and _arg_after("-i") != expected.ssh_key_path:
-            return False
-        if expected.known_hosts_path:
-            if f"UserKnownHostsFile={expected.known_hosts_path}" not in args:
-                return False
-        return True
-    raw = str(identity.get("raw_args") or "")
-    if not raw:
-        return False
-    required = [
-        "ssh", "-N", "-L", forward,
-        f"UserKnownHostsFile={expected.known_hosts_path}" if expected.known_hosts_path else "",
-        str(expected.ssh_target), "-p", str(int(expected.ssh_port)),
-    ]
-    if expected.ssh_key_path:
-        required.extend(["-i", expected.ssh_key_path])
-    return all(item in raw for item in required if item)
-
-
-def _kill_signal(pid: int, sig: int) -> bool:
-    try:
-        os.kill(int(pid), sig)
-        return True
-    except OSError:
-        return False
-
-
-def _terminate_owned_pid(
-    pid: int, expected: TunnelIdentityExpectation, *, grace_seconds: float
-) -> bool:
-    """只向身份仍匹配的隧道进程发信号；不匹配/已退出时仅返回并让调用方清状态。"""
-    pid = int(pid or 0)
-    if pid <= 0 or not _pid_alive(pid):
-        return True
-
-    def still_ours() -> bool:
-        return _identity_matches(_process_identity(pid), expected)
-
-    if not still_ours():
-        logger.warning(
-            "SSH 隧道 PID 身份不匹配或已退出，跳过终止并仅清理状态 pid=%s", pid
-        )
-        return True
-    _kill_signal(pid, signal.SIGTERM)
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid) or not still_ours():
-            return True
-        time.sleep(0.05)
-    if not _pid_alive(pid) or not still_ours():
-        return True
-    _kill_signal(pid, signal.SIGKILL)
-    deadline = time.monotonic() + max(0.2, grace_seconds)
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid) or not still_ours():
-            return True
-        time.sleep(0.05)
-    return not _pid_alive(pid) or not still_ours()
-
-
-def _iter_process_identities() -> Iterator[tuple[int, dict[str, Any]]]:
-    if Path("/proc").is_dir():
-        try:
-            entries = list(os.scandir("/proc"))
-        except OSError:
-            return
-        for entry in entries:
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
-            identity = _read_linux_process_identity(pid)
-            if identity is not None:
-                yield pid, identity
-        return
-    try:
-        result = subprocess.run(
-            ["ps", "eww", "-axo", "pid=,uid=,command="],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return
-    if result.returncode != 0:
-        return
-    for line in (result.stdout or "").splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
-            continue
-        pid, uid = int(parts[0]), int(parts[1])
-        raw = parts[2]
-        marker = ""
-        for token in raw.split():
-            if token.startswith(f"{BROWSER_TUNNEL_MARK_ENV}="):
-                marker = token.split("=", 1)[1]
-                break
-        if not marker:
-            continue
-        yield pid, {
-            "pid": pid,
-            "uid": uid,
-            "args": None,
-            "raw_args": raw,
-            "environ": {BROWSER_TUNNEL_MARK_ENV: marker},
-        }
-
-
-def recover_orphan_tunnels(known_hosts_path: str) -> int:
-    """按本实例环境标记回收遗留的 SSH 端口转发孤儿进程。"""
-    prefix = tunnel_marker_prefix(known_hosts_path)
-    reclaimed = 0
-    for pid, identity in _iter_process_identities():
-        environ = identity.get("environ") or {}
-        marker = str(environ.get(BROWSER_TUNNEL_MARK_ENV) or "")
-        if not marker.startswith(prefix):
-            continue
-        parsed = _parse_tunnel_marker(marker)
-        if parsed is None:
-            continue
-        ssh_target, ssh_port, local_port, remote_port = parsed
-        expected = TunnelIdentityExpectation(
-            marker=marker,
-            local_port=local_port,
-            remote_port=remote_port,
-            ssh_target=ssh_target,
-            ssh_port=ssh_port,
-            ssh_key_path="",
-            known_hosts_path=known_hosts_path,
-        )
-        if not _identity_matches(identity, expected):
-            continue
-        before = _pid_alive(pid)
-        _terminate_owned_pid(pid, expected, grace_seconds=SSH_TUNNEL_CLOSE_GRACE_SECONDS)
-        if before:
-            reclaimed += 1
-            logger.info(
-                "已回收遗留 SSH 浏览器隧道 pid=%s local_port=%s remote_port=%s",
-                pid,
-                local_port,
-                remote_port,
-            )
-    return reclaimed
-
-
-class SSHTunnelHandle:
-    """``ssh -N -L`` 隧道子进程句柄。"""
-
-    def __init__(self, process: subprocess.Popen) -> None:
-        self.process = process
-        self.pid = int(process.pid)
-
-    def is_alive(self) -> bool:
-        return self.process.poll() is None
-
-    def terminate(self) -> None:
-        try:
-            self.process.terminate()
-        except OSError:
-            pass
-
-    def wait(self, timeout: float | None = None) -> bool:
-        try:
-            return self.process.wait(timeout=timeout) is not None
-        except Exception:
-            return False
-
-    def kill(self) -> None:
-        try:
-            self.process.kill()
-        except OSError:
-            pass
-
-
 class SSHTransport:
-    """基于 OpenSSH CLI 的远端命令执行与本地端口转发。"""
+    """基于 OpenSSH CLI 的远端管理命令执行（仅管理操作，不承载浏览器流量）。"""
 
     def __init__(
         self,
@@ -828,19 +556,16 @@ class SSHTransport:
         *,
         connect_timeout: float = SSH_CONNECT_TIMEOUT_SECONDS,
         command_timeout: float = SSH_COMMAND_TIMEOUT_SECONDS,
-        tunnel_ready_timeout: float = SSH_TUNNEL_READY_TIMEOUT_SECONDS,
     ) -> None:
         self.config = config
         self._connect_timeout = connect_timeout
         self._command_timeout = command_timeout
-        self._tunnel_ready_timeout = tunnel_ready_timeout
 
-    def _base_args(self, *, tty: bool = False) -> list[str]:
+    def _base_args(self) -> list[str]:
         _ensure_known_hosts_file(self.config.known_hosts_path)
-        args = ["ssh"]
-        if not tty:
-            args.append("-T")
-        args.extend([
+        return [
+            "ssh",
+            "-T",
             "-o", "BatchMode=yes",
             # 首次连接记录 host key，之后严格校验（key 变化直接拒绝），
             # 避免无条件信任未知主机或每次启动都失效。
@@ -853,8 +578,7 @@ class SSHTransport:
             "-i", self.config.ssh_key_path,
             "-p", str(self.config.ssh_port),
             self.config.ssh_target,
-        ])
-        return args
+        ]
 
     def run_remote(
         self,
@@ -880,129 +604,14 @@ class SSHTransport:
             return RemoteCommandResult(255, "", f"无法执行 ssh：{exc}")
         return RemoteCommandResult(result.returncode, result.stdout or "", result.stderr or "")
 
-    def start_tunnel(self, local_port: int, remote_port: int) -> SSHTunnelHandle:
-        argv = [
-            *self._base_args(tty=True),
-            "-N",
-            "-o", "ExitOnForwardFailure=yes",
-            "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
-        ]
-        env = os.environ.copy()
-        env[BROWSER_TUNNEL_MARK_ENV] = tunnel_marker(self.config, local_port, remote_port)
-        try:
-            process = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                env=env,
-            )
-        except OSError as exc:
-            raise RemoteCommandError(f"启动 SSH 端口转发失败：{exc}") from exc
-        handle = SSHTunnelHandle(process)
-        deadline = time.monotonic() + self._tunnel_ready_timeout
-        while time.monotonic() < deadline:
-            if not handle.is_alive():
-                raise RemoteCommandError("SSH 端口转发进程提前退出")
-            if self._local_port_listening(local_port):
-                return handle
-            time.sleep(0.1)
-        handle.terminate()
-        handle.wait(timeout=2.0)
-        handle.kill()
-        raise RemoteCommandError(f"SSH 端口转发未在 {self._tunnel_ready_timeout:.0f} 秒内就绪")
-
-    @staticmethod
-    def _local_port_listening(port: int) -> bool:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.3)
-            return sock.connect_ex(("127.0.0.1", port)) == 0
-
-
-class SSHTunnelManager:
-    """管理本机 SSH 本地转发进程：启动、存活判断与停止清理。"""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._handles: dict[int, Any] = {}
-
-    def add(self, handle: Any) -> int:
-        pid = int(getattr(handle, "pid", 0) or 0)
-        if pid <= 0:
-            raise RemoteCommandError("SSH 端口转发未返回有效进程 ID")
-        with self._lock:
-            self._handles[pid] = handle
-        return pid
-
-    def is_alive(
-        self, pid: int, *, expected: TunnelIdentityExpectation | None = None
-    ) -> bool:
-        pid = int(pid or 0)
-        if pid <= 0:
-            return False
-        with self._lock:
-            handle = self._handles.get(pid)
-        if handle is not None:
-            try:
-                return bool(handle.is_alive())
-            except Exception:
-                return False
-        if expected is None:
-            # 缺少身份校验条件的持久化 PID 一律不视为可用，避免 PID 复用误判。
-            return False
-        return _identity_matches(_process_identity(pid), expected)
-
-    def close(
-        self,
-        pid: int,
-        *,
-        expected: TunnelIdentityExpectation | None = None,
-        grace_seconds: float = SSH_TUNNEL_CLOSE_GRACE_SECONDS,
-    ) -> bool:
-        pid = int(pid or 0)
-        if pid <= 0:
-            return True
-        with self._lock:
-            handle = self._handles.pop(pid, None)
-        if handle is not None:
-            try:
-                handle.terminate()
-                handle.wait(timeout=grace_seconds)
-                if handle.is_alive():
-                    handle.kill()
-                    handle.wait(timeout=grace_seconds)
-                return not handle.is_alive()
-            except Exception:
-                return not self.is_alive(pid, expected=expected)
-        if expected is None:
-            # 无法校验身份时不发信号，仅让调用方清理状态。
-            return True
-        return _terminate_owned_pid(pid, expected, grace_seconds=grace_seconds)
-
-    def close_all(self) -> None:
-        with self._lock:
-            pids = list(self._handles)
-        for pid in pids:
-            self.close(pid)
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
-
 
 class SSHBrowserRuntime:
-    """通过 SSH 操作远端 Docker/Podman 的浏览器运行时适配器。
+    """通过 SSH 管理远端 Docker/Podman 的浏览器运行时适配器。
 
-    接口与本地 ``DockerCliBrowserRuntime`` 对齐，并补充远端受管文件写入与
-    SSH 本地端口转发的生命周期方法。所有容器操作只在远端执行，不在本机
-    执行容器命令；阶段 A 的 ``gpu_capabilities`` 始终返回无 GPU。
+    接口与本地 ``DockerCliBrowserRuntime`` 对齐，并补充远端受管文件写入。
+    所有容器操作与文件写入只在远端执行，不在本机执行容器命令；浏览器流量
+    （Selkies HTTP/WS）由代理与探测直连远端发布端口，不经过 SSH。阶段 A 的
+    ``gpu_capabilities`` 始终返回无 GPU。
     """
 
     def __init__(
@@ -1010,12 +619,10 @@ class SSHBrowserRuntime:
         config: RemoteBrowserConfig,
         *,
         transport: Any = None,
-        tunnel_manager: SSHTunnelManager | None = None,
         timeout: float = SSH_COMMAND_TIMEOUT_SECONDS,
     ) -> None:
         self.config = config
         self.transport = transport or SSHTransport(config)
-        self.tunnel_manager = tunnel_manager or SSHTunnelManager()
         self._timeout = timeout
         self._runtime_kind: str | None = None
         self._runtime_kind_lock = threading.Lock()
@@ -1336,33 +943,27 @@ class SSHBrowserRuntime:
         # 阶段 A 只支持 CPU：不做任何远端 GPU 探测。
         return empty_gpu_capabilities()
 
-    # -- 隧道 --
+    def port_in_use(self, port: int) -> bool:
+        """在远端宿主机检查端口是否已被监听（分配远端端口池时避开冲突）。
 
-    def open_tunnel(self, local_port: int, remote_port: int) -> int:
-        handle = self.transport.start_tunnel(local_port, remote_port)
-        return self.tunnel_manager.add(handle)
-
-    def _tunnel_expectation(
-        self, local_port: int, remote_port: int
-    ) -> TunnelIdentityExpectation | None:
-        if int(local_port) <= 0 or int(remote_port) <= 0:
-            return None
-        return TunnelIdentityExpectation.from_config(
-            self.config, int(local_port), int(remote_port)
+        探测失败或远端缺少 `ss`/`netstat` 时返回 False（不阻断启动，后续 run
+        失败会走统一清理与报错路径）。
+        """
+        port = int(port)
+        if port <= 0:
+            return False
+        probe = (
+            "sh -c '"
+            "if command -v ss >/dev/null 2>&1; then listing=$(ss -ltnH 2>/dev/null); "
+            "elif command -v netstat >/dev/null 2>&1; then listing=$(netstat -ltn 2>/dev/null); "
+            "else echo unknown; exit 0; fi; "
+            f"printf \"%s\\n\" \"$listing\" | grep -Eq \"[:.]{port}([^0-9]|$)\" "
+            "&& echo in_use || echo free'"
         )
-
-    def tunnel_alive(self, pid: int, *, local_port: int = 0, remote_port: int = 0) -> bool:
-        return self.tunnel_manager.is_alive(
-            pid, expected=self._tunnel_expectation(local_port, remote_port)
-        )
-
-    def close_tunnel(self, pid: int, *, local_port: int = 0, remote_port: int = 0) -> bool:
-        return self.tunnel_manager.close(
-            pid, expected=self._tunnel_expectation(local_port, remote_port)
-        )
-
-    def close_all_tunnels(self) -> None:
-        self.tunnel_manager.close_all()
+        result = self.transport.run_remote(probe, timeout=min(self._timeout, 15.0))
+        if result.returncode != 0:
+            return False
+        return "in_use" in (result.stdout or "").strip().splitlines()
 
     # -- 远端受管文件与目录 --
 
@@ -1558,6 +1159,7 @@ class SSHBrowserRuntime:
         return {
             "ssh_target": self.config.ssh_target,
             "ssh_port": self.config.ssh_port,
+            "proxy_host": self.config.proxy_host,
             "data_root": self.config.data_root,
             "home_root": self.config.home_root,
             "port_pool": self.config.port_pool_text(),

@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import shlex
-import signal
 import subprocess
 import threading
 import time
@@ -78,11 +77,13 @@ from agent_bridge.agent_workspace.browser_remote import (
     normalize_remote_internal_base_url,
     normalize_remote_memory_mb,
     normalize_remote_port_pool,
+    normalize_remote_proxy_host,
     normalize_remote_root_path,
     normalize_remote_ssh_key_path,
     normalize_remote_ssh_port,
     normalize_remote_ssh_target,
     remote_cpu_gpu_plan,
+    resolve_remote_proxy_host,
 )
 
 
@@ -3874,26 +3875,8 @@ REMOTE_PORT_POOL = "58900-58901"
 REMOTE_INTERNAL_BASE = "http://10.0.0.1:8765"
 
 
-class FakeTunnelHandle:
-    def __init__(self, pid: int) -> None:
-        self.pid = pid
-        self.alive = True
-
-    def is_alive(self) -> bool:
-        return self.alive
-
-    def terminate(self) -> None:
-        self.alive = False
-
-    def wait(self, timeout: float | None = None) -> bool:
-        return True
-
-    def kill(self) -> None:
-        self.alive = False
-
-
 class FakeSSHTransport:
-    """记录远端命令/脚本/隧道调用的 SSH 传输层替身。"""
+    """记录远端命令/脚本调用的 SSH 传输层替身（仅管理操作）。"""
 
     def __init__(self, *, image_present: bool = True, runtime: str = "docker") -> None:
         self.available = True
@@ -3904,11 +3887,9 @@ class FakeSSHTransport:
         self.exec_calls: list[list[str]] = []
         self.containers: dict[str, dict] = {}
         self.networks: set[str] = set()
-        self.tunnel_calls: list[dict] = []
-        self.tunnels: dict[int, FakeTunnelHandle] = {}
-        self._next_pid = 9000
+        self.busy_ports: set[int] = set()
+        self.run_error: str | None = None
         self.script_reject = False
-        self.tunnel_error: Exception | None = None
 
     def run_remote(self, command: str, *, input_text=None, timeout=None) -> RemoteCommandResult:
         self.commands.append({"command": command, "input": input_text, "timeout": timeout})
@@ -3916,6 +3897,10 @@ class FakeSSHTransport:
             return RemoteCommandResult(255, "", "ssh: connect to host remote.example failed")
         if command.startswith("sh -c 'if command -v docker"):
             return RemoteCommandResult(0, f"{self.runtime}\n", "")
+        if command.startswith("sh -c 'if command -v ss"):
+            port = int(command.split("[:.]", 1)[1].split("(", 1)[0])
+            status = "in_use" if port in self.busy_ports else "free"
+            return RemoteCommandResult(0, f"{status}\n", "")
         if command.startswith("set -eu"):
             if self.script_reject:
                 return RemoteCommandResult(23, "", "symlink segment")
@@ -3945,6 +3930,8 @@ class FakeSSHTransport:
             self.networks.add(args[-1])
             return RemoteCommandResult(0, "net-id\n", "")
         if args[:1] == ["run"]:
+            if self.run_error:
+                return RemoteCommandResult(1, "", self.run_error)
             run_args = args[2:] if args[:2] == ["run", "-d"] else args[1:]
             name = _arg_after(run_args, "--name") or ""
             labels = []
@@ -4004,22 +3991,6 @@ class FakeSSHTransport:
             if container.get("name") == ref:
                 return container
         return None
-
-    def start_tunnel(self, local_port: int, remote_port: int) -> FakeTunnelHandle:
-        if not self.available:
-            raise RemoteCommandError("ssh: connect to host remote.example failed")
-        if self.tunnel_error is not None:
-            raise self.tunnel_error
-        pid = self._next_pid
-        self._next_pid += 1
-        handle = FakeTunnelHandle(pid)
-        self.tunnels[pid] = handle
-        self.tunnel_calls.append({
-            "local_port": local_port,
-            "remote_port": remote_port,
-            "pid": pid,
-        })
-        return handle
 
     def cli_commands(self, prefix: str) -> list[list[str]]:
         result = []
@@ -4114,6 +4085,17 @@ def test_remote_runtime_helpers_normalizers_and_ssh_options(tmp_path) -> None:
     for bad in ("root", "root@", "-oProxyCommand=evil", "root@host name", "a@b@c"):
         with pytest.raises(ValidationError):
             normalize_remote_ssh_target(bad)
+    assert normalize_remote_proxy_host("") == ""
+    assert normalize_remote_proxy_host(" remote.internal ") == "remote.internal"
+    assert normalize_remote_proxy_host("10.0.0.5") == "10.0.0.5"
+    assert normalize_remote_proxy_host("2001:db8::1") == "[2001:db8::1]"
+    assert normalize_remote_proxy_host("[2001:db8::1]") == "[2001:db8::1]"
+    for bad_proxy in ("http://remote", "remote:22", "root@remote", "-bad", "bad host", "user@host"):
+        with pytest.raises(ValidationError):
+            normalize_remote_proxy_host(bad_proxy)
+    assert resolve_remote_proxy_host("root@remote.example", "") == "remote.example"
+    assert resolve_remote_proxy_host("root@[2001:db8::1]", "") == "[2001:db8::1]"
+    assert resolve_remote_proxy_host("root@remote.example", "10.1.2.3") == "10.1.2.3"
     assert normalize_remote_ssh_port(2222) == 2222
     for bad_port in (0, 65536, 1.5, True, "abc"):
         with pytest.raises(ValidationError):
@@ -4165,6 +4147,23 @@ def test_remote_runtime_helpers_normalizers_and_ssh_options(tmp_path) -> None:
     assert base[-1] == REMOTE_SSH_TARGET
     assert REMOTE_KEY_PATH not in config.sanitize(f"Identity file {REMOTE_KEY_PATH} not accessible")
     assert "[ssh-key]" in config.sanitize(f"Identity file {REMOTE_KEY_PATH} not accessible")
+    assert config.proxy_host == "remote.example"
+    assert config.proxy_target(58900) == "http://remote.example:58900"
+    ipv6_config = RemoteBrowserConfig(
+        ssh_target="root@[2001:db8::10]",
+        ssh_port=22,
+        ssh_key_path=REMOTE_KEY_PATH,
+        data_root=REMOTE_DATA_ROOT,
+        home_root=REMOTE_HOME_ROOT,
+        port_pool_start=58900,
+        port_pool_end=58901,
+        cpus=6,
+        memory_mb=10240,
+        internal_base_url=REMOTE_INTERNAL_BASE,
+        known_hosts_path=str(tmp_path / "known_hosts"),
+    )
+    assert ipv6_config.proxy_host == "[2001:db8::10]"
+    assert ipv6_config.proxy_target(58900) == "http://[2001:db8::10]:58900"
 
 
 def test_remote_runtime_podman_unit_and_cpu_only() -> None:
@@ -4233,6 +4232,7 @@ def test_remote_config_api_validation_and_key_path_redaction(browser_app) -> Non
         assert current["browser_remote_cpus"] == 4
         assert current["browser_remote_memory_mb"] == 8192
         assert current["browser_remote_ssh_key_path_set"] is False
+        assert current["browser_remote_proxy_host"] == ""
         assert current["browser_remote_configured"] is False
         assert "browser_remote_ssh_key_path" not in current
 
@@ -4247,6 +4247,7 @@ def test_remote_config_api_validation_and_key_path_redaction(browser_app) -> Non
                 "browser_remote_ssh_target": REMOTE_SSH_TARGET,
                 "browser_remote_ssh_port": REMOTE_SSH_PORT,
                 "browser_remote_ssh_key_path": REMOTE_KEY_PATH,
+                "browser_remote_proxy_host": "10.0.0.50",
                 "browser_remote_data_root": REMOTE_DATA_ROOT,
                 "browser_remote_home_root": REMOTE_HOME_ROOT,
                 "browser_remote_port_pool": REMOTE_PORT_POOL,
@@ -4261,6 +4262,7 @@ def test_remote_config_api_validation_and_key_path_redaction(browser_app) -> Non
         assert body["browser_remote_ssh_target"] == REMOTE_SSH_TARGET
         assert body["browser_remote_ssh_port"] == REMOTE_SSH_PORT
         assert body["browser_remote_ssh_key_path_set"] is True
+        assert body["browser_remote_proxy_host"] == "10.0.0.50"
         assert body["browser_remote_configured"] is True
         assert body["browser_remote_data_root"] == REMOTE_DATA_ROOT
         assert body["browser_remote_home_root"] == REMOTE_HOME_ROOT
@@ -4287,6 +4289,7 @@ def test_remote_config_api_validation_and_key_path_redaction(browser_app) -> Non
         assert legacy.status_code == 200, legacy.text
         assert legacy.json()["browser_remote_ssh_target"] == REMOTE_SSH_TARGET
         assert legacy.json()["browser_remote_ssh_key_path_set"] is True
+        assert legacy.json()["browser_remote_proxy_host"] == "10.0.0.50"
         assert REMOTE_KEY_PATH not in legacy.text
 
         # 显式清除私钥路径（与设置互斥）。
@@ -4326,6 +4329,8 @@ def test_remote_config_api_validation_and_key_path_redaction(browser_app) -> Non
             {"browser_remote_ssh_target": "root"},
             {"browser_remote_ssh_port": 0},
             {"browser_remote_ssh_key_path": "relative/key"},
+            {"browser_remote_proxy_host": "http://remote.example"},
+            {"browser_remote_proxy_host": "remote.example:22"},
             {"browser_remote_data_root": "/"},
             {"browser_remote_home_root": "relative/home"},
             {"browser_remote_port_pool": "58900"},
@@ -4390,7 +4395,7 @@ def test_remote_preferences_require_configuration_and_default_is_local(browser_a
     assert docker.runs == []
 
 
-def test_remote_session_launches_container_stages_files_and_tunnels(
+def test_remote_session_launches_container_stages_files_and_direct_proxy(
     service, linux_home, wm_paths
 ) -> None:
     _configure_remote(service, home=linux_home)
@@ -4413,13 +4418,16 @@ def test_remote_session_launches_container_stages_files_and_tunnels(
     # 资源来自远端配置，不是本地 2C/2G。
     assert _arg_after(args, "--memory") == "10240m"
     assert _arg_after(args, "--cpus") == "6"
-    # 远端 Selkies 端口发布到远端回环；本地隧道端口另从本地隧道池分配。
+    # 远端 Selkies 端口直接发布到远端 0.0.0.0，不再有本地转发端口/隧道。
     state = service.browser._read_state("user1")
     assert state["runtime_kind"] == "remote"
+    assert state["port"] == 58900
     assert state["remote_port"] == 58900
-    assert 49900 <= state["port"] < 49950
-    assert _arg_after(args, "-p") == "127.0.0.1:58900:3000"
-    assert _env_value(args, "SELKIES_ALLOWED_ORIGINS") == f"http://127.0.0.1:{state['port']}"
+    assert state["remote_proxy_host"] == "remote.example"
+    assert state["remote_proxy_target"] == "http://remote.example:58900"
+    assert "tunnel_pid" not in state
+    assert _arg_after(args, "-p") == "0.0.0.0:58900:3000"
+    assert _env_value(args, "SELKIES_ALLOWED_ORIGINS") == "http://remote.example:58900"
 
     # home 挂载源 = 远端 home 根路径 + /linux_user，容器内仍挂到本机 identity.home。
     assert _mount_for(args, str(linux_home)) == (
@@ -4502,16 +4510,13 @@ def test_remote_session_launches_container_stages_files_and_tunnels(
     assert download_dir_script is not None
     assert REMOTE_HOME_ROOT in download_dir_script["command"]
 
-    # SSH 本地端口转发：local -> remote，状态记录 pid；代理仍连本机回环。
-    assert len(transport.tunnel_calls) == 1
-    tunnel = transport.tunnel_calls[0]
-    assert tunnel["local_port"] == state["port"]
-    assert tunnel["remote_port"] == 58900
-    assert state["tunnel_pid"] == tunnel["pid"]
+    # 代理、探测与 WS 握手直接连接远端 target；无 SSH 隧道进程。
     proxy = service.browser.require_proxy_target("user1")
     assert proxy is not None
-    assert proxy["target"] == f"http://127.0.0.1:{state['port']}"
+    assert proxy["target"] == "http://remote.example:58900"
     assert proxy["authorization"].startswith("Basic ")
+    assert not any("ssh -N -L" in item["command"] for item in transport.commands)
+    assert not hasattr(browser_remote, "SSHTunnelManager")
     assert service.browser.status("user1")["status"] == "running"
     assert service.browser.status("user1")["runtime_location"] == "remote"
 
@@ -4567,7 +4572,7 @@ def test_remote_runtime_switch_rebuilds_and_isolates_users(
     first_remote_cid = transport.runs[0]["container_id"]
     assert service.browser._read_state("user1")["runtime_kind"] == "remote"
 
-    # 与 user1 隔离：user2 保持本地，走本地 Docker，不触碰 SSH 隧道。
+    # 与 user1 隔离：user2 保持本地，走本地 Docker，不触碰 SSH。
     service.browser.ensure_session(
         "user2",
         user_name="用户二",
@@ -4581,7 +4586,7 @@ def test_remote_runtime_switch_rebuilds_and_isolates_users(
     assert service.browser._read_state("user2")["port"] != 58900
     assert len(transport.runs) == 1
 
-    # 分辨率变化：远程旧容器被停止并按新分辨率重建（端口/隧道重建）。
+    # 分辨率变化：远程旧容器被停止并按新分辨率重建。
     service.dsh_configs.save_browser_preferences("user1", resolution="1920x1080")
     service.browser.ensure_session(
         "user1",
@@ -4595,8 +4600,7 @@ def test_remote_runtime_switch_rebuilds_and_isolates_users(
     second_remote_cid = transport.runs[1]["container_id"]
     assert first_remote_cid not in transport.containers
     _assert_browser_stream_env(transport.runs[1]["args"], resolution="1920x1080")
-    assert transport.tunnels[transport.tunnel_calls[0]["pid"]].alive is False
-    assert len(transport.tunnel_calls) == 2
+    assert _arg_after(transport.runs[1]["args"], "-p") == "0.0.0.0:58900:3000"
 
     # 管理员修改远端 CPU/内存 -> digest 变化，下次进入重建并使用新资源。
     current = service.dsh_configs.get_runtime_config("root")
@@ -4706,9 +4710,143 @@ def test_remote_digest_tracks_runtime_remote_config_and_resolution(
         runtime_location="remote",
         remote_config=changed,
     )
+    # 代理主机变化同样进入 digest（代理目标与 SELKIES_ALLOWED_ORIGINS 都会变化）。
+    changed_proxy = RemoteBrowserConfig(
+        ssh_target=REMOTE_SSH_TARGET,
+        ssh_port=REMOTE_SSH_PORT,
+        ssh_key_path=REMOTE_KEY_PATH,
+        data_root=REMOTE_DATA_ROOT,
+        home_root=REMOTE_HOME_ROOT,
+        port_pool_start=58900,
+        port_pool_end=58901,
+        cpus=6,
+        memory_mb=10240,
+        internal_base_url=REMOTE_INTERNAL_BASE,
+        known_hosts_path=remote_config.known_hosts_path,
+        proxy_host="10.9.8.7",
+    )
+    assert base != service.browser._config_digest(
+        config,
+        REMOTE_INTERNAL_BASE,
+        None,
+        download_dir=download,
+        runtime_location="remote",
+        remote_config=changed_proxy,
+    )
 
 
-def test_remote_unreachable_preserves_state_reconnects_and_stop_all_isolation(
+def test_remote_proxy_target_probe_and_ws_headers_use_remote_host(
+    service, linux_home, wm_paths, monkeypatch
+) -> None:
+    _configure_remote(service, home=linux_home)
+    _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    service.browser._probe_http = service.browser._probe_selkies_http
+    captured: list[str] = []
+
+    class _Response:
+        status_code = 200
+
+    def fake_get(url, **kwargs):
+        captured.append(url)
+        return _Response()
+
+    monkeypatch.setattr(
+        "agent_bridge.agent_workspace.browser_service.httpx.get", fake_get
+    )
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    assert captured
+    assert "http://remote.example:58900/agent-browser/" in captured
+
+    # Remote port conflict probe uses remote SSH host; local probes stay loopback.
+    transport.busy_ports.add(58900)
+    runtime = service.browser._remote_runtime_for_config(
+        service.browser._remote_config(service.browser._config())
+    )
+    assert runtime.port_in_use(58900) is True
+    assert runtime.port_in_use(58901) is False
+
+    from agent_bridge.api.routes.workspace_browser import _ws_headers
+
+    class _Socket:
+        headers: dict[str, str] = {"user-agent": "pytest"}
+
+    headers = dict(_ws_headers(_Socket(), "http://remote.example:58900", "Basic abc"))
+    assert headers["host"] == "remote.example:58900"
+    assert headers["origin"] == "http://remote.example:58900"
+    assert headers["authorization"] == "Basic abc"
+
+
+def test_remote_proxy_host_override_drives_publish_origin_and_target(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home, browser_remote_proxy_host="10.20.30.40")
+    _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    args = transport.runs[0]["args"]
+    assert _arg_after(args, "-p") == "0.0.0.0:58900:3000"
+    assert _env_value(args, "SELKIES_ALLOWED_ORIGINS") == "http://10.20.30.40:58900"
+    proxy = service.browser.require_proxy_target("user1")
+    assert proxy is not None
+    assert proxy["target"] == "http://10.20.30.40:58900"
+    assert service.browser._read_state("user1")["remote_proxy_host"] == "10.20.30.40"
+
+
+def test_remote_port_conflict_skips_busy_port_and_run_failure_cleans_state(
+    service, linux_home, wm_paths
+) -> None:
+    _configure_remote(service, home=linux_home)
+    _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    transport.busy_ports.add(58900)
+    service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
+    )
+    state = service.browser._read_state("user1")
+    assert state["port"] == 58901
+    assert state["remote_port"] == 58901
+    assert state["remote_proxy_target"] == "http://remote.example:58901"
+    assert _arg_after(transport.runs[0]["args"], "-p") == "0.0.0.0:58901:3000"
+    assert _env_value(transport.runs[0]["args"], "SELKIES_ALLOWED_ORIGINS") == (
+        "http://remote.example:58901"
+    )
+
+    # 容器启动失败必须清理状态、容器与远端受管文件（下一次可重试）。
+    service.browser.stop_user_session("user1")
+    transport.run_error = "Error response from daemon: port is already allocated"
+    with pytest.raises(BackendUnavailable):
+        service.browser.ensure_session(
+            "user1",
+            user_name="用户一",
+            agent="dsh",
+            scope="personal",
+            profile_key=None,
+            target_path="/agent-workspace/",
+        )
+    assert service.browser._read_state("user1") is None
+
+
+def test_remote_unreachable_preserves_state_reuses_container_and_stop_all_isolation(
     service, linux_home, wm_paths
 ) -> None:
     _configure_remote(service, home=linux_home)
@@ -4723,17 +4861,9 @@ def test_remote_unreachable_preserves_state_reconnects_and_stop_all_isolation(
         target_path="/agent-workspace/",
     )
     assert len(transport.runs) == 1
-    state = service.browser._read_state("user1")
-    first_pid = state["tunnel_pid"]
-
-    # 隧道进程意外退出：代理访问会重连本地端口转发并更新状态。
-    transport.tunnels[first_pid].alive = False
     proxy = service.browser.require_proxy_target("user1")
     assert proxy is not None
-    assert len(transport.tunnel_calls) == 2
-    state = service.browser._read_state("user1")
-    assert state["tunnel_pid"] == transport.tunnel_calls[1]["pid"]
-    assert state["tunnel_pid"] != first_pid
+    assert proxy["target"] == "http://remote.example:58900"
 
     # 远端不可达：可用性明确报错，不删除状态，不误动本地与其他用户容器。
     transport.available = False
@@ -4779,7 +4909,7 @@ def test_remote_unreachable_preserves_state_reconnects_and_stop_all_isolation(
     assert service.browser._read_state("user1") is not None
     assert docker.containers[docker.runs[0]["container_id"]]["running"] is False
 
-    # 远端恢复后复用原状态/容器并重建隧道，不重复启动容器。
+    # 远端恢复后复用原状态/容器，不重复启动容器。
     transport.available = True
     service.browser._clear_availability_cache()
     service.browser._autostart_suppressed_until.clear()
@@ -4792,11 +4922,10 @@ def test_remote_unreachable_preserves_state_reconnects_and_stop_all_isolation(
         target_path="/agent-workspace/",
     )
     assert len(transport.runs) == 1
-    assert len(transport.tunnel_calls) == 3
     assert service.browser._read_state("user1")["status"] == "running"
 
 
-def test_remote_recover_cleans_containers_files_state_and_tunnels(
+def test_remote_recover_cleans_containers_files_and_state(
     service, linux_home, wm_paths
 ) -> None:
     _configure_remote(service, home=linux_home)
@@ -4815,14 +4944,14 @@ def test_remote_recover_cleans_containers_files_state_and_tunnels(
             target_path="/agent-workspace/",
         )
     assert len(transport.runs) == 2
-    assert {call["remote_port"] for call in transport.tunnel_calls} == {58900, 58901}
-    tunnel_pids = [call["pid"] for call in transport.tunnel_calls]
+    states = service.browser._all_states()
+    assert sorted(int(state["remote_port"]) for state in states) == [58900, 58901]
+    assert all(state["port"] == state["remote_port"] for state in states)
     result = service.browser.recover()
     assert result == {"stopped": 2, "cleaned": 2}
     assert transport.containers == {}
     assert service.browser._read_state("user1") is None
     assert service.browser._read_state("user2") is None
-    assert all(not transport.tunnels[pid].alive for pid in tunnel_pids)
     cleanup_scripts = [
         item["command"] for item in transport.scripts()
         if "rm -f" in item["command"] or "rm -rf" in item["command"]
@@ -4904,6 +5033,7 @@ def test_remote_status_api_requires_admin_and_hides_key_path(
         assert body["reason"] == ""
         assert body["ssh_target"] == REMOTE_SSH_TARGET
         assert body["ssh_port"] == REMOTE_SSH_PORT
+        assert body["proxy_host"] == "remote.example"
         assert body["cpus"] == 6
         assert body["memory_mb"] == 10240
         assert body["runtime"]["runtime"] == "docker"
@@ -4921,273 +5051,74 @@ def test_remote_status_api_requires_admin_and_hides_key_path(
         assert REMOTE_KEY_PATH not in failed.text
 
 
-def _remote_tunnel_config(tmp_path: Path) -> RemoteBrowserConfig:
-    return RemoteBrowserConfig(
-        ssh_target=REMOTE_SSH_TARGET,
-        ssh_port=REMOTE_SSH_PORT,
-        ssh_key_path=REMOTE_KEY_PATH,
-        data_root=REMOTE_DATA_ROOT,
-        home_root=REMOTE_HOME_ROOT,
-        port_pool_start=58900,
-        port_pool_end=58949,
-        cpus=6,
-        memory_mb=10240,
-        internal_base_url=REMOTE_INTERNAL_BASE,
-        known_hosts_path=str(tmp_path / "known_hosts"),
-    )
-
-
-def _tunnel_identity(
-    config: RemoteBrowserConfig,
-    local_port: int,
-    remote_port: int,
-    *,
-    marker: str | None = None,
-) -> dict:
-    forward = f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"
-    args = [
-        "/usr/bin/ssh",
-        "-N",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        f"UserKnownHostsFile={config.known_hosts_path}",
-        "-i",
-        config.ssh_key_path,
-        "-p",
-        str(config.ssh_port),
-        config.ssh_target,
-        "-L",
-        forward,
-    ]
-    return {
-        "uid": os.geteuid(),
-        "args": args,
-        "environ": {
-            browser_remote.BROWSER_TUNNEL_MARK_ENV: (
-                marker
-                if marker is not None
-                else browser_remote.tunnel_marker(config, local_port, remote_port)
-            )
-        },
-    }
-
-
-def test_remote_tunnel_identity_marker_validation(tmp_path) -> None:
-    config = _remote_tunnel_config(tmp_path)
-    local_port, remote_port = 49900, 58900
-    marker = browser_remote.tunnel_marker(config, local_port, remote_port)
-    assert marker.startswith(browser_remote.tunnel_marker_prefix(config.known_hosts_path))
-    assert browser_remote._parse_tunnel_marker(marker) == (
-        config.ssh_target,
-        config.ssh_port,
-        local_port,
-        remote_port,
-    )
-    expected = browser_remote.TunnelIdentityExpectation.from_config(
-        config, local_port, remote_port
-    )
-    identity = _tunnel_identity(config, local_port, remote_port)
-    assert browser_remote._identity_matches(identity, expected) is True
-
-    # 目标/端口/转发/私钥/known_hosts/环境标记/uid 任一不匹配都不能视为本隧道。
-    bad_variants = []
-    other_config = _remote_tunnel_config(tmp_path / "other")
-    bad_variants.append(_tunnel_identity(other_config, local_port, remote_port))
-    wrong_target = _tunnel_identity(config, local_port, remote_port)
-    wrong_target["args"][wrong_target["args"].index(config.ssh_target)] = "root@other.example"
-    bad_variants.append(wrong_target)
-    wrong_port = _tunnel_identity(config, local_port, remote_port)
-    wrong_port["args"][wrong_port["args"].index("-p") + 1] = "2223"
-    bad_variants.append(wrong_port)
-    wrong_forward = _tunnel_identity(config, local_port, remote_port)
-    wrong_forward["args"][wrong_forward["args"].index("-L") + 1] = (
-        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port + 1}"
-    )
-    bad_variants.append(wrong_forward)
-    wrong_key = _tunnel_identity(config, local_port, remote_port)
-    wrong_key["args"][wrong_key["args"].index("-i") + 1] = "/root/.ssh/other-key"
-    bad_variants.append(wrong_key)
-    wrong_hosts = _tunnel_identity(config, local_port, remote_port)
-    wrong_hosts["args"][wrong_hosts["args"].index(
-        f"UserKnownHostsFile={config.known_hosts_path}"
-    )] = "UserKnownHostsFile=/tmp/other-known-hosts"
-    bad_variants.append(wrong_hosts)
-    wrong_marker = _tunnel_identity(config, local_port, remote_port, marker="other-marker")
-    bad_variants.append(wrong_marker)
-    wrong_uid = _tunnel_identity(config, local_port, remote_port)
-    wrong_uid["uid"] = os.geteuid() + 1
-    bad_variants.append(wrong_uid)
-    missing_marker = _tunnel_identity(config, local_port, remote_port)
-    missing_marker["environ"] = {}
-    bad_variants.append(missing_marker)
-    no_environ = _tunnel_identity(config, local_port, remote_port)
-    no_environ["environ"] = None
-    bad_variants.append(no_environ)
-    not_ssh = _tunnel_identity(config, local_port, remote_port)
-    not_ssh["args"][0] = "/usr/bin/python3"
-    bad_variants.append(not_ssh)
-    for bad in bad_variants:
-        assert browser_remote._identity_matches(bad, expected) is False
-
-    # 非 Linux 的 ps 回退只有命令行字符串时仍按完整参数校验。
-    raw = _tunnel_identity(config, local_port, remote_port)
-    raw_identity = {
-        "uid": os.geteuid(),
-        "args": None,
-        "raw_args": " ".join(raw["args"]),
-        "environ": raw["environ"],
-    }
-    assert browser_remote._identity_matches(raw_identity, expected) is True
-    raw_identity["raw_args"] = raw_identity["raw_args"].replace(
-        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
-        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port + 1}",
-    )
-    assert browser_remote._identity_matches(raw_identity, expected) is False
-
-
-def test_remote_tunnel_manager_skips_reused_pid_and_kills_owned_tunnel(
-    tmp_path, monkeypatch
+def test_remote_legacy_state_with_tunnel_pid_is_ignored_and_rebuilt(
+    service, linux_home, wm_paths
 ) -> None:
-    config = _remote_tunnel_config(tmp_path)
-    local_port, remote_port = 49900, 58900
-    expected = browser_remote.TunnelIdentityExpectation.from_config(
-        config, local_port, remote_port
+    _configure_remote(service, home=linux_home)
+    _install_fakes(service, home=linux_home)
+    transport = _install_remote_fakes(service, home=linux_home)
+    legacy_state = {
+        "user_id": "user1",
+        "group_key": "groupa",
+        "linux_user": "linuxgroup",
+        "agent": "dsh",
+        "scope": "personal",
+        "profile_key": None,
+        "runtime_kind": "remote",
+        "container_id": "legacy-cid-1",
+        "container_name": "legacy-container",
+        "port": 49900,
+        "remote_port": 58900,
+        "tunnel_pid": 4242,
+        "remote_endpoint": REMOTE_SSH_TARGET,
+        "remote_ssh_port": REMOTE_SSH_PORT,
+        "remote_key_path": REMOTE_KEY_PATH,
+        "remote_data_root": REMOTE_DATA_ROOT,
+        "remote_home_root": REMOTE_HOME_ROOT,
+        "remote_port_pool": REMOTE_PORT_POOL,
+        "cpus": 6,
+        "memory_mb": 10240,
+        "internal_base_url": REMOTE_INTERNAL_BASE,
+        "selkies_password": "legacy-password",
+        "secret_file": f"{REMOTE_DATA_ROOT}/secrets/u.selkies-password",
+        "config_digest": "legacy-digest",
+    }
+    service.browser._write_state("user1", legacy_state)
+    transport.containers["legacy-cid-1"] = {
+        "running": True,
+        "name": "legacy-container",
+        "labels": [],
+        "args": [],
+    }
+
+    # 旧 state 的 tunnel_pid 直接忽略，不尝试终止任何进程；服务端口取 remote_port。
+    loaded = service.browser._read_state("user1")
+    assert loaded is not None
+    assert "tunnel_pid" not in loaded
+    assert service.browser._state_service_port(loaded) == 58900
+    assert service.browser._state_proxy_target(loaded) == "http://remote.example:58900"
+    assert not hasattr(browser_remote, "recover_orphan_tunnels")
+    assert not hasattr(browser_remote, "SSHTunnelManager")
+
+    # 旧 digest 不含直连代理字段：下一次进入停止旧容器并按新架构重建。
+    session = service.browser.ensure_session(
+        "user1",
+        user_name="用户一",
+        agent="dsh",
+        scope="personal",
+        profile_key=None,
+        target_path="/agent-workspace/",
     )
-    matching = _tunnel_identity(config, local_port, remote_port)
-    signals: list[tuple[int, int]] = []
-    alive: dict[int, bool] = {4242: True, 4243: True, 4244: True}
-
-    monkeypatch.setattr(browser_remote, "_pid_alive", lambda pid: alive.get(int(pid), False))
-    monkeypatch.setattr(
-        browser_remote,
-        "_process_identity",
-        lambda pid: matching if alive.get(int(pid)) else None,
+    assert session["status"] == "running"
+    assert "legacy-cid-1" not in transport.containers
+    assert len(transport.runs) == 1
+    assert _arg_after(transport.runs[0]["args"], "-p") == "0.0.0.0:58900:3000"
+    saved = json.loads(
+        service.browser._state_path("user1").read_text(encoding="utf-8")
     )
-
-    def fake_kill(pid: int, sig: int) -> bool:
-        signals.append((int(pid), int(sig)))
-        if sig in {signal.SIGTERM, signal.SIGKILL} and int(pid) in {4243, 4244}:
-            if int(pid) == 4243 and sig == signal.SIGTERM:
-                alive[4243] = False
-            if int(pid) == 4244 and sig == signal.SIGKILL:
-                alive[4244] = False
-        return True
-
-    monkeypatch.setattr(browser_remote, "_kill_signal", fake_kill)
-    manager = browser_remote.SSHTunnelManager()
-
-    # 旧状态中的 PID 已被无关进程复用：不视为存活，清理状态时也不得发信号。
-    reused = _tunnel_identity(config, local_port, remote_port, marker="reused-other-instance")
-    monkeypatch.setattr(
-        browser_remote,
-        "_process_identity",
-        lambda pid: reused if int(pid) == 4242 and alive.get(4242) else (
-            matching if alive.get(int(pid)) else None
-        ),
-    )
-    assert manager.is_alive(4242, expected=expected) is False
-    assert manager.close(4242, expected=expected, grace_seconds=0.01) is True
-    assert alive[4242] is True
-    assert signals == []
-
-    # 无身份校验条件时既不判活也不发信号。
-    assert manager.is_alive(4242, expected=None) is False
-    assert manager.close(4242, expected=None) is True
-    assert signals == []
-
-    # 身份匹配：先 SIGTERM，进程退出后不再升级。
-    assert manager.is_alive(4243, expected=expected) is True
-    assert manager.close(4243, expected=expected, grace_seconds=0.02) is True
-    assert alive[4243] is False
-    assert signals == [(4243, signal.SIGTERM)]
-
-    # 忽略 SIGTERM 的匹配进程升级 SIGKILL。
-    signals.clear()
-    assert manager.is_alive(4244, expected=expected) is True
-    assert manager.close(4244, expected=expected, grace_seconds=0.01) is True
-    assert alive[4244] is False
-    assert signals == [(4244, signal.SIGTERM), (4244, signal.SIGKILL)]
-
-
-def test_remote_transport_start_tunnel_sets_identity_marker(tmp_path, monkeypatch) -> None:
-    config = _remote_tunnel_config(tmp_path)
-    captured: dict = {}
-
-    class FakePopen:
-        pid = 7654
-
-        def poll(self):
-            return None
-
-        def terminate(self):
-            pass
-
-        def wait(self, timeout=None):
-            return 0
-
-        def kill(self):
-            pass
-
-    def fake_popen(argv, **kwargs):
-        captured["argv"] = list(argv)
-        captured["kwargs"] = kwargs
-        return FakePopen()
-
-    monkeypatch.setattr(browser_remote.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(
-        SSHTransport, "_local_port_listening", staticmethod(lambda port: True)
-    )
-    transport = SSHTransport(config)
-    handle = transport.start_tunnel(49900, 58900)
-    assert handle.pid == 7654
-    argv = captured["argv"]
-    assert argv[0] == "ssh"
-    assert "-N" in argv
-    assert argv[argv.index("-L") + 1] == "127.0.0.1:49900:127.0.0.1:58900"
-    assert config.ssh_target in argv
-    assert f"UserKnownHostsFile={config.known_hosts_path}" in argv
-    env = captured["kwargs"]["env"]
-    assert env[browser_remote.BROWSER_TUNNEL_MARK_ENV] == browser_remote.tunnel_marker(
-        config, 49900, 58900
-    )
-
-
-def test_remote_recover_orphan_tunnels_by_identity_marker(tmp_path, monkeypatch) -> None:
-    config = _remote_tunnel_config(tmp_path)
-    local_port, remote_port = 49900, 58900
-    good = _tunnel_identity(config, local_port, remote_port)
-    wrong_target = _tunnel_identity(config, local_port, remote_port)
-    wrong_target["args"][wrong_target["args"].index(config.ssh_target)] = "root@other.example"
-    other_instance = _tunnel_identity(
-        _remote_tunnel_config(tmp_path / "other"), local_port, remote_port
-    )
-    identities = {555: good, 556: wrong_target, 557: other_instance}
-    alive = {555: True, 556: True, 557: True}
-    signals: list[tuple[int, int]] = []
-
-    monkeypatch.setattr(
-        browser_remote,
-        "_iter_process_identities",
-        lambda: [(pid, identity) for pid, identity in identities.items()],
-    )
-    monkeypatch.setattr(browser_remote, "_pid_alive", lambda pid: alive.get(int(pid), False))
-    monkeypatch.setattr(
-        browser_remote,
-        "_process_identity",
-        lambda pid: identities.get(int(pid)) if alive.get(int(pid)) else None,
-    )
-
-    def fake_kill(pid: int, sig: int) -> bool:
-        signals.append((int(pid), int(sig)))
-        if sig == signal.SIGTERM:
-            alive[int(pid)] = False
-        return True
-
-    monkeypatch.setattr(browser_remote, "_kill_signal", fake_kill)
-    assert browser_remote.recover_orphan_tunnels(config.known_hosts_path) == 1
-    assert signals == [(555, signal.SIGTERM)]
-    assert alive == {555: False, 556: True, 557: True}
+    assert "tunnel_pid" not in saved
+    assert saved["port"] == saved["remote_port"] == 58900
+    assert saved["remote_proxy_target"] == "http://remote.example:58900"
 
 
 def test_remote_bootstrap_cookie_secure_uses_effective_internal_base(browser_app) -> None:

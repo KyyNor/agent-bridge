@@ -48,6 +48,7 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
     browser_remote_ssh_port: config?.browser_remote_ssh_port ?? 22,
     browser_remote_ssh_key_path: '',
     clear_browser_remote_ssh_key_path: false,
+    browser_remote_proxy_host: config?.browser_remote_proxy_host ?? '',
     browser_remote_data_root: config?.browser_remote_data_root ?? '/var/lib/agent-bridge/browser',
     browser_remote_home_root: config?.browser_remote_home_root ?? '',
     browser_remote_port_pool: config?.browser_remote_port_pool ?? '58900-58949',

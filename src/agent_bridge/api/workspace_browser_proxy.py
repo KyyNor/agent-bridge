@@ -1,7 +1,7 @@
 """远程浏览器 Selkies HTTP 反向代理。
 
 用户浏览器只访问 Agent Bridge 的 ``/agent-browser/**``；代理按当前登录用户解析
-已登记的本地容器端口（只来自 :class:`BrowserContainerService` 状态），复用
+已登记的 Selkies 上游（本地容器回环端口，或远端运行时直连的远端主机端口），复用
 dashboard 代理的流式骨架转发 HTTP/SSE，并改写 Location、剥离平台 Cookie 与
 Origin。引导端点 ``/agent-browser/bootstrap`` 交给内层路由处理（票据鉴权）。
 WebSocket 由 :mod:`agent_bridge.api.routes.workspace_browser` 的 FastAPI WS 路由

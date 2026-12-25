@@ -1494,6 +1494,8 @@ export interface DshRuntimeConfig {
   browser_remote_ssh_target: string
   browser_remote_ssh_port: number
   browser_remote_ssh_key_path_set: boolean
+  /** Agent Bridge 直连远端 Selkies 端口的可选主机；留空沿用 SSH host。 */
+  browser_remote_proxy_host: string
   browser_remote_data_root: string
   browser_remote_home_root: string
   browser_remote_port_pool: string
@@ -1544,6 +1546,7 @@ export interface DshRuntimeConfigUpdate {
   /** 留空保持不变；显式清除需同时传 clear_browser_remote_ssh_key_path。 */
   browser_remote_ssh_key_path?: string | null
   clear_browser_remote_ssh_key_path?: boolean
+  browser_remote_proxy_host?: string
   browser_remote_data_root?: string
   browser_remote_home_root?: string
   browser_remote_port_pool?: string
@@ -1718,6 +1721,7 @@ export interface WorkspaceBrowserRemoteStatus {
   runtime: WorkspaceBrowserRemoteRuntimeStatus | null
   ssh_target?: string
   ssh_port?: number
+  proxy_host?: string
   data_root?: string
   home_root?: string
   port_pool?: string

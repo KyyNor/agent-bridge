@@ -55,6 +55,7 @@ export interface WorkspaceRuntimeFormState {
   browser_remote_ssh_port: number
   browser_remote_ssh_key_path: string
   clear_browser_remote_ssh_key_path: boolean
+  browser_remote_proxy_host: string
   browser_remote_data_root: string
   browser_remote_home_root: string
   browser_remote_port_pool: string
@@ -170,6 +171,7 @@ function createRuntimeForm(config?: DshRuntimeConfig): WorkspaceRuntimeFormState
     browser_remote_ssh_port: fields.browser_remote_ssh_port,
     browser_remote_ssh_key_path: fields.browser_remote_ssh_key_path,
     clear_browser_remote_ssh_key_path: fields.clear_browser_remote_ssh_key_path,
+    browser_remote_proxy_host: fields.browser_remote_proxy_host,
     browser_remote_data_root: fields.browser_remote_data_root,
     browser_remote_home_root: fields.browser_remote_home_root,
     browser_remote_port_pool: fields.browser_remote_port_pool,
@@ -305,6 +307,7 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       browser_remote_ssh_port: state.form.browser_remote_ssh_port,
       browser_remote_ssh_key_path: state.form.browser_remote_ssh_key_path,
       clear_browser_remote_ssh_key_path: state.form.clear_browser_remote_ssh_key_path,
+      browser_remote_proxy_host: state.form.browser_remote_proxy_host,
       browser_remote_data_root: state.form.browser_remote_data_root,
       browser_remote_home_root: state.form.browser_remote_home_root,
       browser_remote_port_pool: state.form.browser_remote_port_pool,

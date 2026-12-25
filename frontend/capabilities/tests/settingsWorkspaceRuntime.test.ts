@@ -64,6 +64,7 @@ function draft(overrides: Partial<WorkspaceRuntimeDraft> = {}): WorkspaceRuntime
     browser_remote_ssh_port: 2222,
     browser_remote_ssh_key_path: ' /root/.ssh/key ',
     clear_browser_remote_ssh_key_path: false,
+    browser_remote_proxy_host: ' 10.0.0.2 ',
     browser_remote_data_root: ' /var/lib/ab-remote ',
     browser_remote_home_root: ' /mnt/nfs/home ',
     browser_remote_port_pool: ' 58900-58949 ',
@@ -95,6 +96,7 @@ test('工作台运行配置保存载荷保留全部字段、裁剪文本并过�
   assert.equal(payload.browser_remote_ssh_port, 2222)
   assert.equal(payload.browser_remote_ssh_key_path, '/root/.ssh/key')
   assert.equal(payload.clear_browser_remote_ssh_key_path, false)
+  assert.equal(payload.browser_remote_proxy_host, '10.0.0.2')
   assert.equal(payload.browser_remote_data_root, '/var/lib/ab-remote')
   assert.equal(payload.browser_remote_home_root, '/mnt/nfs/home')
   assert.equal(payload.browser_remote_port_pool, '58900-58949')
@@ -117,6 +119,7 @@ test('工作台运行配置脏检查包含本次密码与清除开关、忽略�
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ aiVisionPassword: 'secret' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ clearAiVisionPassword: true })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_memory_mb: 4096 })))
+  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_remote_proxy_host: '10.0.0.3' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_mode: 'off' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_device: '0' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_method: 'gpus' })))
