@@ -204,24 +204,73 @@ async function run({ app, electron, controller }) {
     report.checks.pasteErrorMovedContentView =
       boundsDuringPastePanel.y > baseBounds.y && boundsAfterPastePanel.y === baseBounds.y;
 
-    // 「+」/ Ctrl+T 打开粘贴直达面板而不是自动新建 Agent Bridge 页面
+    // 「+」/ Ctrl+T 打开独立下拉弹窗（覆盖在上层，不挤占下方 WebContentsView 空间）
     const tabsBeforePlus = controller.tabs.length;
-    const plusCheck = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
-      document.getElementById('btn-new-tab').click();
-      await new Promise((r) => setTimeout(r, 80));
-      const panelVisible = !document.getElementById('paste-panel').hidden;
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      return { panelVisible };
+    const boundsBeforePlusMenu = controller.getActiveTab().view.getBounds();
+    await controller.shellWindow.webContents.executeJavaScript(`document.getElementById('btn-new-tab').click()`);
+    const waitMenuReady = async () => {
+      const win = controller.getAgentsMenuWindow ? controller.getAgentsMenuWindow() : null;
+      if (!win || win.isDestroyed() || win.webContents.isLoading()) return null;
+      const ready = await win.webContents
+        .executeJavaScript(`document.querySelectorAll('.agents-menu-item').length === 4`)
+        .catch(() => false);
+      return ready ? win : null;
+    };
+    const menuWindow = await waitFor('新建工作台下拉弹窗', 4000, waitMenuReady);
+    const plusCheck = await menuWindow.webContents.executeJavaScript(`(() => {
+      const items = Array.from(document.querySelectorAll('.agents-menu-item'));
+      const menu = document.querySelector('.agents-menu');
+      return {
+        agents: items.map((el) => el.getAttribute('data-agent')),
+        labels: items.map((el) => el.textContent.trim()),
+        flexDirection: menu ? getComputedStyle(menu).flexDirection : '',
+        optionKeys: document.querySelectorAll('.agent-option-key').length,
+        menuUrl: location.href,
+      };
     })()`);
-    await waitFor('粘贴面板收起', 3000, async () => {
-      const clean = await controller.shellWindow.webContents.executeJavaScript(
-        `document.getElementById('paste-panel').hidden === true && document.getElementById('toast').hidden === true`,
-      );
-      return clean ? true : null;
-    });
     await sleep(120);
-    report.checks.plusOpensPastePanel =
-      plusCheck.panelVisible === true && controller.tabs.length === tabsBeforePlus;
+    const boundsDuringPlusMenu = controller.getActiveTab().view.getBounds();
+    report.checks.plusOpensAgentMenu =
+      ['dsh', 'pi', 'dshbot', 'orca'].every((agent) => plusCheck.agents.includes(agent)) &&
+      plusCheck.labels.join('|') === 'DeepSeek Harness|Pi Agent|DSH Bots|Orca' &&
+      plusCheck.flexDirection === 'column' &&
+      plusCheck.optionKeys === 0 &&
+      controller.tabs.length === tabsBeforePlus;
+    report.checks.agentMenuFloatsOverContent =
+      boundsDuringPlusMenu.y === boundsBeforePlusMenu.y &&
+      plusCheck.menuUrl.includes('agents-menu.html');
+    // Esc 关闭弹窗
+    await menuWindow.webContents.executeJavaScript(
+      `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`,
+    );
+    await waitFor('新建工作台弹窗关闭', 3000, () =>
+      controller.getAgentsMenuWindow() ? null : true,
+    );
+    await sleep(320);
+
+    // 点击菜单里的 Pi Agent：新建对应工作台标签并自动关闭弹窗
+    const tabsBeforeAgentPick = controller.tabs.length;
+    await controller.shellWindow.webContents.executeJavaScript(`document.getElementById('btn-new-tab').click()`);
+    const menuWindow2 = await waitFor('再次打开新建工作台弹窗', 4000, waitMenuReady);
+    await menuWindow2.webContents.executeJavaScript(
+      `document.querySelector('.agents-menu-item[data-agent="pi"]').click()`,
+    );
+    const agentTab = await waitFor('新建 Pi 工作台标签', 5000, async () => {
+      if (controller.tabs.length !== tabsBeforeAgentPick + 1) return null;
+      const candidate = controller.tabs[controller.tabs.length - 1];
+      let url = '';
+      try {
+        url = candidate.view.webContents.getURL();
+      } catch {
+        url = '';
+      }
+      if (!url.includes('/agent-bridge/workspace/live') || !url.includes('agent=pi')) return null;
+      return controller.getAgentsMenuWindow() ? null : { tab: candidate, url };
+    });
+    report.checks.agentMenuOpensTab = agentTab.url.includes('mode=web') && agentTab.url.includes('scope=personal');
+    controller.closeTab(agentTab.tab.id);
+    controller.activateTab(opened.tab.id);
+    await sleep(150);
 
     // 验证顶部提示条（notice-bar）显示时会把 WebContentsView 下移，不被遮挡
     const noticeBaseBounds = controller.getActiveTab().view.getBounds();
@@ -267,6 +316,29 @@ async function run({ app, electron, controller }) {
     });
     report.checks.headerMergedIntoTopbar = true;
     report.checks.mergedHeaderTitle = headerMerge.tabTitle;
+    // e2e 服务端没有可用的 DSH 组配置，页面可能停留在启动/错误态而不渲染页内 profile 徽标；
+    // 这里向页内顶栏补一个 profile 节点，验证「页内徽标 → 主进程 → 顶栏徽标」链路。
+    await page.executeJavaScript(`(() => {
+      const header = document.querySelector('[data-workspace-live-header]');
+      if (!header) return;
+      let span = header.querySelector('[data-workspace-live-profile]');
+      if (!span) {
+        span = document.createElement('span');
+        span.setAttribute('data-workspace-live-profile', '');
+        header.firstElementChild.appendChild(span);
+      }
+      span.textContent = '未注入能力平面';
+    })()`);
+    const profileBadgeCheck = await waitFor('顶栏显示能力平面提示', 5000, async () => {
+      const value = await controller.shellWindow.webContents.executeJavaScript(`(() => {
+        const el = document.getElementById('profile-badge');
+        return { hidden: el.hidden, text: el.textContent };
+      })()`);
+      if (!value.hidden && /能力平面/.test(value.text)) return value;
+      return null;
+    });
+    report.checks.profileBadgeRestored = true;
+    report.checks.profileBadgeText = profileBadgeCheck.text;
 
     const runtime = await page.executeJavaScript(`({
       isSecureContext: window.isSecureContext === true,
@@ -385,18 +457,18 @@ async function run({ app, electron, controller }) {
     const extraTab = controller.tabs[controller.tabs.length - 1];
     if (extraTab && extraTab.id !== opened.tab.id) controller.closeTab(extraTab.id);
 
-    // 3) 壳层 UI：状态胶囊、拦截徽章与展开弹层（WebContentsView 随之下移）
+    // 3) 壳层 UI：已拦截计数胶囊与展开弹层（WebContentsView 随之下移）
     const shellCheck = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
       const status = document.getElementById('status-text').textContent;
-      const badge = document.getElementById('block-badge');
-      const badgeText = badge.textContent;
-      const badgeVisible = !badge.hidden;
-      badge.click();
+      const pill = document.getElementById('status-pill');
+      const pillVisible = pill.getBoundingClientRect().width > 0;
+      pill.click();
       await new Promise((r) => setTimeout(r, 120));
       const blocksPanel = document.getElementById('blocks-panel');
       const blocksVisible = !blocksPanel.hidden;
       const blocksText = document.getElementById('blocks-list').textContent;
-      return { status, badgeText, badgeVisible, blocksVisible, blocksText };
+      const targetText = document.getElementById('blocks-target').textContent;
+      return { status, pillVisible, blocksVisible, blocksText, targetText };
     })()`);
     await sleep(120);
     const boundsWhilePanelOpen = controller.getActiveTab().view.getBounds();
@@ -410,8 +482,10 @@ async function run({ app, electron, controller }) {
       boundsWhilePanelOpen,
       boundsAfterPanelClose,
     };
-    report.checks.shellStatusHasIsolated = shellCheck.status.includes('已隔离');
-    report.checks.shellBadgeShowsCount = shellCheck.badgeVisible && shellCheck.badgeText.includes('已拦截');
+    report.checks.shellStatusShowsBlockCount =
+      shellCheck.pillVisible && shellCheck.status.trim() === `已拦截 ${controller.getBlockCount()}`;
+    report.checks.shellBlocksTargetShowsServer =
+      shellCheck.targetText === origin;
     report.checks.shellBlocksPanelOpened = shellCheck.blocksVisible && shellCheck.blocksText.includes('dshfind.com');
     report.checks.shellPanelMovedContentView = boundsWhilePanelOpen.y > boundsAfterPanelClose.y;
 
@@ -451,7 +525,9 @@ async function run({ app, electron, controller }) {
       report.checks.themeToggleWorks &&
       report.checks.pasteButtonTogglesPanel &&
       report.checks.headerMergedIntoTopbar &&
-      report.checks.plusOpensPastePanel &&
+      report.checks.plusOpensAgentMenu &&
+      report.checks.agentMenuFloatsOverContent &&
+      report.checks.agentMenuOpensTab &&
       report.checks.manualInvalidCheck &&
       report.checks.manualInvalidCheck.errorVisible &&
       report.checks.pasteErrorMovedContentView &&
@@ -475,8 +551,9 @@ async function run({ app, electron, controller }) {
       report.checks.navigationPrevented &&
       report.checks.blockLogHasDshfind &&
       report.checks.blockLogHasOtherPort &&
-      report.checks.shellStatusHasIsolated &&
-      report.checks.shellBadgeShowsCount &&
+      report.checks.profileBadgeRestored &&
+      report.checks.shellStatusShowsBlockCount &&
+      report.checks.shellBlocksTargetShowsServer &&
       report.checks.shellBlocksPanelOpened &&
       report.checks.shellPanelMovedContentView &&
       (!report.checks.mockStatsBefore || report.checks.mockStatsBefore.hits === 0) &&

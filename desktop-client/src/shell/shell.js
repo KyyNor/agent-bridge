@@ -11,9 +11,11 @@
   const btnNewTab = document.getElementById('btn-new-tab');
   const btnPaste = document.getElementById('btn-paste');
   const btnTheme = document.getElementById('btn-theme');
+  const profileBadge = document.getElementById('profile-badge');
+  const statusPill = document.getElementById('status-pill');
   const statusDot = document.getElementById('status-dot');
   const statusText = document.getElementById('status-text');
-  const blockBadge = document.getElementById('block-badge');
+  const blocksTarget = document.getElementById('blocks-target');
   const panelSlot = document.getElementById('panel-slot');
   const pastePanel = document.getElementById('paste-panel');
   const pasteInput = document.getElementById('paste-input');
@@ -63,9 +65,30 @@
 
   function syncPanelButtons() {
     if (!btnPaste) return;
-    const open = activePanel === 'paste';
-    btnPaste.classList.toggle('active', open);
-    btnPaste.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const pasteOpen = activePanel === 'paste';
+    btnPaste.classList.toggle('active', pasteOpen);
+    btnPaste.setAttribute('aria-expanded', pasteOpen ? 'true' : 'false');
+  }
+
+  let agentsMenuOpen = false;
+  let lastAgentsMenuClosedAt = 0;
+
+  function agentsMenuAnchor() {
+    const rect = btnNewTab.getBoundingClientRect();
+    return {
+      x: Math.round(rect.left),
+      y: Math.round(rect.bottom + 4),
+      width: Math.round(rect.width),
+    };
+  }
+
+  function toggleAgentsMenu() {
+    if (agentsMenuOpen) {
+      api.closeAgentsMenu();
+      return;
+    }
+    if (Date.now() - lastAgentsMenuClosedAt < 250) return;
+    Promise.resolve(api.openAgentsMenu(agentsMenuAnchor())).catch(() => {});
   }
 
   applyTheme(readStoredTheme());
@@ -222,6 +245,12 @@
 
   function renderBlocks(state) {
     const blocks = state && Array.isArray(state.recentBlocks) ? state.recentBlocks : [];
+    const server = (state && state.server) || {};
+    const host = server.host || '';
+    const displayHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    if (blocksTarget) {
+      blocksTarget.textContent = host ? `http://${displayHost}:${server.port}` : '未配置';
+    }
     blocksList.textContent = '';
     if (!blocks.length) {
       const empty = document.createElement('div');
@@ -287,18 +316,17 @@
     btnForward.disabled = !active || !active.canGoForward;
     btnReload.disabled = !active;
 
-    const server = state.server || {};
-    const host = server.host || '';
-    const displayHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-    statusText.textContent = `已隔离 · ${displayHost}:${server.port}`;
-    statusDot.classList.remove('warn');
-    statusDot.classList.add('green');
-    if (state.blockCount > 0) {
-      blockBadge.hidden = false;
-      blockBadge.textContent = `已拦截 ${state.blockCount}`;
-    } else {
-      blockBadge.hidden = true;
-      blockBadge.textContent = '已拦截 0';
+    statusText.textContent = `已拦截 ${state.blockCount || 0}`;
+    statusDot.classList.toggle('warn', (state.blockCount || 0) > 0);
+    statusDot.classList.toggle('green', (state.blockCount || 0) === 0);
+    if (statusPill) {
+      statusPill.classList.toggle('has-blocks', (state.blockCount || 0) > 0);
+    }
+    const profileLabel = active && active.profileLabel ? String(active.profileLabel) : '';
+    if (profileBadge) {
+      profileBadge.textContent = profileLabel;
+      profileBadge.hidden = !profileLabel;
+      profileBadge.title = profileLabel;
     }
     emptyState.hidden = tabs.length > 0;
     if (activePanel === 'blocks') {
@@ -309,7 +337,7 @@
   btnBack.addEventListener('click', () => api.action('back'));
   btnForward.addEventListener('click', () => api.action('forward'));
   btnReload.addEventListener('click', () => api.action('reload'));
-  btnNewTab.addEventListener('click', () => togglePastePanel());
+  btnNewTab.addEventListener('click', () => toggleAgentsMenu());
   btnPaste.addEventListener('click', () => togglePastePanel());
   btnTheme.addEventListener('click', () => {
     const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
@@ -320,7 +348,7 @@
     }
     applyTheme(next);
   });
-  blockBadge.addEventListener('click', () => openPanel('blocks'));
+  statusPill.addEventListener('click', () => openPanel('blocks'));
   blocksClose.addEventListener('click', () => closePanel());
   emptyNewTab.addEventListener('click', () => togglePastePanel());
 
@@ -363,6 +391,18 @@
     showToast(payload.message, { kind: payload.kind, duration: payload.duration });
   });
   api.onOpenPaste(() => togglePastePanel());
+  if (typeof api.onOpenAgents === 'function') {
+    api.onOpenAgents(() => toggleAgentsMenu());
+  }
+  if (typeof api.onAgentsMenuState === 'function') {
+    api.onAgentsMenuState((payload) => {
+      const open = Boolean(payload && payload.open);
+      if (agentsMenuOpen && !open) lastAgentsMenuClosedAt = Date.now();
+      agentsMenuOpen = open;
+      btnNewTab.classList.toggle('active', open);
+      btnNewTab.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+  }
 
   api.getState().then(render).catch(() => {});
 })();

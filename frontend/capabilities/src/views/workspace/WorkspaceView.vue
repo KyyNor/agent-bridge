@@ -41,6 +41,7 @@ import StatusBadge from '../../components/StatusBadge.vue'
 import ErrorState from '../../components/ui/feedback/ErrorState.vue'
 import WorkspaceOptionGrid from '../../components/dsh/WorkspaceOptionGrid.vue'
 import WorkspaceBrowserModeControl from '../../components/dsh/WorkspaceBrowserModeControl.vue'
+import WorkspaceWebModeControl from '../../components/dsh/WorkspaceWebModeControl.vue'
 
 /** 选择卡片的数据形状：与 WorkspaceOptionGrid 的泛型 props 对应。 */
 type Option<T extends string> = {
@@ -405,15 +406,27 @@ async function stopRuntime() {
                   :described-by="option.disabled ? option.hintId : undefined"
                   @select="mode = option.value"
                 />
-                <Button
+                <WorkspaceWebModeControl
+                  v-else-if="option.value === 'web'"
+                  :label="option.label"
+                  :active="hasAvailableMode && mode === option.value"
+                  :disabled="option.disabled"
+                  :described-by="option.disabled ? option.hintId : undefined"
+                  download-href="/api/v1/agent-workspace/client/download"
+                  @select="mode = option.value"
+                />
+                <button
                   v-else
-                  variant="outline"
+                  type="button"
                   :aria-pressed="hasAvailableMode && mode === option.value"
-                  class="aria-pressed:border-primary aria-pressed:bg-primary/5"
                   :disabled="option.disabled"
                   :aria-describedby="option.disabled ? option.hintId : undefined"
+                  class="inline-flex h-8 items-center rounded-full border border-border bg-background px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                  :class="hasAvailableMode && mode === option.value
+                    ? 'bg-primary/5 text-primary'
+                    : 'text-foreground hover:bg-muted'"
                   @click="mode = option.value"
-                >{{ option.label }}</Button>
+                >{{ option.label }}</button>
               </template>
               <p
                 v-for="option in modeHints"
@@ -425,7 +438,7 @@ async function stopRuntime() {
             <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
             <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。点击「远程浏览器」右侧齿轮可设置运行位置（本地 / 远程）与分辨率（按账号保存，下次启动生效）。</p>
             <p v-else-if="mode === 'web' && webClientGuide" class="mt-2 text-xs text-muted-foreground">{{ webClientGuide }}</p>
-            <p v-else-if="mode === 'web' && !webUnavailableReason" class="mt-2 text-xs text-muted-foreground">原生 Web 工作台在专用隔离客户端中打开。</p>
+            <p v-else-if="mode === 'web' && !webUnavailableReason" class="mt-2 text-xs text-muted-foreground">原生 Web 工作台在专用隔离客户端中打开；右侧下载按钮可下载 智能中枢 Agent 客户端（Windows 绿色版）。</p>
           </fieldset>
         </div>
 

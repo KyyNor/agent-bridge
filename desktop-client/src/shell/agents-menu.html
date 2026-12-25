@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>新建工作台</title>
+    <link rel="stylesheet" href="./shell.css" />
+    <link rel="stylesheet" href="./agents-menu.css" />
+  </head>
+  <body class="agents-menu-body">
+    <div class="agents-menu" role="menu" aria-label="新建工作台">
+      <button class="agents-menu-item" type="button" role="menuitem" data-agent="dsh">DeepSeek Harness</button>
+      <button class="agents-menu-item" type="button" role="menuitem" data-agent="pi">Pi Agent</button>
+      <button class="agents-menu-item" type="button" role="menuitem" data-agent="dshbot">DSH Bots</button>
+      <button class="agents-menu-item" type="button" role="menuitem" data-agent="orca">Orca</button>
+    </div>
+    <script src="./agents-menu.js"></script>
+  </body>
+</html>

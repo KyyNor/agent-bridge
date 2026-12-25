@@ -59,7 +59,7 @@ test('隔离客户端 UA 识别与 Web 工作台硬不可用判定', () => {
   assert.match(WEB_WORKSPACE_DISABLED_REASON, /Web 工作台.*禁用/)
   assert.match(WEB_WORKSPACE_DISABLED_REASON, /网页终端/)
   assert.match(WEB_WORKSPACE_DISABLED_REASON, /远程浏览器/)
-  assert.deepEqual(WORKSPACE_MODE_ORDER, ['browser', 'terminal', 'web'])
+  assert.deepEqual(WORKSPACE_MODE_ORDER, ['browser', 'web', 'terminal'])
   assert.equal(normalizeWorkspaceMode('terminal'), 'terminal')
   assert.equal(normalizeWorkspaceMode('browser'), 'browser')
   assert.equal(normalizeWorkspaceMode('web'), 'web')

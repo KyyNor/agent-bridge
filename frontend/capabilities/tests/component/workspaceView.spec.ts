@@ -7,7 +7,7 @@ import type { WorkspaceAgent, WorkspaceAgentDescriptor, WorkspaceScope } from '.
 import WorkspaceView from '../../src/views/workspace/WorkspaceView.vue'
 
 const SELECTION_KEY = 'agent-bridge:dsh-workspace:selection'
-const MODE_LABELS = ['远程浏览器', '网页终端', 'Web 工作台']
+const MODE_LABELS = ['远程浏览器', 'Web 工作台', '网页终端']
 
 const NORMAL_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36'
 const ISOLATED_UA = `${NORMAL_UA} AgentBridgeClient/1.0`
@@ -138,7 +138,7 @@ describe('WorkspaceView 组件渲染', () => {
     vi.restoreAllMocks()
   })
 
-  it('按远程浏览器 → 网页终端 → Web 工作台渲染，默认选中远程浏览器；普通浏览器选中 Web 改为复制直达链接', async () => {
+  it('按远程浏览器 → Web 工作台 → 网页终端渲染，默认选中远程浏览器；普通浏览器选中 Web 改为复制直达链接', async () => {
     const writeText = mockClipboard()
     vi.spyOn(api, 'createWorkspaceClientHandoff').mockResolvedValue({
       handoff_path: '/agent-client/bootstrap?ticket=t1',
@@ -147,13 +147,17 @@ describe('WorkspaceView 组件渲染', () => {
     })
     const wrapper = await mountView()
 
-    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', '网页终端', 'Web 工作台'])
+    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', 'Web 工作台', '网页终端'])
     expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('true')
     expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('false')
     expect(modeButton(wrapper, 'Web 工作台').attributes('aria-pressed')).toBe('false')
     expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeUndefined()
     expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('#workspace-web-unavailable').exists()).toBe(false)
+    const downloadLink = wrapper.find('a[href="/api/v1/agent-workspace/client/download"]')
+    expect(downloadLink.exists()).toBe(true)
+    expect(downloadLink.attributes('download')).toBe('AgentBridgeClient.exe')
+    expect(downloadLink.attributes('aria-label')).toContain('智能中枢 Agent 客户端')
 
     await modeButton(wrapper, 'Web 工作台').trigger('click')
     await flushPromises()
@@ -269,7 +273,7 @@ describe('WorkspaceView 组件渲染', () => {
     )
     const wrapper = await mountView()
 
-    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', '网页终端', 'Web 工作台'])
+    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', 'Web 工作台', '网页终端'])
     expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('true')
     expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('false')
     expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
@@ -305,7 +309,7 @@ describe('WorkspaceView 组件渲染', () => {
     )
     const wrapper = await mountView()
 
-    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', '网页终端', 'Web 工作台'])
+    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', 'Web 工作台', '网页终端'])
     expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
     expect(modeButton(wrapper, '网页终端').attributes('disabled')).toBeDefined()
     expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeUndefined()

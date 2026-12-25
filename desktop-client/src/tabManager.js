@@ -35,7 +35,7 @@ function createTabManager(options) {
   const tabs = [];
   let activeTabId = null;
   let nextTabId = 1;
-  let persistTimer = null;
+  let shuttingDown = false;
 
   function isWorkbenchLiveUrl(rawUrl) {
     try {
@@ -129,27 +129,33 @@ function createTabManager(options) {
   }
 
   function persistTabs() {
+    if (!config || shuttingDown) return;
+    try {
+      const urls = tabs
+        .map((tab) => tabUrl(tab))
+        .filter(
+          (url) =>
+            url &&
+            !isBootstrapUrl(url) &&
+            isWorkbenchLiveUrl(url) &&
+            isUrlAllowed(url, config),
+        )
+        .slice(0, MAX_STORED_TABS);
+      fs.mkdirSync(app.getPath('userData'), { recursive: true });
+      fs.writeFileSync(tabsStorePath(), JSON.stringify({ tabs: urls }), 'utf8');
+    } catch {
+      /* 标签持久化失败不阻塞使用 */
+    }
+  }
+
+  function clearSavedTabs() {
     if (!config) return;
-    if (persistTimer) clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
-      persistTimer = null;
-      try {
-        const urls = tabs
-          .map((tab) => tabUrl(tab))
-          .filter(
-            (url) =>
-              url &&
-              !isBootstrapUrl(url) &&
-              isWorkbenchLiveUrl(url) &&
-              isUrlAllowed(url, config),
-          )
-          .slice(0, MAX_STORED_TABS);
-        fs.mkdirSync(app.getPath('userData'), { recursive: true });
-        fs.writeFileSync(tabsStorePath(), JSON.stringify({ tabs: urls }), 'utf8');
-      } catch {
-        /* 标签持久化失败不阻塞使用 */
-      }
-    }, 250);
+    try {
+      fs.mkdirSync(app.getPath('userData'), { recursive: true });
+      fs.writeFileSync(tabsStorePath(), JSON.stringify({ tabs: [] }), 'utf8');
+    } catch {
+      /* 清理失败不影响启动 */
+    }
   }
 
   function loadSavedTabs() {
@@ -172,37 +178,40 @@ function createTabManager(options) {
   }
 
   const WORKSPACE_WEB_HEADER_CSS = '[data-workspace-live-header]{display:none !important;}';
+  const WORKSPACE_PROFILE_PREFIX = '__AB_WORKSPACE_PROFILE__';
   const WORKSPACE_HEADER_MERGE_SCRIPT = `(() => {
-    const syncTitle = () => {
+    const existing = window.__agentBridgeShellHeaderMerge;
+    const state = existing || { lastProfile: null };
+    const sync = () => {
       const header = document.querySelector('[data-workspace-live-header]');
       if (!header) return;
       const titleEl = header.querySelector('[data-workspace-live-title]');
       const profileEl = header.querySelector('[data-workspace-live-profile]');
       const title = titleEl ? String(titleEl.textContent || '').trim() : '';
       const profile = profileEl ? String(profileEl.textContent || '').trim() : '';
-      if (!title) return;
-      const showProfile = profile && profile.indexOf('未注入') === -1;
-      const nextTitle = showProfile ? title + ' · ' + profile : title;
-      // 设置 document.title 会改动 <title>，必须值变化时才写入，避免 MutationObserver 自激死循环。
-      if (document.title !== nextTitle) document.title = nextTitle;
+      if (title && document.title !== title) {
+        // 设置 document.title 会改动 <title>，必须值变化时才写入，避免 MutationObserver 自激死循环。
+        document.title = title;
+      }
+      if (state.lastProfile !== profile) {
+        state.lastProfile = profile;
+        try { console.log(${JSON.stringify(WORKSPACE_PROFILE_PREFIX)} + JSON.stringify({ profile: profile })); } catch (error) {}
+      }
     };
-    const existing = window.__agentBridgeShellHeaderMerge;
     if (existing && typeof existing.sync === 'function') {
       existing.sync();
       return;
     }
-    const handle = { sync: syncTitle };
-    window.__agentBridgeShellHeaderMerge = handle;
+    window.__agentBridgeShellHeaderMerge = { sync };
     try {
-      const observer = new MutationObserver(syncTitle);
+      const observer = new MutationObserver(sync);
       observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
-      handle.observer = observer;
     } catch (error) {
       /* 页面不支持 MutationObserver 时仍执行一次同步 */
     }
-    syncTitle();
-    setTimeout(syncTitle, 150);
-    setTimeout(syncTitle, 600);
+    sync();
+    setTimeout(sync, 150);
+    setTimeout(sync, 600);
   })();`;
 
   function isWebWorkbenchLiveUrl(rawUrl) {
@@ -282,6 +291,26 @@ function createTabManager(options) {
     });
     wc.on('before-input-event', onShortcut);
     wc.on('dom-ready', () => mergeWorkspaceHeaderIntoTabBar(tab));
+    wc.on('console-message', (_event, ...args) => {
+      const details = args[0];
+      const message =
+        details && typeof details === 'object' && typeof details.message === 'string'
+          ? details.message
+          : typeof args[1] === 'string'
+            ? args[1]
+            : '';
+      if (!message || !message.startsWith(WORKSPACE_PROFILE_PREFIX)) return;
+      try {
+        const payload = JSON.parse(message.slice(WORKSPACE_PROFILE_PREFIX.length));
+        const profile = payload && typeof payload.profile === 'string' ? payload.profile.trim() : '';
+        if (tab.profileLabel !== profile) {
+          tab.profileLabel = profile;
+          onStateChange();
+        }
+      } catch {
+        /* 忽略格式异常的页面消息 */
+      }
+    });
   }
 
   function createTab(url, tabOptions = {}) {
@@ -303,6 +332,7 @@ function createTabManager(options) {
       canGoForward: false,
       attached: false,
       destroyed: false,
+      profileLabel: '',
     };
     const view = new WebContentsView({
       webPreferences: {
@@ -329,6 +359,7 @@ function createTabManager(options) {
     });
     wc.on('did-start-loading', () => {
       tab.loading = true;
+      tab.profileLabel = '';
       onStateChange();
     });
     wc.on('did-stop-loading', () => {
@@ -486,14 +517,13 @@ function createTabManager(options) {
       active: tab.id === activeTabId,
       canGoBack: tab.canGoBack,
       canGoForward: tab.canGoForward,
+      profileLabel: tab.profileLabel || '',
     }));
   }
 
   function shutdown() {
-    if (persistTimer) {
-      clearTimeout(persistTimer);
-      persistTimer = null;
-    }
+    // 退出回收标签时不能把 tabs.json 覆盖为空，保留上次打开的工作台供下次恢复。
+    shuttingDown = true;
     for (const tab of [...tabs]) {
       closeTab(tab.id);
     }
@@ -512,6 +542,7 @@ function createTabManager(options) {
     goForwardActive,
     openBootstrapUrl,
     loadSavedTabs,
+    clearSavedTabs,
     layout,
     serializeTabs,
     shutdown,
