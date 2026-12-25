@@ -238,14 +238,14 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 `currentWebWorkspaceUnavailableReason()` 返回
 「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；选择页模式按钮按
 `WORKSPACE_MODE_ORDER` 排列为「远程浏览器」「网页终端」「Web 工作台」，Web 按钮
-位于末尾、禁用并展示原因。默认界面优先远程浏览器（安全上下文且后端报告可用），
+位于末尾、禁用并展示原因。默认界面优先远程浏览器（后端报告可用即可，纯 HTTP 非回环地址同样支持），
 不可用时回退网页终端，终端不可用的 Agent（DSH Bots/Orca）再保留现有降级；全部模式
 不可用时选择页禁用「进入」并展示无可用界面原因。Web 禁用不参与默认选择。
 `normalizeWorkspaceMode` 对缺省/未知值在传入可用性时按可用性回退，否则返回
-`defaultWorkspaceMode()`（安全上下文为 `browser`，否则 `terminal`），但显式
+`defaultWorkspaceMode()`（`browser`，仅显式不可用原因才回退 `terminal`），但显式
 `mode=web` 保留原值，`WorkspaceLiveView` 在调用授权前拒绝并展示停用原因；
 快捷入口未显式指定 `mode` 时由 `/workspace/live` 读取 `/agents` 的
-`supports_browser`/`browser_available`/`supports_terminal` 与安全上下文决定默认/回退
+`supports_browser`/`browser_available`/`supports_terminal` 决定默认/回退
 （远程浏览器不可用回退网页终端），全部不可用时展示错误与「返回工作台入口」，
 默认远程浏览器启动失败且终端可用时提供「改用网页终端」；回退网页终端或改用终端时
 将有效 scope 收敛为 `personal` 并同步路由 query（网页终端仅支持个人范围）。后端集中开关 `agent_workspace/web_mode.py` 的 `WEB_WORKSPACE_ENABLED=false`
@@ -557,12 +557,12 @@ Chromium 超过 10 秒停留在 Stopping），Docker 保持 `rm -f` 原行为，
 映射 Linux 用户）、默认中文语言环境 `LANG=zh_CN.UTF-8` / `LC_ALL=zh_CN.UTF-8` /
 `LANGUAGE=zh_CN:zh`（定义于 `browser_service.py` 的 `BROWSER_LOCALE`/`BROWSER_LANGUAGE`；
 LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 locale 执行 `localedef`，
-固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`，Selkies 2.3.1 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，侧栏视频设置可调整并立即生效、按浏览器 localStorage 持久化；`SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`/`SELKIES_MANUAL_RESOLUTION` 由 `browser_resolution_env` 按当前业务用户的远程浏览器分辨率偏好生成（保存在服务端 `browser_user_preferences` 表，通过 `GET/PUT /api/v1/agent-workspace/browser/preferences` 读写，按用户隔离；支持 `auto`、`1280x720`、`1600x900`（默认）、`1920x1080`）：固定分辨率写对应宽高并设 `SELKIES_MANUAL_RESOLUTION=true`（Selkies 2.3.1 手动分辨率会令 `manual_resolution.locked=true` 并禁用/忽略侧栏分辨率调整，无法同时固定默认分辨率且开放界面调分辨率）；`auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且**不传** `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`（Selkies 2.3.1 只要看到任一宽高设置即锁定手动模式，即使 `SELKIES_MANUAL_RESOLUTION=false` 也忽略客户端 resize；实测仅写 false 时 1280×720/1024×768 均可动态调整），由 Selkies 跟随客户端窗口动态调整；分辨率偏好纳入 `config_digest`，容器运行期间不热改，偏好变化后下次进入会停止旧容器并重建（home 与 `/config` 保留），`BROWSER_MANAGED_CONFIG_REVISION=7` 使升级前已创建的 auto 容器下次进入重建一次以去掉残留宽高；不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；`SELKIES_UI_LAYOUT=default` 以枚举单值锁定左侧默认布局并隐藏布局切换（不是 `default|locked`，后者不锁定），避免 Chrome 90 丢弃 Tailwind v4 `@layer utilities` 后切到顶部/右上角布局侧栏消失，已存 `ui_layout=wish/edge` 因 allowed 仅含 default 自动回退；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
+固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`，Selkies 2.3.1 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，侧栏视频设置可调整并立即生效、按浏览器 localStorage 持久化；`SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`/`SELKIES_MANUAL_RESOLUTION` 由 `browser_resolution_env` 按当前业务用户的远程浏览器分辨率偏好生成（保存在服务端 `browser_user_preferences` 表，通过 `GET/PUT /api/v1/agent-workspace/browser/preferences` 读写，按用户隔离；支持 `auto`、`1280x720`、`1600x900`（默认）、`1920x1080`）：固定分辨率写对应宽高并设 `SELKIES_MANUAL_RESOLUTION=true`（Selkies 2.3.1 手动分辨率会令 `manual_resolution.locked=true` 并禁用/忽略侧栏分辨率调整，无法同时固定默认分辨率且开放界面调分辨率）；`auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且**不传** `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`（Selkies 2.3.1 只要看到任一宽高设置即锁定手动模式，即使 `SELKIES_MANUAL_RESOLUTION=false` 也忽略客户端 resize；实测仅写 false 时 1280×720/1024×768 均可动态调整），由 Selkies 跟随客户端窗口动态调整；分辨率偏好纳入 `config_digest`，容器运行期间不热改，偏好变化后下次进入会停止旧容器并重建（home 与 `/config` 保留），`BROWSER_MANAGED_CONFIG_REVISION=8` 使升级前容器下次进入重建一次以去掉残留宽高并应用受管流参数与 HTTP 不安全来源放行规则；不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；`SELKIES_UI_LAYOUT=default` 以枚举单值锁定左侧默认布局并隐藏布局切换（不是 `default|locked`，后者不锁定），避免 Chrome 90 丢弃 Tailwind v4 `@layer utilities` 后切到顶部/右上角布局侧栏消失，已存 `ui_layout=wish/edge` 因 allowed 仅含 default 自动回退；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
 `SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`，去掉窗口标题栏与边框）、`SELKIES_DESKTOP=true` + `SELKIES_WM=true` + `SELKIES_SESSION_SWITCH=false|locked` + `SELKIES_WM_BUTTONS=none` + `SELKIES_WM_MENUS=false` + `SELKIES_WM_KEYBINDS=true`（Selkies 2.3.1 内建窗口管理器桌面壳提供顶部 26px 任务栏，仅保留已打开目标窗口标题按钮且左键切换，无最小化/关闭按钮；`BROWSER_DESKTOP_ENV` 隐藏时钟/音量/显示桌面按钮/托盘/分页器并固定顶部不自动隐藏，位置为 `SELKIES_DESKTOP_PANEL_POSITION=top`（Selkies 2.3.1 仅支持 bottom/top，不支持 left/right），窗口最大化后自动让出顶部 26px 工作区（1600×874），不遮挡页面；`BROWSER_DESKTOP_ENV` 与 `wm_rc_xml` 一并纳入 `config_digest`；服务将受管 `run/browser-runtimes/wm-rc.xml`（0644，目录 0700，内容纳入 `config_digest`）只读挂载到 `/etc/xdg/labwc/rc.xml` 与 `/etc/xdg/openbox/rc.xml`（Selkies WM 只读取系统 XDG 配置，不读取 `/config` 下的用户 rc.xml）：所有窗口 `<maximized>yes</maximized>`，保留 `Alt+Tab`/`Alt+Shift+Tab` 切换（`NextWindow`/`PreviousWindow`），并把 `C-w`、`C-S-w`、`C-F4`、`A-F4`、`C-S-q`、`C-t`、`C-S-t`、`C-S-n` 绑定到 `Execute /usr/bin/true` 由 WM 吞掉，禁止误关窗口/新增标签；已知限制：右键任务栏按钮仍有桌面壳窗口菜单（含关闭）与左端开始菜单（文件/设置），`SELKIES_MODE=websockets` 下不修改该内置行为；服务端 `stop_user_session` 仍通过容器 CLI 清理。桌面壳任务栏兼容 1600×900 手动分辨率，无需恢复地址栏/标题栏）、`CHROME_CLI=<启动参数> --app=<引导 URL>`
 （chromeless 应用窗口：无地址栏/标签栏/标题栏，页面占满 Selkies 画面（默认固定 1600×900，自适应随客户端窗口）；固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run --lang=zh-CN --accept-lang=zh-CN,zh`，https
-模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
+模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`，http 模式下自身访问地址为非回环 HTTP 时追加 `--unsafely-treat-insecure-origin-as-secure=<纯 origin>`（hostname 为 `localhost`/`127.0.0.1`/`::1` 或 HTTPS 不追加；origin 拒绝空白/凭据以防参数拆分，使容器内 Chromium 打开工作台页面仍保持 `window.isSecureContext === true`）：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
 `--user-data-dir`；仅放行 `server.toml` 的 `ssl_certfile` 这一张服务器证书，禁止使用全局
-`--ignore-certificate-errors`，http 模式不追加）；并显式设置
+`--ignore-certificate-errors`，http 模式不追加 SPKI）；并显式设置
 `SELKIES_FILE_MANAGER_PATH=/home/<linux-user>/<业务用户ID>/Downloads`、
 `SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 覆盖
 `HARDEN_DESKTOP=true` 的默认关闭，恢复文件侧栏与上传/下载（不要打开
@@ -586,12 +586,12 @@ Chromium `DownloadDirectory` managed policy 按用户生成在
 `dsh_runtime_config` 并与现有运行配置共用 edit_token 快照；`browser_internal_base_url`
 留空时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<svc port>`（http
 模式 `http`、https 模式 `https`；回环/通配监听替换主机名）。容器兼容性（`group_key` / `linux_user` / `config_digest`（镜像/内存/CPU/内部地址/证书
-SPKI/下载目录/用户分辨率偏好/受管浏览器规则版本）与容器存活、Selkies 健康、未处于 stopping）与工作台目标分开判断：同一业务用户在
+SPKI/HTTP 不安全来源放行参数/受管流参数/下载目录/用户分辨率偏好/受管浏览器规则版本）与容器存活、Selkies 健康、未处于 stopping）与工作台目标分开判断：同一业务用户在
 容器兼容且目标（agent / scope / profile_key / runtime_started_at / target_path）变化时，
 必须复用现有容器与容器内 Chromium 进程，不停止/重建容器——服务签发新的一次性票据
 （`track_consumption=True`），经 `docker/podman exec -d` 以映射 Linux 用户 uid/gid 调用
 镜像自带 `/usr/bin/with-contenv /usr/bin/wrapped-chromium`（带启动抑制参数，https 模式带
-同一证书 SPKI 放行参数）：`with-contenv` 从 s6 容器环境读取实际 `DISPLAY`/
+同一证书 SPKI 或 HTTP 不安全来源放行参数）：`with-contenv` 从 s6 容器环境读取实际 `DISPLAY`/
 `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`XAUTHORITY`/`PIXELFLUX_WAYLAND`/`PATH` 等变量，与
 镜像初始化脚本一致并兼容 Wayland/X11 切换；该路径依赖固定镜像中的 `with-contenv` 与
 `wrapped-chromium`，升级镜像时必须重新验证。Chromium 单实例机制在现有进程内以 `--app=<新引导 URL>` 打开新的无边框应用窗口
@@ -613,13 +613,20 @@ Selkies 端口/密码/容器不变；exec 启动失败/异常或票据未在超�
 预留（端口选择、并发槽位、状态预写），Docker/HTTP 探测与删除在锁外执行；`stop_all`/
 `recover` 并行回收。PR/README 必须保留部署前提：Linux 宿主需让容器可达服务端口、防火墙
 限制来源、https 模式直连时容器内 Chromium 自动按 SPKI 放行服务器证书（不装 CA），但显式
-`browser_internal_base_url` 指向其他 HTTPS 反代时仍需在容器内信任该反代 CA；**远程浏览器（Selkies 视频流）必须通过 HTTPS 或 localhost/127.0.0.1/::1 访问**：
-非安全上下文（非本机 HTTP）下前端在 `/workspace` 禁用远程浏览器按钮并展示中文原因，
-`WorkspaceLiveView` 在调用会话接口前拒绝，后端 `POST /api/v1/agent-workspace/browser/session`
-对非 HTTPS 且 Host 非回环、且无可信 `X-Forwarded-Proto: https` 的请求返回 400 明确提示；
-HTTPS 反向代理（浏览器看到 HTTPS）不受影响，继续使用默认 http 监听模式并需保留
-`Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn 信任该代理来源（默认仅信任回环；其他
-代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止不可信客户端直达服务端口），否则明文
+`browser_internal_base_url` 指向其他 HTTPS 反代时仍需在容器内信任该反代 CA；**远程浏览器同时支持纯 HTTP（`http://` + `ws://`）与 HTTPS**：
+HTTP 模式下 `api/workspace_browser_proxy.py` 对 `GET /agent-browser/selkies-core.js`
+（外部 `scope["scheme"] != "https"`）拉取容器上游脚本并去掉条件/压缩请求头，用稳定字面量
+锚定镜像预检三元表达式（`window.isSecureContext`、`VideoDecoder API unavailable`、
+`FATAL: Not in a secure context`）捕获回落函数名，仅把不安全上下文 false 分支改为
+`console.warn` + 调用该回落函数（固定 `jpeg`）+ 返回 `!0`；安全上下文分支原样保留，
+HTTPS/反代后 HTTPS 原样流式透传，正则未命中（恰好命中 1 次才改写）记录 warning 并原样
+返回；响应去掉 `content-encoding`/`content-length`/`etag`、重算 `content-length` 并加
+`Cache-Control: no-cache`。这样用户浏览器在 `window.isSecureContext === false` 下也自动
+协商 jpeg 编码出帧；会话接口、前端 `WorkspaceView`/`WorkspaceLiveView` 与
+`remoteBrowserSecurityReason` 不再拒绝非安全上下文。HTTPS 反向代理（浏览器看到 HTTPS）
+继续使用默认 http 监听模式并需保留 `Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn
+信任该代理来源（默认仅信任回环；其他代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止
+不可信客户端直达服务端口），否则明文
 Origin 校验会误拒 HTTPS 页面/WS。
 
 GPU 硬件编码配置 `browser_gpu_mode`（默认 `auto`：仅在检测到 NVIDIA 设备与
@@ -675,7 +682,7 @@ Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 必须加入 `RESERV
 出口），不是强信任边界；宿主 root/Docker 管理员仍可读取密钥，容器内页面可访问挂载的
 Linux 用户 home，必须在文档中如实说明。
 
-前端在 `WorkspaceView` 提供三个模式按钮，按「远程浏览器」「网页终端」「Web 工作台」排列并默认选中远程浏览器（容器运行时/镜像/安全上下文不可用时禁用并显示原因）；「远程浏览器」按钮右侧紧贴分段齿轮设置按钮（`WorkspaceBrowserModeControl.vue`），打开分辨率偏好面板（自适应 / 1280×720 / 1600×900 默认 / 1920×1080），选择后立即保存到服务端并提示下次启动生效（会重建当前用户容器），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
+前端在 `WorkspaceView` 提供三个模式按钮，按「远程浏览器」「网页终端」「Web 工作台」排列并默认选中远程浏览器（容器运行时/镜像不可用时禁用并显示原因）；「远程浏览器」按钮右侧紧贴分段齿轮设置按钮（`WorkspaceBrowserModeControl.vue`），打开分辨率偏好面板（自适应 / 1280×720 / 1600×900 默认 / 1920×1080），选择后立即保存到服务端并提示下次启动生效（会重建当前用户容器），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
 `startBrowserSession` 后 `location.replace(browser_url)` 进入 `/agent-browser/`；
 `normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求（Web 入口停用
 不影响该只读状态查询与浏览器会话路由）。管理页 `DshConfigSection` 提供上述远程浏览器

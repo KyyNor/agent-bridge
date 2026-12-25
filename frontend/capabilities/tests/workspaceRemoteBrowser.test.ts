@@ -16,7 +16,7 @@ test('远程浏览器是独立的工作台界面模式并从路由参数恢复',
   assert.equal(normalizeWorkspaceMode('browser'), 'browser')
   assert.equal(normalizeWorkspaceMode('terminal'), 'terminal')
   assert.equal(normalizeWorkspaceMode('web'), 'web')
-  // 缺省或未知值默认远程浏览器（非安全上下文时回退网页终端）。
+  // 缺省或未知值默认远程浏览器。
   assert.equal(normalizeWorkspaceMode('unknown'), 'browser')
   assert.deepEqual(workspaceLiveQuery({
     agent: 'dshbot',
@@ -97,20 +97,17 @@ test('系统管理页提供远程浏览器容器配置项', () => {
   }
 })
 
-test('非安全上下文下 /workspace 禁用远程浏览器模式，直达页在启动前拒绝', () => {
+test('HTTP 模式不再因客户端安全上下文禁用远程浏览器，入口仍保留不可用原因文案', () => {
   const view = readSrc('src/views/workspace/WorkspaceView.vue')
   const live = readSrc('src/views/workspace/WorkspaceLiveView.vue')
   const browser = readSrc('src/lib/workspaceBrowser.ts')
   assert.match(browser, /currentRemoteBrowserUnavailableReason/)
-  assert.match(browser, /isSecureContext/)
+  assert.match(browser, /remoteBrowserSecurityReason\(_context: RemoteBrowserContext\): string \| null \{\s*return null/)
   assert.match(view, /currentRemoteBrowserUnavailableReason/)
   assert.match(view, /browserSecurityReason\.value/)
   assert.match(view, /disabled: !browserAvailable\.value/)
   assert.match(view, /workspace-browser-unavailable/)
   assert.match(live, /mode\.value === 'browser'[\s\S]*?currentRemoteBrowserUnavailableReason\(\)/)
-  const securityCheck = live.indexOf('currentRemoteBrowserUnavailableReason()', live.indexOf("mode.value === 'browser'"))
-  const startCall = live.indexOf('startBrowserSession(')
-  assert.ok(securityCheck >= 0 && startCall > securityCheck)
   // Orca 远程浏览器入口与代理前缀
   assert.match(readSrc('src/lib/workspaceAgents.ts'), /orca: \{ personal: '\/agent-workspace-orca\/', shared: '\/agent-workspace-orca-shared\/'/)
 })
