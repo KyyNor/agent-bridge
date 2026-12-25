@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Bridge 隔离客户端</title>
+    <link rel="stylesheet" href="./shell.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="chrome-top" class="chrome-top">
+        <header class="topbar" id="topbar" role="banner">
+          <div class="nav-group" aria-label="页面导航">
+            <button id="btn-back" class="icon-btn" type="button" title="后退" aria-label="后退" disabled>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 3.2 5 8l4.8 4.8" /></svg>
+            </button>
+            <button id="btn-forward" class="icon-btn" type="button" title="前进" aria-label="前进" disabled>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 3.2 11 8l-4.8 4.8" /></svg>
+            </button>
+            <button id="btn-reload" class="icon-btn" type="button" title="刷新 (Ctrl+R / F5)" aria-label="刷新">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 3v2.8h-2.8" /></svg>
+            </button>
+          </div>
+
+          <div class="tab-strip" id="tab-strip" role="tablist" aria-label="工作台标签页"></div>
+
+          <button id="btn-new-tab" class="icon-btn new-tab" type="button" title="新建标签 (Ctrl+T)" aria-label="新建标签">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+          </button>
+
+          <div class="topbar-spacer"></div>
+
+          <button id="btn-paste" class="text-btn" type="button" title="粘贴直达链接 (Ctrl+Alt+V / Ctrl+Shift+L)">粘贴直达</button>
+
+          <div class="status-pill" id="status-pill" title="当前网络访问范围">
+            <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+            <span class="status-text" id="status-text">正在检查配置…</span>
+            <button id="block-badge" class="block-badge" type="button" hidden>已拦截 0</button>
+          </div>
+        </header>
+
+        <div id="toast" class="notice-bar" role="status" aria-live="polite" hidden>
+          <span class="notice-dot" aria-hidden="true"></span>
+          <span id="toast-text" class="notice-text"></span>
+        </div>
+
+        <section id="panel-slot" class="panel-slot" aria-live="polite">
+          <div id="paste-panel" class="panel paste-panel" hidden>
+            <div class="panel-title">粘贴直达链接</div>
+            <div class="paste-row">
+              <input
+                id="paste-input"
+                class="paste-input"
+                type="text"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="粘贴 http://<服务器IP>:<端口>/agent-client/bootstrap?ticket=..."
+                aria-label="粘贴直达链接"
+              />
+              <button id="paste-submit" class="primary-btn" type="button">打开</button>
+            </div>
+            <div class="panel-hint">回车打开 · Esc 取消 · 仅接受当前服务器签发的有效直达链接</div>
+            <div id="paste-error" class="panel-error" role="alert" hidden></div>
+          </div>
+
+          <div id="blocks-panel" class="panel blocks-panel" hidden>
+            <div class="panel-heading">
+              <div class="panel-title">最近拦截（最近 20 条）</div>
+              <button id="blocks-close" class="pill-btn" type="button">收起</button>
+            </div>
+            <div id="blocks-list" class="blocks-list"></div>
+          </div>
+        </section>
+      </div>
+
+      <main id="empty-state" class="empty-state" hidden>
+        <div class="empty-card">
+          <div class="empty-title">没有打开的标签页</div>
+          <div class="empty-sub">点击下方按钮或顶栏的 + 打开 Agent Bridge 工作台。</div>
+          <button id="empty-new-tab" class="primary-btn" type="button">新建标签</button>
+        </div>
+      </main>
+
+      <main id="config-error" class="config-error" hidden>
+        <div class="config-card">
+          <div class="config-kicker">Agent Bridge 隔离客户端</div>
+          <h1 class="config-title">需要配置服务器地址</h1>
+          <p class="config-desc" id="config-error-message"></p>
+          <div class="config-field">
+            <div class="config-label">配置文件绝对路径</div>
+            <code class="config-path" id="config-path"></code>
+          </div>
+          <div class="config-field">
+            <div class="config-label">config.json 示例</div>
+            <pre class="config-example" id="config-example"></pre>
+          </div>
+          <ul class="config-notes">
+            <li>只允许 <code>http://&lt;IPv4 或 IPv6&gt;:&lt;端口&gt;</code>，禁止域名、localhost、HTTPS。</li>
+            <li>修改并保存 config.json 后，点击「重新检查配置」。</li>
+          </ul>
+          <div class="config-actions">
+            <button id="config-copy-path" class="primary-btn" type="button">复制配置路径</button>
+            <button id="config-relaunch" class="pill-btn" type="button">重新检查配置</button>
+            <button id="config-quit" class="pill-btn" type="button">退出</button>
+          </div>
+        </div>
+      </main>
+    </div>
+    <script src="./shell.js"></script>
+  </body>
+</html>

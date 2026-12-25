@@ -459,6 +459,12 @@ class AgentBridgeService:
             access=self.access,
             admins=admins,
         )
+        from agent_bridge.agent_workspace.client_handoff import (
+            ClientHandoffTicketRegistry,
+        )
+
+        # 普通浏览器复制的一次性隔离客户端直达链接票据（进程内，只存摘要）。
+        self.workspace_client_handoff = ClientHandoffTicketRegistry()
         self._register_workspace_agents()
         self.plugin_update_scheduler = PluginUpdateScheduler(service=self, store=store, admins=admins)
         self.model_sync_scheduler = ModelSyncScheduler(self.dsh_configs)

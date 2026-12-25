@@ -201,9 +201,19 @@ BROWSER_FILE_MANAGER_ENV = "SELKIES_FILE_MANAGER_PATH"
 BROWSER_CHROMIUM_POLICY_MOUNT_DIR = "/etc/chromium/policies/managed"
 BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
 BROWSER_POLICY_STATE_SUBDIR = "policies"
+# 远程浏览器容器内 Chromium 统一注入隔离客户端 UA：`/usr/bin/chromium` 会在解析参数前
+# `source /etc/chromium.d/*` 并以带引号的 `"$@"` 启动真正的二进制，因此单独挂载一个
+# 一行脚本即可保留带空格的 `--user-agent=...`（不能塞进未加引号的 `CHROME_CLI`）。
+BROWSER_CLIENT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0"
+)
+BROWSER_CHROMIUM_D_DIR = "/etc/chromium.d"
+BROWSER_UA_LAUNCH_FILENAME = "agent-bridge-ua"
+BROWSER_CHROMIUM_D_UA_FILE = f"{BROWSER_CHROMIUM_D_DIR}/{BROWSER_UA_LAUNCH_FILENAME}"
 # 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径、GPU 透传、
-# 分辨率环境或挂载变更时递增，使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
-BROWSER_MANAGED_CONFIG_REVISION = 8
+# 分辨率环境、客户端 UA 挂载或挂载变更时递增，使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
+BROWSER_MANAGED_CONFIG_REVISION = 9
 # 窗口切换：Selkies 2.3.1 自带窗口管理器与桌面壳（selkies-desktop）。以桌面壳模式启动
 # 后在画面顶部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
 # 不提供最小化/关闭按钮；rc.xml 挂载到镜像读取的 XDG 配置路径，保持窗口最大化、
@@ -499,6 +509,11 @@ def browser_download_dir(home: str | Path, user_id: str) -> Path:
 def browser_download_policy(download_dir: str | Path) -> dict[str, Any]:
     """Chromium managed policy：把默认下载目录固定到业务用户目录。"""
     return {"DownloadDirectory": str(Path(download_dir))}
+
+
+def browser_ua_launch_script() -> str:
+    """注入容器 Chromium 的 UA 启动脚本（只读挂载到 ``/etc/chromium.d``）。"""
+    return f'set -- "--user-agent={BROWSER_CLIENT_USER_AGENT}" "$@"\n'
 
 
 def _open_browser_subdir(parent_fd: int, name: str, *, uid: int, gid: int) -> int:
@@ -1688,6 +1703,15 @@ class BrowserContainerService:
                 mode=0o644,
                 action="写入远端窗口管理器配置",
             )
+            runtime.write_managed_file(
+                paths["ua_launch_file"],
+                browser_ua_launch_script(),
+                root=remote_config.data_root,
+                uid=identity.uid,
+                gid=identity.gid,
+                mode=0o644,
+                action="写入远端 Chromium UA 启动脚本",
+            )
             if secret_password is not None:
                 runtime.ensure_subdir(
                     remote_config.data_root,
@@ -2295,6 +2319,8 @@ class BrowserContainerService:
             "download_dir": str(download_dir),
             "download_policy": browser_download_policy(download_dir),
             "file_manager_path": str(download_dir),
+            "client_user_agent": BROWSER_CLIENT_USER_AGENT,
+            "ua_launch_script": browser_ua_launch_script(),
             "desktop_env": dict(BROWSER_DESKTOP_ENV),
             "wm_rc_xml": browser_wm_rc_xml(),
             # GPU 请求配置纳入 digest；实际生效/回退由 _gpu_state_compatible 判断，
@@ -2532,6 +2558,7 @@ class BrowserContainerService:
             secret_path_value = remote_paths["secret_file"]
             policy_dir_value = remote_paths["policy_dir"]
             wm_rc_value: str | Path = remote_paths["wm_rc_file"]
+            ua_launch_value: str | Path = remote_paths["ua_launch_file"]
             home_mount_source: str | Path = remote_paths["home_mount_source"]
         else:
             config_dir = self._profile_dir(user_id)
@@ -2540,6 +2567,7 @@ class BrowserContainerService:
             secret_path_value = secret_path
             policy_dir_value = policy_dir
             wm_rc_value = None
+            ua_launch_value = None
             home_mount_source = identity.home
         with self._lock:
             self._autostart_suppressed_until.pop(user_id, None)
@@ -2641,6 +2669,7 @@ class BrowserContainerService:
                 secret_path_value = remote_paths["secret_file"]
                 policy_dir_value = remote_paths["policy_dir"]
                 wm_rc_value = remote_paths["wm_rc_file"]
+                ua_launch_value = remote_paths["ua_launch_file"]
                 home_mount_source = remote_paths["home_mount_source"]
                 self._safe_remove(container_name, runtime=runtime)
                 runtime.ensure_network(network_name, labels=self._network_labels())
@@ -2686,6 +2715,7 @@ class BrowserContainerService:
                     publish_port=publish_port,
                     target_port=port,
                     wm_rc_path=wm_rc_value,
+                    ua_launch_path=ua_launch_value,
                     remote_proxy_host=(
                         remote_config.proxy_host
                         if is_remote and remote_config is not None
@@ -2879,6 +2909,7 @@ class BrowserContainerService:
         publish_port: int | None = None,
         target_port: int | None = None,
         wm_rc_path: str | Path | None = None,
+        ua_launch_path: str | Path | None = None,
         remote_proxy_host: str | None = None,
     ) -> list[str]:
         is_remote = runtime_location == "remote"
@@ -2899,6 +2930,9 @@ class BrowserContainerService:
             )
         )
         resolved_wm_rc = wm_rc_path if wm_rc_path is not None else self._write_wm_rc_file()
+        resolved_ua_launch = (
+            ua_launch_path if ua_launch_path is not None else self._write_ua_launch_file()
+        )
         home_source = home_mount_source if home_mount_source is not None else identity.home
         resolved_publish_port = port if publish_port is None else publish_port
         resolved_target_port = port if target_port is None else target_port
@@ -2937,6 +2971,10 @@ class BrowserContainerService:
                 for target in BROWSER_WM_RC_MOUNTS
                 for token in ("--mount", f"type=bind,src={resolved_wm_rc},dst={target},readonly")
             ],
+            # 隔离客户端 UA：一行脚本挂入 /etc/chromium.d，由镜像 /usr/bin/chromium
+            # 在解析参数前 source，使容器内 Chromium 带 AgentBridgeClient/1.0 标识。
+            "--mount",
+            f"type=bind,src={resolved_ua_launch},dst={BROWSER_CHROMIUM_D_UA_FILE},readonly",
             "--env", f"PUID={identity.uid}",
             "--env", f"PGID={identity.gid}",
             "--env", f"LANG={BROWSER_LOCALE}",
@@ -3355,6 +3393,37 @@ class BrowserContainerService:
         except OSError:
             pass
         fd, temp_name = tempfile.mkstemp(prefix=".wm-rc-", suffix=".tmp", dir=str(directory))
+        temp_path = Path(temp_name)
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+            os.replace(temp_path, path)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return path
+
+    def _ua_launch_path(self) -> Path:
+        return self._state_dir() / BROWSER_UA_LAUNCH_FILENAME
+
+    def _write_ua_launch_file(self) -> Path:
+        """原子写入容器 Chromium UA 启动脚本（0644，供映射 Linux 用户读取）。"""
+        path = self._ua_launch_path()
+        directory = path.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            directory.chmod(0o700)
+        except OSError:
+            pass
+        payload = browser_ua_launch_script().encode("utf-8")
+        try:
+            if path.read_bytes() == payload:
+                path.chmod(0o644)
+                return path
+        except OSError:
+            pass
+        fd, temp_name = tempfile.mkstemp(prefix=".ua-launch-", suffix=".tmp", dir=str(directory))
         temp_path = Path(temp_name)
         try:
             os.fchmod(fd, 0o644)

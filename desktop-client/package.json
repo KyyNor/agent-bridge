@@ -1,0 +1,23 @@
+{
+  "name": "agent-bridge-desktop-client",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Agent Bridge 专用隔离客户端（单 IP 单端口、零 DNS、顶部多标签栏）",
+  "main": "src/main.js",
+  "author": "Agent Bridge",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "pack:win": "node scripts/package-win.mjs",
+    "e2e": "node scripts/e2e-verify.mjs"
+  },
+  "devDependencies": {
+    "@electron/get": "^5.1.1",
+    "electron": "45.8.2",
+    "extract-zip": "^2.0.1"
+  }
+}

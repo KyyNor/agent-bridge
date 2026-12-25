@@ -203,6 +203,30 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             )
             return self._public_status(self._compute_status(scope, runtime_key, group_key))
 
+    def validate_workspace_selection(
+        self,
+        user_id: str,
+        *,
+        profile_key: str | None,
+        scope: str = WORKSPACE_SCOPE_PERSONAL,
+    ) -> str | None:
+        """校验工作台选择（Agent 范围支持与能力平面可读性）但不启动 runtime。
+
+        用于隔离客户端一次性引导票据签发：只复制链接不立即拉起进程，真正启动
+        留给客户端跳转 ``/workspace/live`` 时的授权流程。
+        """
+        normalized_user = self._require_user_id(user_id)
+        normalized_scope = normalize_workspace_scope(scope)
+        self._require_scope_supported(normalized_scope)
+        cleaned_profile = str(profile_key or "").strip()
+        if cleaned_profile:
+            self._access.require_resource_read(
+                actor=normalized_user,
+                resource_type=ScopedResourceType.capability_profile,
+                resource_key=cleaned_profile,
+            )
+        return cleaned_profile or None
+
     def authorize_workspace(
         self,
         user_id: str,

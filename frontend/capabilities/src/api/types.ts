@@ -1683,6 +1683,12 @@ export interface WorkspaceBrowserSession {
   idle_minutes: number | null
 }
 
+export interface WorkspaceClientHandoff {
+  handoff_path: string
+  handoff_url: string
+  expires_in_seconds: number
+}
+
 export type WorkspaceBrowserResolution = 'auto' | '1280x720' | '1600x900' | '1920x1080'
 
 export type WorkspaceBrowserRuntimeLocation = 'local' | 'remote'

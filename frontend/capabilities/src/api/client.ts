@@ -139,6 +139,7 @@ import type {
   WorkspaceAgentDescriptor,
   WorkspaceRuntimeStopResult,
   WorkspaceBrowserSession,
+  WorkspaceClientHandoff,
   WorkspaceBrowserPreferences,
   WorkspaceBrowserPreferencesUpdate,
   WorkspaceBrowserRemoteStatus,
@@ -578,6 +579,12 @@ export const api = {
       scope,
       profile_key: profileKey || null,
     }),
+  createWorkspaceClientHandoff: (payload: {
+    agent: WorkspaceAgent
+    scope: DshWorkspaceScope
+    profile_key: string | null
+  }) =>
+    post<WorkspaceClientHandoff>('/agent-workspace/client/handoff', payload),
   getBrowserStatus: () =>
     get<WorkspaceBrowserStatus>('/agent-workspace/browser/status'),
   getBrowserPreferences: () =>

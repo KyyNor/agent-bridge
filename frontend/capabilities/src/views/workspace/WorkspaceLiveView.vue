@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import {
+  WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
   WEB_WORKSPACE_DISABLED_REASON,
   WEB_WORKSPACE_ENABLED,
   currentRemoteBrowserUnavailableReason,
+  currentWebWorkspaceDirectUnavailableReason,
   currentWebWorkspaceUnavailableReason,
   defaultWorkspaceMode,
   hasAvailableWorkspaceMode,
+  isRunningInIsolatedClient,
   normalizeWorkspaceMode,
   parseWorkspaceMode,
   workspaceAgentModeAvailability,
@@ -50,6 +53,7 @@ const keepAliveTimer: { id: number | null } = { id: null }
 
 const requestedProfile = typeof route.query.profile === 'string' ? route.query.profile : ''
 const explicitMode = parseWorkspaceMode(route.query.mode)
+const isolatedClient = isRunningInIsolatedClient()
 const agent = computed<WorkspaceAgent>(() => normalizeWorkspaceAgent(route.query.agent))
 const mode = ref<WorkspaceMode>(
   explicitMode ?? defaultWorkspaceMode(currentRemoteBrowserUnavailableReason()),
@@ -64,6 +68,7 @@ const canFallbackToTerminal = computed(() =>
   !explicitMode
   && mode.value === 'browser'
   && (resolvedAvailability.value?.terminalSupported ?? workspaceAgentSupportsTerminal(agent.value)))
+const webRequiresIsolatedClient = computed(() => mode.value === 'web' && !isolatedClient)
 // scope 与 agent 决定 iframe 指向的代理前缀：个人与共享是两个独立的工作台入口；
 // 授权成功后改用后端返回的 workspace_url（权威值）。
 const iframeSrc = ref(workspaceEntryUrl(agent.value, scope.value))
@@ -104,7 +109,8 @@ async function resolveDefaultMode() {
   }
   const options = {
     browserSecurityReason: currentRemoteBrowserUnavailableReason(),
-    webUnavailableReason: currentWebWorkspaceUnavailableReason(),
+    // 普通浏览器不能直开 Web 工作台：缺省模式解析时视为不可用，避免自动进入必然拒绝的页面。
+    webUnavailableReason: currentWebWorkspaceDirectUnavailableReason(),
   }
   const availability = workspaceAgentModeAvailability(agent.value, descriptor, options)
   resolvedAvailability.value = availability
@@ -148,8 +154,11 @@ async function enterWorkspace(directory?: string) {
       window.location.replace(session.browser_url || '/agent-browser/')
       return
     }
-    const webUnavailableReason = mode.value === 'web' ? currentWebWorkspaceUnavailableReason() : null
     if (mode.value === 'web' && !WEB_WORKSPACE_ENABLED) throw new Error(WEB_WORKSPACE_DISABLED_REASON)
+    if (mode.value === 'web' && !isolatedClient) {
+      throw new Error(`${WEB_WORKSPACE_CLIENT_REQUIRED_REASON}请返回工作台入口复制直达链接。`)
+    }
+    const webUnavailableReason = mode.value === 'web' ? currentWebWorkspaceUnavailableReason() : null
     if (webUnavailableReason) throw new Error(`${webUnavailableReason}请返回入口选择网页终端。`)
     if (mode.value === 'terminal' && !workspaceAgentSupportsTerminal(agent.value)) {
       throw new Error(`${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口选择远程浏览器或可用的界面。`)
@@ -252,7 +261,7 @@ function stopKeepAlive() {
     <div v-else class="flex flex-1 flex-col items-center justify-center gap-3 p-6">
       <ErrorState :title="`无法进入${title}`" :description="errorMessage || '请稍后重试。'" compact>
         <div class="flex gap-2">
-          <Button v-if="noAvailableMode" variant="outline" size="sm" @click="backToWorkspace()">返回工作台入口</Button>
+          <Button v-if="noAvailableMode || webRequiresIsolatedClient" variant="outline" size="sm" @click="backToWorkspace()">返回工作台入口</Button>
           <template v-else>
             <Button v-if="canFallbackToTerminal" variant="outline" size="sm" @click="switchToTerminal()">改用网页终端</Button>
             <Button v-else-if="mode === 'terminal'" variant="outline" size="sm" @click="chooseDirectory()">重新选择目录</Button>

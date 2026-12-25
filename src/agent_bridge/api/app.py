@@ -457,6 +457,8 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     app.include_router(create_terminal_routes(service, identity_resolver), prefix="/api/v1")
     from agent_bridge.api.routes.workspace_browser import create_browser_routes
     app.include_router(create_browser_routes(service, identity_resolver))
+    from agent_bridge.api.routes.workspace_client import create_client_routes
+    app.include_router(create_client_routes(service, identity_resolver))
     setup_mcp_route(app, service, identity_resolver)
 
     @app.get("/agent-bridge/{route_path:path}", response_class=HTMLResponse)

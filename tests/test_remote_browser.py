@@ -32,6 +32,8 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_CHROMIUM_POLICY_MOUNT_DIR,
     BROWSER_CHROMIUM_STARTUP_FLAGS,
     BROWSER_CHROMIUM_WRAPPER,
+    BROWSER_CHROMIUM_D_UA_FILE,
+    BROWSER_CLIENT_USER_AGENT,
     BROWSER_CONTAINER_ENV_WRAPPER,
     BROWSER_DOWNLOAD_DIRNAME,
     BROWSER_DESKTOP_ENV,
@@ -39,10 +41,12 @@ from agent_bridge.agent_workspace.browser_service import (
     BROWSER_FILE_MANAGER_ENV,
     BROWSER_LANGUAGE,
     BROWSER_LOCALE,
+    BROWSER_MANAGED_CONFIG_REVISION,
     BROWSER_PROXY_PREFIX,
     BROWSER_STREAM_ENV,
     BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS,
     BROWSER_RESOLUTION_OPTIONS,
+    BROWSER_UA_LAUNCH_FILENAME,
     DEFAULT_BROWSER_RESOLUTION,
     browser_resolution_env,
     normalize_browser_resolution,
@@ -59,6 +63,7 @@ from agent_bridge.agent_workspace.browser_service import (
     _user_path_key,
     browser_download_dir,
     browser_download_policy,
+    browser_ua_launch_script,
     browser_wm_rc_xml,
     certificate_spki_sha256_base64,
     chromium_insecure_secure_origin,
@@ -548,6 +553,15 @@ def test_ensure_session_launches_isolated_container_and_reuses(service, linux_ho
     assert wm_rc_path.read_text(encoding="utf-8") == browser_wm_rc_xml()
     for target in BROWSER_WM_RC_MOUNTS:
         assert f"type=bind,src={wm_rc_path},dst={target},readonly" in args
+    # 隔离客户端 UA：一行脚本只读挂载到 /etc/chromium.d，不塞进未加引号的 CHROME_CLI。
+    ua_launch_path = service.browser._state_dir() / BROWSER_UA_LAUNCH_FILENAME
+    assert ua_launch_path.is_file()
+    assert ua_launch_path.stat().st_mode & 0o777 == 0o644
+    assert ua_launch_path.read_text(encoding="utf-8") == browser_ua_launch_script()
+    assert BROWSER_MANAGED_CONFIG_REVISION == 9
+    assert f"type=bind,src={ua_launch_path},dst={BROWSER_CHROMIUM_D_UA_FILE},readonly" in args
+    assert BROWSER_CLIENT_USER_AGENT.endswith("AgentBridgeClient/1.0")
+    assert "AgentBridgeClient/1.0" not in env["CHROME_CLI"]
     # 下载目录与 Selkies 侧栏文件浏览器共用 <linux home>/<业务用户 ID>/Downloads。
     expected_download_dir = linux_home / "user1" / "Downloads"
     assert expected_download_dir == browser_download_dir(linux_home, "user1")
@@ -2349,7 +2363,10 @@ def test_stop_user_session_marks_stopping_and_suppresses_runtime_autostart(
                 "method": "GET",
                 "path": "/agent-workspace/",
                 "query_string": b"",
-                "headers": [(b"x-agent-bridge-user", b"user1")],
+                "headers": [
+                    (b"x-agent-bridge-user", b"user1"),
+                    (b"user-agent", b"Mozilla/5.0 AgentBridgeClient/1.0"),
+                ],
             }
             sent: list[dict] = []
 
@@ -4457,6 +4474,10 @@ def test_remote_session_launches_container_stages_files_and_direct_proxy(
         assert _mount_for(args, target) == (
             f"type=bind,src={REMOTE_DATA_ROOT}/wm-rc.xml,dst={target},readonly"
         )
+    assert _mount_for(args, BROWSER_CHROMIUM_D_UA_FILE) == (
+        f"type=bind,src={REMOTE_DATA_ROOT}/{BROWSER_UA_LAUNCH_FILENAME},"
+        f"dst={BROWSER_CHROMIUM_D_UA_FILE},readonly"
+    )
     assert _env_value(args, "SELKIES_FILE_MANAGER_PATH") == str(linux_home / "user1" / "Downloads")
 
     # 引导 URL 使用远端显式 internal base URL，不回落 host.docker.internal。
@@ -4506,6 +4527,16 @@ def test_remote_session_launches_container_stages_files_and_direct_proxy(
     assert wm_script is not None
     assert "chmod 644" in wm_script["command"]
     assert "<openbox_config" in wm_script["input"]
+    ua_script = next(
+        (
+            item for item in scripts
+            if f"{REMOTE_DATA_ROOT}/{BROWSER_UA_LAUNCH_FILENAME}" in item["command"]
+        ),
+        None,
+    )
+    assert ua_script is not None
+    assert "chmod 644" in ua_script["command"]
+    assert ua_script["input"] == browser_ua_launch_script()
     download_dir_script = next(
         (
             item for item in scripts

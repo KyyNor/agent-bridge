@@ -52,10 +52,10 @@ test('进入 /workspace 默认选中远程浏览器，不可用时回退网页�
   // 初始值按远程浏览器安全上下文给出，Agent 目录返回后再按完整可用性落定。
   assert.match(view, /const mode = ref<WorkspaceMode>\(defaultWorkspaceMode\(browserSecurityReason\.value\)\)/)
   assert.match(view, /await loadAgents\(\)[\s\S]*?const resolvedMode = fallbackWorkspaceMode\(\)[\s\S]*?mode\.value = resolvedMode/)
-  assert.match(view, /defaultWorkspaceModeForAvailability\(modeAvailability\.value\)/)
+  assert.match(view, /defaultWorkspaceModeForAvailability\(modeAvailability\.value/)
   assert.match(view, /workspaceAgentModeAvailability|browserAvailable: browserAvailable\.value/)
   assert.match(view, /resolvedMode === 'terminal' \? 'personal' : preferred\.scope/)
-  // 纯函数矩阵：浏览器可用优先；不可用回退终端；Web 仅在终端也不可用且启用时兜底。
+  // 纯函数矩阵：普通浏览器远程浏览器优先，不可用回退终端，不默认直开 Web。
   assert.equal(defaultWorkspaceModeForAvailability({
     browserAvailable: true,
     terminalSupported: false,
@@ -74,11 +74,16 @@ test('进入 /workspace 默认选中远程浏览器，不可用时回退网页�
   assert.equal(defaultWorkspaceModeForAvailability({
     browserAvailable: false,
     terminalSupported: false,
+    webAvailable: true,
+  }, true), 'web')
+  assert.equal(defaultWorkspaceModeForAvailability({
+    browserAvailable: false,
+    terminalSupported: false,
     webAvailable: false,
   }), 'terminal')
 })
 
-test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH Bots/Orca 仅远程浏览器', () => {
+test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH Bots/Orca 无浏览器回落 Web 卡片', () => {
   for (const agent of ['dsh', 'pi'] as const) {
     assert.equal(defaultWorkspaceModeForAgent(agent, descriptor(agent)), 'browser', agent)
     assert.equal(
@@ -100,7 +105,7 @@ test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH
       defaultWorkspaceModeForAgent(agent, descriptor(agent), {
         browserSecurityReason: '远程浏览器不可用',
       }),
-      'terminal',
+      'web',
       agent,
     )
     const availability = workspaceAgentModeAvailability(agent, descriptor(agent, {

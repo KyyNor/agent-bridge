@@ -1,0 +1,498 @@
+'use strict';
+
+/**
+ * 隔离客户端主流程：顶栏壳层 BrowserWindow + 多个 WebContentsView 标签页。
+ *
+ * 网络锁在 Session 层执行（proxy + webRequest + UA），导航/弹窗/权限/下载在
+ * WebContents 层执行；顶栏壳层使用独立本地 Session，不允许任何网络访问。
+ */
+
+const path = require('node:path');
+
+const {
+  buildUserAgent,
+  startBlockerProxy,
+  configureSessionNetworkLock,
+  configureDenyAllNetworkLock,
+  isUrlAllowed,
+  isShellLocalUrlAllowed,
+  describeTarget,
+  redactUrlForLog,
+} = require('./networkLock');
+const { createClipboardWatcher } = require('./clipboardWatch');
+const { createTabManager } = require('./tabManager');
+
+const SHELL_PARTITION = 'agent-bridge-shell';
+const WORKSPACE_PARTITION = 'persist:agent-bridge-workspace';
+const TOP_BAR_HEIGHT = 40;
+const BLOCK_LOG_LIMIT = 500;
+const ALLOWED_CLIPBOARD_PERMISSIONS = new Set([
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'deprecated-sync-clipboard-read',
+]);
+
+function originOf(value) {
+  if (!value) return '';
+  try {
+    return new URL(String(value)).origin;
+  } catch {
+    return String(value).replace(/\/+$/, '');
+  }
+}
+
+function permissionOrigin(details, fallback = '') {
+  if (details && details.requestingUrl) return originOf(details.requestingUrl);
+  if (details && details.securityOrigin) return originOf(details.securityOrigin);
+  return originOf(fallback);
+}
+
+/**
+ * 禁用默认菜单栏（Windows/Linux）或仅保留无外链的精简菜单（macOS），
+ * 避免 Electron 默认 Help 菜单调用外部链接，并消除 Windows 顶部原生菜单条干扰。
+ */
+function configureApplicationMenu(Menu) {
+  if (!Menu || typeof Menu.setApplicationMenu !== 'function') return;
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+  const template = [
+    {
+      label: 'Agent Bridge 隔离客户端',
+      submenu: [{ role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: '窗口',
+      submenu: [{ role: 'minimize' }, { role: 'close' }],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+async function startClient(electron, loaded, options = {}) {
+  const {
+    app,
+    BrowserWindow,
+    WebContentsView,
+    Menu,
+    session,
+    clipboard: electronClipboard,
+    ipcMain,
+  } = electron;
+  const clipboardApi = options.clipboard || electronClipboard;
+  const config = loaded && loaded.ok ? loaded.config : null;
+  const shellDir = path.join(__dirname, 'shell');
+
+  let shellContentTop = TOP_BAR_HEIGHT;
+  let blockCount = 0;
+  const blockLog = [];
+  let stateTimer = null;
+  let watcher = null;
+  let shellWindow = null;
+  let shellSession = null;
+  let workspaceSession = null;
+  let blocker = null;
+  let userAgent = '';
+  let tabManager = null;
+
+  configureApplicationMenu(Menu);
+
+  function buildState() {
+    return {
+      mode: config ? 'ready' : 'config-error',
+      configPath: loaded ? loaded.configPath : '',
+      configError: loaded && !loaded.ok ? loaded.error || '配置无效' : '',
+      configExample: loaded && loaded.example ? loaded.example : '',
+      server: config
+        ? { origin: config.origin, host: config.host, port: config.port }
+        : null,
+      tabs: tabManager ? tabManager.serializeTabs() : [],
+      activeTabId: tabManager ? tabManager.getActiveTabId() : null,
+      blockCount,
+      recentBlocks: blockLog.slice(-20).reverse(),
+    };
+  }
+
+  function sendState() {
+    if (stateTimer) {
+      clearTimeout(stateTimer);
+      stateTimer = null;
+    }
+    if (!shellWindow || shellWindow.isDestroyed()) return;
+    const wc = shellWindow.webContents;
+    if (wc.isDestroyed()) return;
+    wc.send('shell:state', buildState());
+  }
+
+  function scheduleState() {
+    if (stateTimer) return;
+    stateTimer = setTimeout(() => {
+      stateTimer = null;
+      sendState();
+    }, 25);
+  }
+
+  function sendNotice(message, noticeOptions = {}) {
+    if (!shellWindow || shellWindow.isDestroyed()) return;
+    const wc = shellWindow.webContents;
+    if (wc.isDestroyed()) return;
+    wc.send('shell:notice', {
+      message: String(message || ''),
+      kind: noticeOptions.kind || 'info',
+      duration: Number.isFinite(noticeOptions.duration) ? noticeOptions.duration : 2500,
+    });
+  }
+
+  function addBlock(entry) {
+    blockCount += 1;
+    const normalized = {
+      id: blockCount,
+      timestamp: new Date().toISOString(),
+      layer: entry.layer || 'unknown',
+      method: entry.method || '',
+      url: entry.url || '',
+      target: entry.target || '(unknown-target)',
+    };
+    if (entry.resourceType) normalized.resourceType = entry.resourceType;
+    blockLog.push(normalized);
+    if (blockLog.length > BLOCK_LOG_LIMIT) blockLog.shift();
+    scheduleState();
+  }
+
+  function openPastePanel() {
+    if (!shellWindow || shellWindow.isDestroyed()) return;
+    shellWindow.webContents.send('shell:open-paste');
+    try {
+      shellWindow.focus();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function handleShortcut(event, input) {
+    if (!input || input.type !== 'keyDown') return;
+    const ctrl = Boolean(input.control || input.meta);
+    const alt = Boolean(input.alt);
+    const shift = Boolean(input.shift);
+    const key = String(input.key || '').toLowerCase();
+    // 使用 Ctrl+Alt+V（macOS Cmd+Alt+V）或 Ctrl+Shift+L 打开顶栏粘贴直达面板，
+    // 不劫持 Ctrl+Shift+V，避免与工作台终端/编辑器的纯文本粘贴冲突。
+    if ((ctrl && alt && !shift && key === 'v') || (ctrl && shift && !alt && key === 'l')) {
+      event.preventDefault();
+      openPastePanel();
+      return;
+    }
+    if (!tabManager) return;
+    if (ctrl && !shift && key === 't') {
+      event.preventDefault();
+      if (config) tabManager.createTab(tabManager.defaultWorkspaceUrl(), { activate: true });
+      return;
+    }
+    if (ctrl && !shift && key === 'w') {
+      event.preventDefault();
+      const id = tabManager.getActiveTabId();
+      if (id != null) tabManager.closeTab(id);
+      return;
+    }
+    if ((ctrl && !shift && key === 'r') || key === 'f5') {
+      event.preventDefault();
+      tabManager.reloadActive();
+      return;
+    }
+    if (ctrl && key === 'tab') {
+      event.preventDefault();
+      tabManager.cycleTab(shift ? -1 : 1);
+      return;
+    }
+    if (ctrl && !shift && /^[1-9]$/.test(key)) {
+      event.preventDefault();
+      const target = tabManager.tabs[Number(key) - 1];
+      if (target) tabManager.activateTab(target.id);
+    }
+  }
+
+  function installPermissionHandlers(sess, allowClipboardForOrigin) {
+    const allowed = (permission, origin, requestingOrigin) => {
+      if (!ALLOWED_CLIPBOARD_PERMISSIONS.has(permission)) return false;
+      if (!allowClipboardForOrigin || !config) return false;
+      const resolved = permissionOrigin(origin, requestingOrigin);
+      return resolved === config.origin;
+    };
+    sess.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      callback(allowed(permission, details, ''));
+    });
+    sess.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
+      return allowed(permission, details, requestingOrigin);
+    });
+  }
+
+  function installDownloadHandler(sess) {
+    sess.on('will-download', (event, item) => {
+      const urls = [];
+      try {
+        if (typeof item.getURL === 'function') urls.push(item.getURL());
+        if (typeof item.getURLChain === 'function') urls.push(...item.getURLChain());
+      } catch {
+        /* ignore */
+      }
+      const chain = urls.filter(Boolean).map(String);
+      const ok = Boolean(config) && chain.length > 0 && chain.every((url) => isUrlAllowed(url, config));
+      if (!ok) {
+        event.preventDefault();
+        const first = chain[0] || '';
+        addBlock({
+          layer: 'download',
+          url: redactUrlForLog(first),
+          target: describeTarget(first),
+        });
+      }
+    });
+  }
+
+  function isShellSender(event) {
+    return Boolean(
+      shellWindow &&
+      !shellWindow.isDestroyed() &&
+      event &&
+      event.sender === shellWindow.webContents,
+    );
+  }
+
+  function registerIpc() {
+    ipcMain.handle('shell:get-state', (event) => {
+      if (!isShellSender(event)) throw new Error('未授权的 IPC 调用来源');
+      return buildState();
+    });
+    ipcMain.handle('shell:action', async (event, payload) => {
+      if (!isShellSender(event)) throw new Error('未授权的 IPC 调用来源');
+      const type = payload && payload.type;
+      const data = (payload && payload.payload) || {};
+      switch (type) {
+        case 'new-tab':
+          if (config && tabManager) tabManager.createTab(tabManager.defaultWorkspaceUrl(), { activate: true });
+          return { ok: true };
+        case 'close-tab':
+          if (tabManager) tabManager.closeTab(Number(data.id));
+          return { ok: true };
+        case 'activate-tab':
+          if (tabManager) tabManager.activateTab(Number(data.id));
+          return { ok: true };
+        case 'reload':
+          if (tabManager) tabManager.reloadActive();
+          return { ok: true };
+        case 'back':
+          if (tabManager) tabManager.goBackActive();
+          return { ok: true };
+        case 'forward':
+          if (tabManager) tabManager.goForwardActive();
+          return { ok: true };
+        case 'open-manual-bootstrap': {
+          if (!watcher) return { ok: false, error: '配置无效，无法打开直达链接。' };
+          return watcher.submitManual(String(data.text || ''));
+        }
+        case 'relaunch':
+          app.relaunch();
+          app.exit(0);
+          return { ok: true };
+        case 'copy-config-path':
+          try {
+            clipboardApi.writeText(String((loaded && loaded.configPath) || ''));
+            sendNotice('已复制配置文件路径', { kind: 'info', duration: 2000 });
+            return { ok: true };
+          } catch {
+            return { ok: false, error: '复制失败' };
+          }
+        case 'quit':
+          app.quit();
+          return { ok: true };
+        default:
+          return { ok: false, error: `未知操作：${type}` };
+      }
+    });
+    ipcMain.on('shell:set-content-top', (event, value) => {
+      if (!isShellSender(event)) return;
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) return;
+      shellContentTop = Math.max(0, Math.min(1200, Math.round(numeric)));
+      if (tabManager) tabManager.layout();
+    });
+  }
+
+  // -- 初始化顺序 --
+  blocker = await startBlockerProxy({ onBlock: addBlock });
+  userAgent = buildUserAgent(session.defaultSession.getUserAgent());
+  app.userAgentFallback = userAgent;
+  workspaceSession = session.fromPartition(WORKSPACE_PARTITION);
+
+  const hideWindow = Boolean(process.env.AGENT_BRIDGE_CLIENT_E2E_SCRIPT);
+  shellWindow = new BrowserWindow({
+    width: 1440,
+    height: 920,
+    minWidth: 1024,
+    minHeight: 640,
+    backgroundColor: '#111214',
+    autoHideMenuBar: true,
+    show: false,
+    title: 'Agent Bridge 隔离客户端',
+    webPreferences: {
+      partition: SHELL_PARTITION,
+      preload: path.join(shellDir, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      webSecurity: true,
+    },
+  });
+  shellSession = shellWindow.webContents.session;
+
+  // 壳层 Session：仅允许加载本地壳层文件，禁止任何网络访问。
+  await configureSessionNetworkLock({
+    session: shellSession,
+    config: null,
+    blockerPort: blocker.port,
+    onBlock: addBlock,
+    allowedPredicate: (url) => isShellLocalUrlAllowed(url, shellDir),
+  });
+  installPermissionHandlers(shellSession, false);
+  installDownloadHandler(shellSession);
+  shellWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  shellWindow.webContents.on('will-navigate', (details) => {
+    details.preventDefault();
+  });
+
+  tabManager = createTabManager({
+    app,
+    WebContentsView,
+    workspacePartition: WORKSPACE_PARTITION,
+    config,
+    userAgent,
+    getShellWindow: () => shellWindow,
+    getContentTop: () => shellContentTop,
+    onBlock: addBlock,
+    onStateChange: scheduleState,
+    onShortcut: handleShortcut,
+  });
+
+  if (config) {
+    await configureSessionNetworkLock({
+      session: workspaceSession,
+      config,
+      blockerPort: blocker.port,
+      userAgent,
+      onBlock: addBlock,
+    });
+    await configureSessionNetworkLock({
+      session: session.defaultSession,
+      config,
+      blockerPort: blocker.port,
+      userAgent,
+      onBlock: addBlock,
+    });
+    installPermissionHandlers(workspaceSession, true);
+    installPermissionHandlers(session.defaultSession, true);
+    installDownloadHandler(workspaceSession);
+    installDownloadHandler(session.defaultSession);
+    watcher = createClipboardWatcher({
+      clipboard: clipboardApi,
+      allowedOrigin: config.origin,
+      onOpen: ({ url }) => {
+        tabManager.openBootstrapUrl(url);
+      },
+      onNotice: (message, noticeOptions) => sendNotice(message, noticeOptions),
+    });
+  } else {
+    await configureDenyAllNetworkLock({
+      session: workspaceSession,
+      blockerPort: blocker.port,
+      userAgent,
+      onBlock: addBlock,
+    });
+    await configureDenyAllNetworkLock({
+      session: session.defaultSession,
+      blockerPort: blocker.port,
+      userAgent,
+      onBlock: addBlock,
+    });
+    installPermissionHandlers(workspaceSession, false);
+    installPermissionHandlers(session.defaultSession, false);
+    installDownloadHandler(workspaceSession);
+    installDownloadHandler(session.defaultSession);
+  }
+
+  registerIpc();
+  shellWindow.webContents.on('before-input-event', handleShortcut);
+  shellWindow.on('focus', () => {
+    if (watcher) watcher.check();
+  });
+  shellWindow.on('resize', () => tabManager.layout());
+  shellWindow.on('closed', () => {
+    shellWindow = null;
+  });
+
+  await shellWindow.loadFile(path.join(shellDir, 'index.html'));
+  if (!hideWindow) shellWindow.show();
+
+  if (config) {
+    const saved = tabManager.loadSavedTabs();
+    if (saved.length) {
+      for (const url of saved) tabManager.createTab(url, { activate: false });
+      tabManager.activateTab(tabManager.tabs[0].id);
+    } else {
+      tabManager.createTab(tabManager.defaultWorkspaceUrl(), { activate: true });
+    }
+  }
+  sendState();
+
+  if (watcher) {
+    // 首次窗口就绪时检查一次剪贴板；focus 事件会再次检查（已消费票据按 hash 去重）。
+    setTimeout(() => {
+      if (watcher) watcher.check();
+    }, 120);
+  }
+
+  return {
+    config,
+    loaded,
+    userAgent,
+    blocker,
+    shellWindow,
+    workspaceSession,
+    shellSession,
+    tabs: tabManager.tabs,
+    getActiveTab: tabManager.getActiveTab,
+    createTab: tabManager.createTab,
+    closeTab: tabManager.closeTab,
+    activateTab: tabManager.activateTab,
+    openBootstrapUrl: tabManager.openBootstrapUrl,
+    getBlockLog: () => blockLog.slice(),
+    getBlockCount: () => blockCount,
+    getState: buildState,
+    checkClipboard: () => (watcher ? watcher.check() : null),
+    submitManual: (text) =>
+      watcher ? watcher.submitManual(text) : { ok: false, error: '配置无效，无法打开直达链接。' },
+    layout: tabManager.layout,
+    sendNotice,
+    async shutdown() {
+      if (stateTimer) clearTimeout(stateTimer);
+      tabManager.shutdown();
+      if (blocker) await blocker.close();
+      if (shellWindow && !shellWindow.isDestroyed()) shellWindow.destroy();
+    },
+  };
+}
+
+module.exports = { startClient, TOP_BAR_HEIGHT, SHELL_PARTITION, WORKSPACE_PARTITION };

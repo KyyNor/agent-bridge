@@ -759,8 +759,8 @@ def test_shared_workspace_api_flow(service, home, passwd_lookup, monkeypatch) ->
         "_terminate_pid",
         lambda pid, *, grace_seconds, mark=None: True,
     )
-    headers_user1 = {"X-Agent-Bridge-User": "user1"}
-    headers_user2 = {"X-Agent-Bridge-User": "user2"}
+    headers_user1 = {"X-Agent-Bridge-User": "user1", "User-Agent": "Mozilla/5.0 AgentBridgeClient/1.0"}
+    headers_user2 = {"X-Agent-Bridge-User": "user2", "User-Agent": "Mozilla/5.0 AgentBridgeClient/1.0"}
 
     status = client.get("/api/v1/dsh/runtime?scope=shared", headers=headers_user1).json()
     assert status["scope"] == "shared"

@@ -61,6 +61,7 @@ BROWSER_REMOTE_PROFILE_SUBDIR = "profiles"
 BROWSER_REMOTE_POLICY_SUBDIR = "policies"
 BROWSER_REMOTE_SECRET_SUBDIR = "secrets"
 BROWSER_REMOTE_WM_RC_FILENAME = "wm-rc.xml"
+BROWSER_REMOTE_UA_LAUNCH_FILENAME = "agent-bridge-ua"
 BROWSER_REMOTE_CONTAINER_NAME_PREFIX = "agent-bridge-browser"
 
 SSH_CONNECT_TIMEOUT_SECONDS = 10.0
@@ -473,6 +474,7 @@ def remote_managed_paths(data_root: str, user_key: str) -> dict[str, str]:
         "secret_dir": f"{root}/{BROWSER_REMOTE_SECRET_SUBDIR}",
         "secret_file": f"{root}/{BROWSER_REMOTE_SECRET_SUBDIR}/{safe_key}.selkies-password",
         "wm_rc_file": f"{root}/{BROWSER_REMOTE_WM_RC_FILENAME}",
+        "ua_launch_file": f"{root}/{BROWSER_REMOTE_UA_LAUNCH_FILENAME}",
     }
 
 

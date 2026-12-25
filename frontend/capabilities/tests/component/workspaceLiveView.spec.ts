@@ -13,6 +13,17 @@ vi.mock('../../src/components/dsh/WorkspaceFiles.vue', () => ({
   default: { template: '<div />' },
 }))
 
+
+const NORMAL_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36'
+const ISOLATED_UA = `${NORMAL_UA} AgentBridgeClient/1.0`
+
+function setIsolatedClient(enabled: boolean) {
+  Object.defineProperty(window.navigator, 'userAgent', {
+    configurable: true,
+    value: enabled ? ISOLATED_UA : NORMAL_UA,
+  })
+}
+
 function descriptor(agent: WorkspaceAgent, overrides: Partial<WorkspaceAgentDescriptor> = {}): WorkspaceAgentDescriptor {
   return {
     agent,
@@ -66,6 +77,11 @@ describe('WorkspaceLiveView 缺省模式解析', () => {
   beforeEach(() => {
     localStorage.clear()
     setBrowserContext('https://bridge.example/workspace', true)
+    setIsolatedClient(false)
+    Object.defineProperty(window, 'CSS', {
+      configurable: true,
+      value: { supports: () => true },
+    })
     vi.spyOn(api, 'listWorkspaceAgents').mockResolvedValue([
       descriptor('dsh', { browser_available: false, browser_unavailable_reason: 'Docker 不可用' }),
       descriptor('orca', { browser_available: false, browser_unavailable_reason: 'Docker 不可用' }),
@@ -157,5 +173,24 @@ describe('WorkspaceLiveView 缺省模式解析', () => {
     } finally {
       Object.defineProperty(window, 'location', { configurable: true, value: originalLocation })
     }
+  })
+
+  it('显式 mode=web 在普通浏览器内拒绝调用 authorize 并提示使用隔离客户端', async () => {
+    const { wrapper } = await mountLive('agent=dsh&scope=personal&mode=web')
+    expect(api.authorizeDshWorkspace).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('专用隔离客户端')
+    expect(wrapper.text()).toContain('返回工作台入口')
+  })
+
+  it('隔离客户端内显式 mode=web 直接授权并进入工作台', async () => {
+    setIsolatedClient(true)
+    vi.mocked(api.authorizeDshWorkspace).mockResolvedValue({
+      workspace_url: '/agent-workspace/',
+      profile_key: 'safe',
+    } as any)
+    const { wrapper } = await mountLive('agent=dsh&scope=personal&mode=web&profile=safe')
+    expect(api.authorizeDshWorkspace).toHaveBeenCalledWith('safe', 'personal', 'dsh', 'web')
+    expect(wrapper.find('iframe').exists()).toBe(true)
+    expect(wrapper.find('iframe').attributes('src')).toBe('/agent-workspace/')
   })
 })

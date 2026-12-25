@@ -66,6 +66,10 @@ from agent_bridge.agent_workspace.adapters.pi import (
     exchange_session_cookie,
 )
 from agent_bridge.agent_workspace.cookies import dsh_session_cookie_name
+from agent_bridge.agent_workspace.web_mode import (
+    WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
+    is_isolated_client_user_agent,
+)
 from agent_bridge.agent_workspace.scopes import (
     WORKSPACE_AGENT_DSH,
     WORKSPACE_AGENT_DSHBOT,
@@ -102,6 +106,7 @@ RESERVED_PATH_PREFIXES = (
     "/agent-workspace-dshbot",
     "/agent-workspace-dshbot-shared",
     "/agent-browser",
+    "/agent-client",
     "/agent-workspace-orca",
     "/agent-workspace-orca-shared",
     "/static/capabilities",
@@ -519,6 +524,26 @@ class AgentWorkspaceProxyMiddleware:
                 return
             agent, workspace_scope, upstream_path = escaped
         prefix = _scope_prefix(workspace_scope, agent)
+
+        # 统一 UA 守门：所有工作台前缀与逃逸请求（HTTP/WebSocket）只允许专用
+        # 隔离客户端或注入了同一 UA 的远程浏览器容器访问。
+        if not is_isolated_client_user_agent(_header_value(scope, "user-agent")):
+            if scope["type"] == "websocket":
+                logger.warning(
+                    "拒绝非隔离客户端工作台 WebSocket path=%s", path
+                )
+                connect_message = await receive()
+                if connect_message.get("type") == "websocket.connect":
+                    await send(
+                        {
+                            "type": "websocket.close",
+                            "code": 1008,
+                            "reason": "Web 工作台仅支持专用隔离客户端",
+                        }
+                    )
+                return
+            await _send_client_required_html(send)
+            return
 
         # 由 adapter 声明必须硬拦的上游资源（例如以 scope "/" 注册、会接管
         # 整个源站的 service worker）。代理只执行拦截，不含后端知识。
@@ -1141,6 +1166,28 @@ async def _send_html(send: Send, html: str) -> None:
         ],
     })
     await send({"type": "http.response.body", "body": body})
+
+
+async def _send_client_required_html(send: Send) -> None:
+    """普通浏览器访问工作台时返回中文提示页（403，不缓存）。"""
+    body = (
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        "<title>Agent 工作台</title></head>"
+        "<body style=\"font-family: sans-serif; padding: 2rem;\">"
+        "<h1>需要使用专用隔离客户端</h1>"
+        f"<p>{WEB_WORKSPACE_CLIENT_REQUIRED_REASON}。</p>"
+        "</body></html>"
+    ).encode("utf-8")
+    await _send_plain(
+        send,
+        403,
+        body,
+        headers=[
+            (b"content-type", b"text/html; charset=utf-8"),
+            (b"cache-control", b"no-store"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ],
+    )
 
 
 async def _send_plain(send: Send, status: int, body: bytes, *, headers: list[tuple[bytes, bytes]] | None = None) -> None:

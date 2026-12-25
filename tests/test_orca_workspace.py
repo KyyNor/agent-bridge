@@ -574,8 +574,16 @@ def _identity_resolver() -> RequestIdentityResolver:
     return RequestIdentityResolver(IdentityConfig())
 
 
+_CLIENT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0"
+)
+
+
 def _http_scope(path: str, user: str = "user1", query: str = "", **extra: str) -> dict:
     headers = [(b"x-agent-bridge-user", user.encode("utf-8"))]
+    extra = dict(extra)
+    extra.setdefault("user_agent", _CLIENT_UA)
     for name, value in extra.items():
         headers.append((name.replace("_", "-").encode("latin-1"), value.encode("utf-8")))
     return {
@@ -1075,6 +1083,7 @@ def test_orca_proxy_serves_static_web_client_assets(service, monkeypatch) -> Non
         headers = {
             "X-Agent-Bridge-User": "user1",
             "Cookie": "agent_bridge_admin=platform-secret; orca=client-cookie",
+            "User-Agent": _CLIENT_UA,
         }
         index = client.get("/agent-workspace-orca/web-index.html", headers=headers)
         assert index.status_code == 200
@@ -1117,7 +1126,7 @@ def test_orca_proxy_websocket_relay_and_origin_guard(service, monkeypatch) -> No
         for path in ("/agent-workspace-orca/ws", "/agent-workspace-orca-shared/ws"):
             with client.websocket_connect(
                 path,
-                headers={"X-Agent-Bridge-User": "user1", "Origin": "http://testserver"},
+                headers={"X-Agent-Bridge-User": "user1", "Origin": "http://testserver", "User-Agent": _CLIENT_UA},
             ) as websocket:
                 websocket.send_text("hello-orca")
                 assert websocket.receive_text() == "hello-orca"
@@ -1128,6 +1137,7 @@ def test_orca_proxy_websocket_relay_and_origin_guard(service, monkeypatch) -> No
                     headers={
                         "X-Agent-Bridge-User": "user1",
                         "Origin": "https://evil.example",
+                        "User-Agent": _CLIENT_UA,
                     },
                 ):
                     pass
@@ -1135,7 +1145,7 @@ def test_orca_proxy_websocket_relay_and_origin_guard(service, monkeypatch) -> No
 
             with pytest.raises(WebSocketDisconnect) as missing_error:
                 with client.websocket_connect(
-                    path, headers={"X-Agent-Bridge-User": "user1"}
+                    path, headers={"X-Agent-Bridge-User": "user1", "User-Agent": _CLIENT_UA}
                 ):
                     pass
             assert missing_error.value.code == 1008

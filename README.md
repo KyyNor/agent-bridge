@@ -151,24 +151,48 @@ Orca 个人：/agent-workspace-orca/    Orca 小组：/agent-workspace-orca-shar
 
 
 进入「Agent 工作台」后，先选择 Coding Agent 和界面，再选择工作空间范围与能力平面。
-界面按钮依次为「远程浏览器」「网页终端」「Web 工作台」，进入页面默认选中远程浏览器
+界面按钮依次为「远程浏览器」「网页终端」「Web 工作台」。普通浏览器默认选中远程浏览器
 （后端报告远程浏览器可用即可，纯 HTTP 非回环地址同样支持）；远程浏览器不可用时
 回退网页终端，终端不可用的 Agent 再保留现有降级。若远程浏览器与网页终端均不可用
-（例如远程浏览器运行或镜像不可用时的 DSH Bots/Orca），「进入」按钮禁用并显示无可用界面原因。
-Web 工作台禁用不参与默认选择。侧栏快捷入口与不带 `mode` 的 `/workspace/live`
+（例如远程浏览器运行或镜像不可用时的 DSH Bots/Orca），直达页展示无可用界面原因；
+选择页仍可选中「Web 工作台」卡片。侧栏快捷入口与不带 `mode` 的 `/workspace/live`
 也会读取 `/agents` 的远程浏览器可用性后决定默认/回退界面，不会在远程浏览器不可用时
 直接进入报错页；回退网页终端时自动把范围收敛为个人并同步 URL（终端仅支持个人范围），
 全部模式不可用时直达页展示明确错误与「返回工作台入口」。
-**Web 工作台当前临时停用**：Web 模式按钮位于末尾、禁用并在按钮旁显示
-「Web 工作台已临时禁用，请使用网页终端或远程浏览器。」；直接打开 `/workspace/live?mode=web`
-也会在请求授权前明确拒绝。后端公开的 `mode=web` 授权/启动接口（含 `/api/v1/dsh/*` 别名）
-返回校验错误，不启动 Web 工作台进程；状态查询、停止、既有代理与远程浏览器内部使用的
-Web 页面路径保留。前端开关位于 `frontend/capabilities/src/lib/workspaceBrowser.ts` 的
-`WEB_WORKSPACE_ENABLED`，后端开关位于 `agent_bridge/agent_workspace/web_mode.py` 的
-`WEB_WORKSPACE_ENABLED`，恢复时两处同时改为 `true` 即可。Web 界面原有 Chrome 111+ 或同等
-浏览器能力要求仍保留；恢复后仅影响 Web 按钮是否可用，不改变默认选中远程浏览器。
-DSH Bots 与 Orca 不提供网页终端，只能使用远程浏览器（不可用时按钮禁用并说明原因，
-全部模式不可用时禁用「进入」并展示原因）。
+**Web 工作台统一 UA 守门**：Web 工作台只允许携带专属 User-Agent 标识
+`AgentBridgeClient/<版本号>`（例如 `AgentBridgeClient/1.0`）的客户端访问。独立隔离
+客户端（`desktop-client/`）与远程浏览器容器内 Chromium 都带该标识；普通浏览器访问
+工作台前缀（HTTP 403 中文提示页 / WebSocket 1008 关闭）或公开的 `mode=web`
+授权/启动接口（校验错误）都会被拒绝。普通浏览器在选择页选中「Web 工作台」后，主按钮
+变为「复制隔离客户端链接」，调用 `POST /api/v1/agent-workspace/client/handoff` 签发
+一张 5 分钟有效、只能消费一次、只存摘要的内存票据并复制 `/agent-client/bootstrap?ticket=...`；
+隔离客户端打开该链接后经 UA 校验、`sso_secret` 校验与一次性票据兑换 12 小时 HttpOnly
+SSO Cookie，再 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`next_path` 只
+允许该直达页白名单，杜绝开放重定向）。普通浏览器误粘贴引导链接会收到 403 且不消费票据；
+日志中 `ticket=` 查询值统一脱敏为 `ticket=***`。隔离客户端内「Web 工作台」为默认界面
+并保留 Chrome 111+ 内核能力检查；远程浏览器、网页终端与隔离客户端内默认/回落逻辑保持
+可用。后端总开关仍为 `agent_bridge/agent_workspace/web_mode.py` 的
+`WEB_WORKSPACE_ENABLED`（默认 `True`，显式设为 `False` 可一键全局关闭）；前端对应
+`WEB_WORKSPACE_ENABLED` 在 `frontend/capabilities/src/lib/workspaceBrowser.ts`。
+DSH Bots 与 Orca 不提供网页终端，只能使用远程浏览器或隔离客户端 Web 工作台
+（不可用时按钮禁用并说明原因）。
+
+### 专用隔离客户端（`desktop-client/`）
+
+仓库内置基于 Electron 的独立隔离客户端（`desktop-client/`，不影响根 Python 与管理后台构建）：
+
+- **四层单点死锁与零 DNS**：仅允许访问同目录 `config.json` 中配置的单个 `http://<IPv4/IPv6>:<端口>`（拒绝一切域名、`localhost`、`https://`、凭据与路径）。通过 L1 `host-resolver-rules`（屏蔽全部域名解析）、`force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `unsafely-treat-insecure-origin-as-secure`（纯 HTTP 内网 IP 下保持 `window.isSecureContext === true`），叠加 L2 本机 403 阻断代理（`<-loopback>;<IP>:<端口>`）与 `webRequest` 白名单，以及 L3 导航/重定向/弹窗/权限/下载锁（同源 `window.open` 转为新标签页，非同源拦截，禁止 `shell.openExternal`）。
+- **剪贴板自动识别与顶栏多标签**：窗口获得焦点时自动识别剪贴板中的 `/agent-client/bootstrap?ticket=...` 一次性链接，立即清空该条票据并新开/复用标签页直达工作台；顶栏保留「粘贴直达」（`Ctrl+Alt+V` / `Ctrl+Shift+L`）与右侧隔离状态胶囊/拦截明细弹层。
+- **开发测试与 Windows x64 绿色版交叉构建**（无需 Wine，详见 `desktop-client/README.md`）：
+
+```bash
+cd desktop-client
+npm ci
+npm test
+npm run e2e
+npm run pack:win -- --server-url http://192.168.0.118:8765
+# 或从 ../config/server.toml 读取：npm run pack:win -- --from-server-toml
+```
 终端仅开放
 个人范围，每种 Agent 每人一个会话，同时只允许一个页面连接；关闭或断线后保留
 120 秒，期间刷新可连接原进程并重放最近最多 512 KiB 输出。Agent 退出后终端不会
@@ -183,7 +207,7 @@ DSH Bots 与 Orca 不提供网页终端，只能使用远程浏览器（不可�
 modern 与 legacy 构建都明确面向 Chrome 90（6.x 原始包含旧内核不能解析的语法）。
 终端沿用同一组级 Linux 用户、模型接入与 Profile MCP 权限，Web/终端分别托管，
 不修改上游页面、不提供任意 shell 启动入口。API `/api/v1/agent-workspace/*` 使用
-`mode=web|terminal`；当前 `mode=web` 的授权/启动入口返回校验错误，终端使用
+`mode=web|terminal`；`mode=web` 的授权/启动入口要求隔离客户端 UA，终端使用
 `mode=terminal`。终端 WS 为 `/api/v1/agent-workspace/terminal/{agent}`，
 校验登录身份与同源 Origin，目标及凭据只从当前用户 runtime 状态取得。
 
@@ -220,8 +244,9 @@ Agent/范围/能力平面，启动其 LinuxServer Chromium 容器，随后跳转
 Agent Bridge 并打开对应工作台页面（DSH 个人/小组、Pi 个人/小组、DSH Bots 个人/小组、
 Orca 个人/小组）。
 容器运行时、浏览器镜像或该功能开关不可用时，入口按钮禁用并在按钮旁显示原因，
-不影响网页终端。Web 工作台临时停用期间，远程浏览器仍通过专属会话路由启动并在
-容器内打开对应工作台页面。
+不影响网页终端。远程浏览器容器内 Chromium 通过挂在 `/etc/chromium.d/agent-bridge-ua`
+的一行只读脚本自动注入 `AgentBridgeClient/1.0` UA（不重打镜像、不放入未加引号的
+`CHROME_CLI`），因此容器内访问工作台同样通过统一 UA 守门。
 
 部署前置条件与配置：
 
@@ -411,8 +436,9 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   误传宽高的配置实测均锁定 1600×900 并忽略 resize）。分辨率偏好纳入容器 `config_digest`，
   容器运行期间不热改：保存后显示“下次启动生效（将重建浏览器容器）”，再次进入远程浏览器时
   若已有容器与当前偏好不一致会停止旧容器并重建，已挂载的 home 与 `/config` 数据保留；
-  受管配置版本已递增一次（`BROWSER_MANAGED_CONFIG_REVISION=8`），升级后已有容器会在下次
-  进入时重建以应用受管流参数与不安全来源放行规则；首次使用默认仍为固定 1600×900。同时关闭音频、麦克风、摄像头与
+  受管配置版本已递增至 `BROWSER_MANAGED_CONFIG_REVISION=9`（含隔离客户端 UA 启动脚本
+  挂载），升级后已有容器会在下次进入时重建以应用受管流参数、不安全来源放行规则与 UA；
+  首次使用默认仍为固定 1600×900。同时关闭音频、麦克风、摄像头与
   游戏手柄：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
   `NO_WEBCAM=true`、`SELKIES_WEBCAM_ENABLED=false|locked`、`NO_GAMEPAD=true`、
   `SELKIES_GAMEPAD_ENABLED=false|locked`。**同用户多页面共享**：保留
@@ -738,7 +764,7 @@ Bots 作为 DSH `web` profile 插件安装（依赖 web profile 的 `sessionCont
 （排除 `@vectorize-io/hindsight-coding-agents`）+ `src/agent_bridge/dsh/dshbot-plugins.txt`。
 按 #55 约定，dshbot 暂不安装 Hindsight 原生记忆插件；平台记忆工具仍可经所选
 Profile 的 MCP 能力平面使用。Bots 的团队、会话与看板数据落在其独立 DSH_HOME 下。
-dshbot 仅提供 Web 工作台（当前入口临时停用，经远程浏览器使用），不注册网页终端。
+dshbot 仅提供 Web 工作台（需在专用隔离客户端中打开，或经远程浏览器使用），不注册网页终端。
 
 ### Orca
 
@@ -819,8 +845,9 @@ dshbot 仅提供 Web 工作台（当前入口临时停用，经远程浏览器�
   用户，绝不对用户源目录执行 root chmod/chown；SQLite 主库与 `-wal`/`-shm`/
   `-journal` 均拒绝软链并以 `O_NOFOLLOW` 文件描述符收紧权限。模型接入仍沿用
   Orca 自身配置。
-- **仅 Web**：Orca 不注册 `TERMINAL_ADAPTERS`，终端模式请求返回明确校验错误；当前直接
-  Web 入口临时停用，可从「Agent 工作台」选择 Orca +「远程浏览器」（个人/小组）进入：
+- **仅 Web**：Orca 不注册 `TERMINAL_ADAPTERS`，终端模式请求返回明确校验错误；可选择
+  「远程浏览器」或按统一 UA 守门在专用隔离客户端中打开 Web 工作台（普通浏览器可复制
+  一次性直达链接）：
   服务端按所选 Profile/范围启动或复用 Orca runtime（应用能力平面注入），容器内 Chromium
   经一次性引导票据登录并打开 `/agent-workspace-orca/` 或 `/agent-workspace-orca-shared/`。
 - **引导页字段说明**：Orca 根引导页为了让已登录浏览器改写配对入口并完成 WebSocket E2EE

@@ -20,6 +20,9 @@ wheels/
 frontend/**/node_modules/
 frontend/**/dist/
 frontend/**/*.tsbuildinfo
+desktop-client/node_modules/
+desktop-client/dist/
+desktop-client/release/
 
 src/agent_bridge/static/
 
