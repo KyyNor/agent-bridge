@@ -28,7 +28,7 @@
 
           <div class="tab-strip" id="tab-strip" role="tablist" aria-label="工作台标签页"></div>
 
-          <button id="btn-new-tab" class="icon-btn new-tab" type="button" title="新建标签 (Ctrl+T)" aria-label="新建标签">
+          <button id="btn-new-tab" class="icon-btn new-tab" type="button" title="粘贴直达链接打开新标签 (Ctrl+T)" aria-label="粘贴直达链接打开新标签">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
           </button>
 
@@ -79,9 +79,10 @@
 
       <main id="empty-state" class="empty-state" hidden>
         <div class="empty-card">
-          <div class="empty-title">没有打开的标签页</div>
-          <div class="empty-sub">点击下方按钮或顶栏的 + 打开 Agent Bridge 工作台。</div>
-          <button id="empty-new-tab" class="primary-btn" type="button">新建标签</button>
+          <div class="empty-title">等待直达链接</div>
+          <div class="empty-sub">在 Agent Bridge 的「Agent 工作台」选择「Web 工作台」并复制隔离客户端链接，切回本窗口即可自动打开。</div>
+          <div class="empty-sub">也可以点击下方按钮或按 Ctrl+Alt+V 粘贴直达链接。</div>
+          <button id="empty-new-tab" class="primary-btn" type="button">粘贴直达链接</button>
         </div>
       </main>
 

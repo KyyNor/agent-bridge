@@ -52,6 +52,21 @@ function createClipboardWatcher(options) {
   } = options;
   const consumed = new Set();
   const consumedOrder = [];
+  let checking = false;
+
+  // Electron 45 起主进程 clipboard.readText / writeText 改为 Promise 语义；
+  // 同时兼容测试与旧版本使用的同步返回值。
+  function settle(value) {
+    return value && typeof value.then === 'function' ? value : Promise.resolve(value);
+  }
+
+  async function readClipboardText() {
+    return String((await settle(clipboard.readText())) ?? '');
+  }
+
+  async function writeClipboardText(value) {
+    await settle(clipboard.writeText(value));
+  }
 
   function remember(hash) {
     consumed.add(hash);
@@ -62,11 +77,11 @@ function createClipboardWatcher(options) {
     }
   }
 
-  function clearClipboardIfUnchanged(originalText) {
+  async function clearClipboardIfUnchanged(originalText) {
     try {
       const expected = String(originalText || '').trim();
-      const current = String(clipboard.readText() || '').trim();
-      if (expected && current === expected) clipboard.writeText('');
+      const current = (await readClipboardText()).trim();
+      if (expected && current === expected) await writeClipboardText('');
     } catch {
       /* 剪贴板可能被占用或无权限，不影响打开 */
     }
@@ -77,23 +92,29 @@ function createClipboardWatcher(options) {
     onOpen({ url: match.url, ticketHash: match.ticketHash, source });
   }
 
-  function check() {
-    let text;
+  async function check() {
+    if (checking) return null;
+    checking = true;
     try {
-      text = clipboard.readText();
-    } catch {
-      return null;
+      let text;
+      try {
+        text = await readClipboardText();
+      } catch {
+        return null;
+      }
+      const match = extractBootstrapLink(text, allowedOrigin);
+      if (!match) return null;
+      if (consumed.has(match.ticketHash)) return null;
+      await clearClipboardIfUnchanged(text);
+      openMatch(match, 'clipboard');
+      onNotice('已从剪贴板识别直达链接，正在打开工作台…', { kind: 'info', duration: 2500 });
+      return match;
+    } finally {
+      checking = false;
     }
-    const match = extractBootstrapLink(text, allowedOrigin);
-    if (!match) return null;
-    if (consumed.has(match.ticketHash)) return null;
-    clearClipboardIfUnchanged(text);
-    openMatch(match, 'clipboard');
-    onNotice('已从剪贴板识别直达链接，正在打开工作台…', { kind: 'info', duration: 2500 });
-    return match;
   }
 
-  function submitManual(text) {
+  async function submitManual(text) {
     const match = extractBootstrapLink(text, allowedOrigin);
     if (!match) {
       return {
@@ -107,7 +128,7 @@ function createClipboardWatcher(options) {
         error: '该直达链接已经在本次客户端会话中使用过，请回到 Agent Bridge 重新复制。',
       };
     }
-    clearClipboardIfUnchanged(String(text || ''));
+    await clearClipboardIfUnchanged(String(text || ''));
     openMatch(match, 'manual');
     return { ok: true };
   }

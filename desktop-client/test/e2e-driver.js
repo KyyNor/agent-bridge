@@ -75,12 +75,19 @@ async function run({ app, electron, controller }) {
       throw new Error(`客户端配置 origin 与期望不一致：${controller.config.origin} != ${origin}`);
     }
 
-    // 1) 剪贴板自动识别 / 顶栏手动粘贴兜底：优先测真实系统剪贴板，无系统剪贴板服务（如沙箱无头环境）时走顶栏粘贴面板
+    // 1) 启动不自动打开 Agent Bridge 页面；剪贴板自动识别 / 顶栏手动粘贴兜底
     const scriptUa = await controller.shellWindow.webContents.executeJavaScript('navigator.userAgent');
     report.checks.shellUserAgent = scriptUa;
-    const baseBounds = controller.getActiveTab().view.getBounds();
 
-    // 先验证顶栏「粘贴直达」对非法链接的提示与 WebContentsView 自动下移
+    const startupCheck = await controller.shellWindow.webContents.executeJavaScript(`({
+      emptyStateVisible: !document.getElementById('empty-state').hidden,
+      title: document.querySelector('.empty-title').textContent,
+    })`);
+    report.checks.startup = startupCheck;
+    report.checks.startsWithoutServerTabs =
+      controller.tabs.length === 0 && startupCheck.emptyStateVisible === true;
+
+    // 先验证顶栏「粘贴直达」对非法链接的提示
     const manualInvalidCheck = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
       document.getElementById('btn-paste').click();
       await new Promise((r) => setTimeout(r, 80));
@@ -89,30 +96,29 @@ async function run({ app, electron, controller }) {
       document.getElementById('paste-submit').click();
       await new Promise((r) => setTimeout(r, 120));
       const errEl = document.getElementById('paste-error');
-      return {
+      const result = {
         panelVisible: !document.getElementById('paste-panel').hidden,
         errorVisible: !errEl.hidden,
         errorText: errEl.textContent,
       };
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      return result;
     })()`);
     await sleep(100);
-    const boundsDuringPasteError = controller.getActiveTab().view.getBounds();
     report.checks.manualInvalidCheck = manualInvalidCheck;
-    report.checks.pasteErrorMovedContentView = boundsDuringPasteError.y > baseBounds.y;
 
-    electron.clipboard.writeText(handoffUrl);
-    const clipAfterWrite = electron.clipboard.readText();
+    await electron.clipboard.writeText(handoffUrl);
+    const clipAfterWrite = await electron.clipboard.readText();
     const osClipboardAvailable = clipAfterWrite === handoffUrl;
     report.checks.osClipboardAvailable = osClipboardAvailable;
 
     if (osClipboardAvailable) {
-      await controller.shellWindow.webContents.executeJavaScript(
-        `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`,
-      );
-      controller.shellWindow.emit('focus');
+      // 不手动触发 focus / 不调用 checkClipboard：验证持续轮询在真实剪贴板上自动识别并打开
     } else {
       // 沙箱/无头环境无系统剪贴板服务：改走顶栏「粘贴直达」面板提交真实直达链接
       await controller.shellWindow.webContents.executeJavaScript(`(async () => {
+        document.getElementById('btn-paste').click();
+        await new Promise((r) => setTimeout(r, 80));
         const input = document.getElementById('paste-input');
         input.value = ${JSON.stringify(handoffUrl)};
         document.getElementById('paste-submit').click();
@@ -132,17 +138,61 @@ async function run({ app, electron, controller }) {
       }
       return null;
     });
+    await waitFor('打开后提示条消失', 5000, async () => {
+      const clean = await controller.shellWindow.webContents.executeJavaScript(
+        `document.getElementById('toast').hidden === true && document.getElementById('paste-panel').hidden === true`,
+      );
+      return clean ? true : null;
+    });
+    await sleep(120);
+    const baseBounds = controller.getActiveTab().view.getBounds();
+
+    // 顶栏面板展开时 WebContentsView 自动下移，收起后恢复
+    await controller.shellWindow.webContents.executeJavaScript(
+      `document.getElementById('btn-paste').click()`,
+    );
+    await sleep(120);
+    const boundsDuringPastePanel = controller.getActiveTab().view.getBounds();
+    await controller.shellWindow.webContents.executeJavaScript(
+      `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`,
+    );
+    await sleep(120);
+    const boundsAfterPastePanel = controller.getActiveTab().view.getBounds();
+    report.checks.pasteErrorMovedContentView =
+      boundsDuringPastePanel.y > baseBounds.y && boundsAfterPastePanel.y === baseBounds.y;
+
+    // 「+」/ Ctrl+T 打开粘贴直达面板而不是自动新建 Agent Bridge 页面
+    const tabsBeforePlus = controller.tabs.length;
+    const plusCheck = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
+      document.getElementById('btn-new-tab').click();
+      await new Promise((r) => setTimeout(r, 80));
+      const panelVisible = !document.getElementById('paste-panel').hidden;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      return { panelVisible };
+    })()`);
+    await waitFor('粘贴面板收起', 3000, async () => {
+      const clean = await controller.shellWindow.webContents.executeJavaScript(
+        `document.getElementById('paste-panel').hidden === true && document.getElementById('toast').hidden === true`,
+      );
+      return clean ? true : null;
+    });
+    await sleep(120);
+    report.checks.plusOpensPastePanel =
+      plusCheck.panelVisible === true && controller.tabs.length === tabsBeforePlus;
 
     // 验证顶部提示条（notice-bar）显示时会把 WebContentsView 下移，不被遮挡
+    const noticeBaseBounds = controller.getActiveTab().view.getBounds();
     controller.sendNotice('已从剪贴板识别直达链接，正在打开工作台…', { kind: 'info', duration: 800 });
     await sleep(120);
     const boundsDuringNotice = controller.getActiveTab().view.getBounds();
-    report.checks.noticeBarMovedContentView = boundsDuringNotice.y > baseBounds.y;
+    report.checks.noticeBarMovedContentView = boundsDuringNotice.y > noticeBaseBounds.y;
     await sleep(900);
     const boundsAfterNotice = controller.getActiveTab().view.getBounds();
-    report.checks.noticeBarRestoredContentView = boundsAfterNotice.y === baseBounds.y;
+    report.checks.noticeBarRestoredContentView = boundsAfterNotice.y === noticeBaseBounds.y;
 
-    report.checks.clipboardCleared = osClipboardAvailable ? electron.clipboard.readText() === '' : null;
+    report.checks.clipboardCleared = osClipboardAvailable
+      ? (await electron.clipboard.readText()) === ''
+      : null;
     report.checks.finalUrl = opened.url;
     report.checks.tabCount = controller.tabs.length;
 
@@ -330,6 +380,8 @@ async function run({ app, electron, controller }) {
 
     report.ok = Boolean(
       (report.checks.osClipboardAvailable ? report.checks.clipboardCleared : true) &&
+      report.checks.startsWithoutServerTabs &&
+      report.checks.plusOpensPastePanel &&
       report.checks.manualInvalidCheck &&
       report.checks.manualInvalidCheck.errorVisible &&
       report.checks.pasteErrorMovedContentView &&

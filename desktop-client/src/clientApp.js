@@ -26,6 +26,9 @@ const SHELL_PARTITION = 'agent-bridge-shell';
 const WORKSPACE_PARTITION = 'persist:agent-bridge-workspace';
 const TOP_BAR_HEIGHT = 40;
 const BLOCK_LOG_LIMIT = 500;
+// 剪贴板轮询间隔：不依赖窗口 focus 事件（WebContentsView 获得焦点或同一窗口内复制时
+// focus 不会再次触发），同时覆盖从其它应用复制后切回本窗口、以及在客户端内复制两种路径。
+const CLIPBOARD_POLL_INTERVAL_MS = 500;
 const ALLOWED_CLIPBOARD_PERMISSIONS = new Set([
   'clipboard-read',
   'clipboard-sanitized-write',
@@ -45,6 +48,18 @@ function permissionOrigin(details, fallback = '') {
   if (details && details.requestingUrl) return originOf(details.requestingUrl);
   if (details && details.securityOrigin) return originOf(details.securityOrigin);
   return originOf(fallback);
+}
+
+async function clipWriteText(clipboardApi, text) {
+  const result = clipboardApi.writeText(text);
+  if (result && typeof result.then === 'function') await result;
+}
+
+function checkClipboardSafely(watcher) {
+  if (!watcher) return;
+  Promise.resolve(watcher.check()).catch(() => {
+    /* 剪贴板读取失败不影响客户端主流程 */
+  });
 }
 
 /**
@@ -101,6 +116,7 @@ async function startClient(electron, loaded, options = {}) {
   const blockLog = [];
   let stateTimer = null;
   let watcher = null;
+  let clipboardTimer = null;
   let shellWindow = null;
   let shellSession = null;
   let workspaceSession = null;
@@ -198,7 +214,7 @@ async function startClient(electron, loaded, options = {}) {
     if (!tabManager) return;
     if (ctrl && !shift && key === 't') {
       event.preventDefault();
-      if (config) tabManager.createTab(tabManager.defaultWorkspaceUrl(), { activate: true });
+      openPastePanel();
       return;
     }
     if (ctrl && !shift && key === 'w') {
@@ -282,7 +298,9 @@ async function startClient(electron, loaded, options = {}) {
       const data = (payload && payload.payload) || {};
       switch (type) {
         case 'new-tab':
-          if (config && tabManager) tabManager.createTab(tabManager.defaultWorkspaceUrl(), { activate: true });
+          // 新标签不直接打开 Agent Bridge 页面（普通业务用户通常无首页权限），
+          // 改为引导粘贴/自动识别隔离客户端直达链接。
+          openPastePanel();
           return { ok: true };
         case 'close-tab':
           if (tabManager) tabManager.closeTab(Number(data.id));
@@ -309,7 +327,7 @@ async function startClient(electron, loaded, options = {}) {
           return { ok: true };
         case 'copy-config-path':
           try {
-            clipboardApi.writeText(String((loaded && loaded.configPath) || ''));
+            await clipWriteText(clipboardApi, String((loaded && loaded.configPath) || ''));
             sendNotice('已复制配置文件路径', { kind: 'info', duration: 2000 });
             return { ok: true };
           } catch {
@@ -436,7 +454,7 @@ async function startClient(electron, loaded, options = {}) {
   registerIpc();
   shellWindow.webContents.on('before-input-event', handleShortcut);
   shellWindow.on('focus', () => {
-    if (watcher) watcher.check();
+    checkClipboardSafely(watcher);
   });
   shellWindow.on('resize', () => tabManager.layout());
   shellWindow.on('closed', () => {
@@ -451,17 +469,14 @@ async function startClient(electron, loaded, options = {}) {
     if (saved.length) {
       for (const url of saved) tabManager.createTab(url, { activate: false });
       tabManager.activateTab(tabManager.tabs[0].id);
-    } else {
-      tabManager.createTab(tabManager.defaultWorkspaceUrl(), { activate: true });
     }
   }
   sendState();
 
   if (watcher) {
-    // 首次窗口就绪时检查一次剪贴板；focus 事件会再次检查（已消费票据按 hash 去重）。
-    setTimeout(() => {
-      if (watcher) watcher.check();
-    }, 120);
+    // 首次窗口就绪时检查一次剪贴板，随后持续轮询；focus 事件也会触发检查（已消费票据按 hash 去重）。
+    setTimeout(() => checkClipboardSafely(watcher), 120);
+    clipboardTimer = setInterval(() => checkClipboardSafely(watcher), CLIPBOARD_POLL_INTERVAL_MS);
   }
 
   return {
@@ -481,13 +496,17 @@ async function startClient(electron, loaded, options = {}) {
     getBlockLog: () => blockLog.slice(),
     getBlockCount: () => blockCount,
     getState: buildState,
-    checkClipboard: () => (watcher ? watcher.check() : null),
+    checkClipboard: () => (watcher ? watcher.check() : Promise.resolve(null)),
     submitManual: (text) =>
-      watcher ? watcher.submitManual(text) : { ok: false, error: '配置无效，无法打开直达链接。' },
+      watcher
+        ? watcher.submitManual(text)
+        : Promise.resolve({ ok: false, error: '配置无效，无法打开直达链接。' }),
     layout: tabManager.layout,
     sendNotice,
     async shutdown() {
       if (stateTimer) clearTimeout(stateTimer);
+      if (clipboardTimer) clearInterval(clipboardTimer);
+      clipboardTimer = null;
       tabManager.shutdown();
       if (blocker) await blocker.close();
       if (shellWindow && !shellWindow.isDestroyed()) shellWindow.destroy();
