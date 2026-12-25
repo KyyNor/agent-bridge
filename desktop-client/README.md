@@ -1,0 +1,101 @@
+# Agent Bridge 隔离客户端（`desktop-client/`）
+
+面向内网可信环境的 Electron 专用隔离客户端：严格锁定单个 `http://<IP>:<端口>`，零 DNS 查询、禁止访问其它网络目标、禁止拉起外部浏览器，提供顶部极简多标签栏与 Windows x64 绿色便携版打包。
+
+## 目录结构
+
+```text
+desktop-client/
+├── config.json              # 开发态默认占位符配置（打包态由 pack:win 生成到 .exe 同目录）
+├── package.json             # 独立 Electron 依赖（无运行时第三方依赖）
+├── src/
+│   ├── main.js              # 主进程入口：加载配置、在 ready 前应用 L1 开关
+│   ├── config.js            # config.json 路径解析与严格单 IP 目标校验
+│   ├── switches.js          # L1 内核参数（host-resolver-rules / WebRTC / 安全上下文）
+│   ├── networkLock.js       # L2 403 阻断代理、Proxy 规则、webRequest 白名单与 UA 注入
+│   ├── clipboardWatch.js    # 剪贴板自动识别 /agent-client/bootstrap?ticket=... 与手动粘贴兜底
+│   ├── tabManager.js        # WebContentsView 多标签页生命周期、导航/弹窗守卫与持久化
+│   ├── clientApp.js         # 顶栏壳层窗口、菜单清理、权限/下载锁与 IPC
+│   ├── packaging.js         # server.toml 读取与绿色版 config.json / 使用说明.txt 生成
+│   └── shell/               # 40px 深色极简顶栏壳层（独立本地无网 Session）
+├── scripts/
+│   ├── package-win.mjs      # macOS/Linux/Windows 通用：交叉装配 Windows x64 绿色版
+│   └── e2e-verify.mjs       # 真实 Agent Bridge + 真实 Electron 端到端与外联拦截验证
+└── test/                    # Node 内置 node --test 单元测试与 E2E 驱动
+```
+
+## 安全边界（四层单点死锁）
+
+1. **L1 内核参数**（`app.whenReady()` 前注入）：
+   - `host-resolver-rules`：`MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`（非回环目标 IP 追加 `EXCLUDE <IP>`，所有域名在 OS DNS 之前判死，零 DNS 查询）；
+   - `force-webrtc-ip-handling-policy=disable_non_proxied_udp`，关闭后台联网、组件更新、同步、翻译与 ping；
+   - `unsafely-treat-insecure-origin-as-secure=<config.origin>`，保证纯 HTTP 内网 IP 下 `window.isSecureContext === true`（Orca `crypto.subtle` 与原生剪贴板可用）。
+2. **L2 403 阻断代理 + `webRequest` 双锁**：
+   - 本机 `127.0.0.1:0` 极简阻断代理，对任何 HTTP / `CONNECT` / `UPGRADE` 请求直接回 `403 Forbidden` 并断开，不发任何出站 socket 或 DNS；
+   - 工作台分区（`persist:agent-bridge-workspace`）与默认分区均设 `fixed_servers` 代理 + `proxyBypassRules: '<-loopback>;<IP>:<端口>'`，叠加 `onBeforeRequest` 仅放行同源 `http:`/`ws:`/`blob:` 及 `data:`/`about:blank`；
+   - 顶栏壳层使用独立 `agent-bridge-shell` 分区，仅放行本地 `src/shell/` 文件，禁止一切网络请求。
+3. **L3 导航、弹窗、权限、下载与菜单锁**：
+   - 拦截非同源 `will-navigate`、`will-redirect` 与 `will-download`；
+   - 同源 `window.open` 在当前窗口新开顶部标签页，非同源直接拒绝并计入拦截记录；全项目禁止 `shell.openExternal`；
+   - 仅对允许源放行剪贴板读写权限，移除默认 Help 外链菜单。
+4. **专属 UA**：
+   - 从 Chromium 默认 UA 去掉 `Electron/...`，保留 `Chrome/...`，追加 `AgentBridgeClient/1.0`，覆盖 `session`、`WebContentsView` 与 `onBeforeSendHeaders`。
+
+## 配置与启动
+
+配置文件读取优先级：
+
+1. 环境变量 `AGENT_BRIDGE_CLIENT_CONFIG`；
+2. 打包态：可执行文件同目录 `config.json`；开发态：`desktop-client/config.json`。
+
+格式（仅允许 `http://<IPv4 或 IPv6>:<端口>`，严格拒绝一切域名、`localhost`、`https://`、凭据、路径与查询参数）：
+
+```json
+{
+  "serverUrl": "http://192.168.0.118:8765"
+}
+```
+
+配置缺失、格式错误或仍为占位符时，客户端正常打开并展示中文配置指引页，同时保持全拒网状态。
+
+### 本地开发与测试
+
+```bash
+cd desktop-client
+npm ci
+npm test           # 单元测试（node --test）
+npm run e2e        # 真实 Agent Bridge + 真实 Electron 端到端与拦截验证
+npm start          # 启动隔离客户端
+```
+
+### 快捷键
+
+- `Ctrl+T` / `Cmd+T`：新建工作台标签页
+- `Ctrl+W` / `Cmd+W`：关闭当前标签页（也支持鼠标中键关闭）
+- `Ctrl+R` / `F5`：刷新当前标签页
+- `Ctrl+Tab` / `Ctrl+Shift+Tab`：切换标签页
+- `Ctrl+1..9`：跳转到指定序号标签页
+- `Ctrl+Shift+V`：展开顶栏「粘贴直达」面板
+
+## 构建 Windows x64 绿色便携版
+
+无需 Wine，在 macOS/Linux/Windows 上均可直接通过官方 Electron `win32-x64` 压缩包交叉装配绿色目录到 `desktop-client/release/AgentBridgeClient-win32-x64/`：
+
+```bash
+cd desktop-client
+
+# 默认写入占位符 config.json
+npm run pack:win
+
+# 指定目标服务器 IP:端口
+npm run pack:win -- --server-url http://192.168.0.118:8765
+
+# 或环境变量
+AGENT_BRIDGE_SERVER_URL=http://192.168.0.118:8765 npm run pack:win
+
+# 从 ../config/server.toml 读取（host 为 0.0.0.0 / :: 等通配地址时自动回落占位符并提示）
+npm run pack:win -- --from-server-toml
+npm run pack:win -- --from-server-toml /path/to/server.toml
+```
+
+输出目录包含 `AgentBridgeClient.exe`、`config.json`、`使用说明.txt` 与 `resources/app/`，解压即用，不写注册表。

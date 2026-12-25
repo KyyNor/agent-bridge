@@ -1,0 +1,122 @@
+'use strict';
+
+/**
+ * 剪贴板自动识别与手动粘贴兜底。
+ *
+ * 只接受精确匹配当前服务器 origin、路径 /agent-client/bootstrap 且 ticket 合法的
+ * 一条链接；消费记录只保存 ticket 的 SHA-256 摘要（最多 200 条），不保留明文票据。
+ */
+
+const crypto = require('node:crypto');
+
+const BOOTSTRAP_PATH = '/agent-client/bootstrap';
+const TICKET_PATTERN = /^[A-Za-z0-9._~-]+$/;
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
+
+function extractBootstrapLink(text, allowedOrigin) {
+  if (typeof text !== 'string') return null;
+  const raw = text.trim();
+  if (!raw || /\s/.test(raw)) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:') return null;
+  if (url.username || url.password) return null;
+  if (url.origin !== allowedOrigin) return null;
+  if (url.pathname !== BOOTSTRAP_PATH) return null;
+  const ticket = url.searchParams.get('ticket');
+  if (!ticket || !TICKET_PATTERN.test(ticket)) return null;
+  return {
+    url: url.toString(),
+    ticketHash: sha256Hex(ticket),
+  };
+}
+
+function createClipboardWatcher(options) {
+  const {
+    clipboard,
+    allowedOrigin,
+    onOpen,
+    onNotice = () => {},
+    maxConsumed = 200,
+  } = options;
+  const consumed = new Set();
+  const consumedOrder = [];
+
+  function remember(hash) {
+    consumed.add(hash);
+    consumedOrder.push(hash);
+    while (consumedOrder.length > maxConsumed) {
+      const oldest = consumedOrder.shift();
+      if (oldest) consumed.delete(oldest);
+    }
+  }
+
+  function clearClipboardIfUnchanged(originalText) {
+    try {
+      if (clipboard.readText() === originalText) clipboard.writeText('');
+    } catch {
+      /* 剪贴板可能被占用或无权限，不影响打开 */
+    }
+  }
+
+  function openMatch(match, source) {
+    remember(match.ticketHash);
+    onOpen({ url: match.url, ticketHash: match.ticketHash, source });
+  }
+
+  function check() {
+    let text;
+    try {
+      text = clipboard.readText();
+    } catch {
+      return null;
+    }
+    const match = extractBootstrapLink(text, allowedOrigin);
+    if (!match) return null;
+    if (consumed.has(match.ticketHash)) return null;
+    clearClipboardIfUnchanged(text);
+    openMatch(match, 'clipboard');
+    onNotice('已从剪贴板识别直达链接，正在打开工作台…', { kind: 'info', duration: 2500 });
+    return match;
+  }
+
+  function submitManual(text) {
+    const match = extractBootstrapLink(text, allowedOrigin);
+    if (!match) {
+      return {
+        ok: false,
+        error: `不是当前服务器的合法直达链接，请粘贴 ${allowedOrigin}${BOOTSTRAP_PATH}?ticket=...`,
+      };
+    }
+    if (consumed.has(match.ticketHash)) {
+      return {
+        ok: false,
+        error: '该直达链接已经在本次客户端会话中使用过，请回到 Agent Bridge 重新复制。',
+      };
+    }
+    clearClipboardIfUnchanged(String(text || ''));
+    openMatch(match, 'manual');
+    return { ok: true };
+  }
+
+  return {
+    check,
+    submitManual,
+    hasConsumed: (hash) => consumed.has(hash),
+    consumedCount: () => consumed.size,
+  };
+}
+
+module.exports = {
+  BOOTSTRAP_PATH,
+  TICKET_PATTERN,
+  extractBootstrapLink,
+  createClipboardWatcher,
+};

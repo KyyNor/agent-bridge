@@ -261,6 +261,23 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 决定默认/回退；默认远程浏览器启动失败且终端可用时提供「改用网页终端」；回退网页终端或改用
 终端时将有效 scope 收敛为 `personal` 并同步路由 query（网页终端仅支持个人范围）；全部模式
 不可用时展示错误与「返回工作台入口」。状态查询、停止与远程浏览器会话路由保持不变。
+
+**专用隔离客户端（`desktop-client/`）**：独立 Electron 工程，不参与根 Python 与前端构建。
+`config.js` 按 `AGENT_BRIDGE_CLIENT_CONFIG` > 打包态 `.exe` 同目录 > 开发态 `desktop-client/config.json`
+读取并校验单点 `http://<IP>:<端口>`（仅允许 `net.isIP !== 0` 裸 IP，拒绝域名/`localhost`/https/凭据/路径/查询，
+缺失或占位符时显示中文配置指引页并全拒网）。网络死锁分四层：L1 `switches.js` 在 `whenReady` 前注入
+`host-resolver-rules`（`MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` 及非回环目标 IP 排除，零 DNS 查询）、
+`disable_non_proxied_udp`、后台联网禁用与 `unsafely-treat-insecure-origin-as-secure`；L2 `networkLock.js`
+启动本机 `127.0.0.1:0` 403 阻断代理（HTTP/`CONNECT`/`UPGRADE` 均直接 403 关闭）并配合
+`proxyBypassRules: '<-loopback>;<IP>:<端口>'` 与 `webRequest.onBeforeRequest` 白名单（仅放行同源 `http:`/`ws:`/`blob:` 及
+`data:`/`about:blank`），同时去掉 `Electron/` 段并追加 `AgentBridgeClient/1.0` UA 到 session、`WebContentsView`
+与请求头；L3 `tabManager.js`/`clientApp.js` 拦截非同源导航/重定向/下载与外部弹窗（同源 `window.open` 转顶栏新标签，
+全项目禁止 `shell.openExternal` 并移除默认 Help 外链菜单），仅对允许源放行剪贴板读写权限；顶栏壳层运行在独立无网
+`agent-bridge-shell` 分区，通过 `ResizeObserver` 同步顶栏/提示条/弹层高度以防 `WebContentsView` 遮挡。
+`clipboardWatch.js` 在窗口 `focus` 时识别 `/agent-client/bootstrap?ticket=...`（SHA-256 摘要去重，最多 200 条），
+命中后清空原剪贴板并直达工作台，顶栏保留手动粘贴兜底。`scripts/package-win.mjs` 通过 `@electron/get` 与
+`extract-zip` 在 macOS/Linux 上无 Wine 直接交叉装配 `release/AgentBridgeClient-win32-x64/`（含同目录 `config.json` 与 `使用说明.txt`）。
+
 架构分两层：
 
 - `agent_workspace/` 是**通用 runtime**：进程生命周期、状态文件、端口分配、就绪探测、
