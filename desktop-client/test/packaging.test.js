@@ -17,29 +17,42 @@ const {
 } = require('../src/packaging');
 const { buildSwitches } = require('../src/switches');
 
-test('parseServerToml 只读取顶层 host/port，忽略分节与注释', () => {
+test('parseServerToml 只读取顶层 host/port/mode，忽略分节与注释', () => {
   const text = `
 # Agent Bridge server config
 host = "192.168.0.118" # 局域网地址
 port = 18765
+mode = "http"
 admins = ["root"]
 
 [identity]
 host = "should-be-ignored"
 port = 9999
+mode = "https"
 `;
-  assert.deepEqual(parseServerToml(text), { host: '192.168.0.118', port: 18765 });
+  assert.deepEqual(parseServerToml(text), { host: '192.168.0.118', port: 18765, mode: 'http' });
   assert.deepEqual(parseServerToml("host = '10.0.0.5'\nport = 8000\n"), {
     host: '10.0.0.5',
     port: 8000,
+    mode: undefined,
   });
-  assert.deepEqual(parseServerToml(''), { host: undefined, port: undefined });
+  assert.deepEqual(parseServerToml(''), { host: undefined, port: undefined, mode: undefined });
 });
 
-test('serverUrlFromToml：具体 IP 自动填入，通配/域名回落占位符并说明原因', () => {
-  const concrete = serverUrlFromToml('host = "192.168.0.118"\nport = 18765\n');
+test('serverUrlFromToml：具体 IP 自动填入，https/通配/域名回落占位符并说明原因', () => {
+  const concrete = serverUrlFromToml('host = "192.168.0.118"\nport = 18765\nmode = "http"\n');
   assert.equal(concrete.serverUrl, 'http://192.168.0.118:18765');
   assert.equal(concrete.placeholder, false);
+
+  const httpsMode = serverUrlFromToml('host = "192.168.0.118"\nport = 18765\nmode = "https"\n');
+  assert.equal(httpsMode.serverUrl, PLACEHOLDER_SERVER_URL);
+  assert.equal(httpsMode.placeholder, true);
+  assert.match(httpsMode.reason, /https/i);
+
+  const httpsUpper = serverUrlFromToml('host = "192.168.0.118"\nport = 18765\nmode = "HTTPS"\n');
+  assert.equal(httpsUpper.serverUrl, PLACEHOLDER_SERVER_URL);
+  assert.equal(httpsUpper.placeholder, true);
+  assert.match(httpsUpper.reason, /https/i);
 
   const v6 = serverUrlFromToml('host = "::1"\nport = 8765\n');
   assert.equal(v6.serverUrl, 'http://[::1]:8765');
@@ -83,7 +96,8 @@ test('config.json 与 使用说明.txt 生成逻辑', () => {
     assert.ok(content.startsWith('\uFEFF'));
     assert.ok(content.includes('config.json'));
     assert.ok(content.includes('AgentBridgeClient.exe'));
-    assert.ok(PORTABLE_README.includes('Ctrl+Shift+V'));
+    assert.ok(PORTABLE_README.includes('Ctrl+Alt+V'));
+    assert.ok(PORTABLE_README.includes('Ctrl+Shift+L'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -185,9 +185,12 @@ async function startClient(electron, loaded, options = {}) {
   function handleShortcut(event, input) {
     if (!input || input.type !== 'keyDown') return;
     const ctrl = Boolean(input.control || input.meta);
+    const alt = Boolean(input.alt);
     const shift = Boolean(input.shift);
     const key = String(input.key || '').toLowerCase();
-    if (ctrl && shift && key === 'v') {
+    // 使用 Ctrl+Alt+V（macOS Cmd+Alt+V）或 Ctrl+Shift+L 打开顶栏粘贴直达面板，
+    // 不劫持 Ctrl+Shift+V，避免与工作台终端/编辑器的纯文本粘贴冲突。
+    if ((ctrl && alt && !shift && key === 'v') || (ctrl && shift && !alt && key === 'l')) {
       event.preventDefault();
       openPastePanel();
       return;
@@ -259,9 +262,22 @@ async function startClient(electron, loaded, options = {}) {
     });
   }
 
+  function isShellSender(event) {
+    return Boolean(
+      shellWindow &&
+      !shellWindow.isDestroyed() &&
+      event &&
+      event.sender === shellWindow.webContents,
+    );
+  }
+
   function registerIpc() {
-    ipcMain.handle('shell:get-state', () => buildState());
-    ipcMain.handle('shell:action', async (_event, payload) => {
+    ipcMain.handle('shell:get-state', (event) => {
+      if (!isShellSender(event)) throw new Error('未授权的 IPC 调用来源');
+      return buildState();
+    });
+    ipcMain.handle('shell:action', async (event, payload) => {
+      if (!isShellSender(event)) throw new Error('未授权的 IPC 调用来源');
       const type = payload && payload.type;
       const data = (payload && payload.payload) || {};
       switch (type) {
@@ -306,7 +322,8 @@ async function startClient(electron, loaded, options = {}) {
           return { ok: false, error: `未知操作：${type}` };
       }
     });
-    ipcMain.on('shell:set-content-top', (_event, value) => {
+    ipcMain.on('shell:set-content-top', (event, value) => {
+      if (!isShellSender(event)) return;
       const numeric = Number(value);
       if (!Number.isFinite(numeric)) return;
       shellContentTop = Math.max(0, Math.min(1200, Math.round(numeric)));

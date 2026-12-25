@@ -84,11 +84,17 @@ test('默认模式：普通浏览器远程浏览器优先，隔离客户端原�
     terminalSupported: true,
     webAvailable: true,
   }), 'terminal')
-  // 普通浏览器不默认直开 Web，即使终端不可用也保持原有降级。
+  // 普通浏览器在远程浏览器与网页终端均不可用且 Web 卡片可用时，回落到 Web（入口展示复制直达链接）。
   assert.equal(defaultWorkspaceModeForAvailability({
     browserAvailable: false,
     terminalSupported: false,
     webAvailable: true,
+  }), 'web')
+  // 三者均不可用时保守落回 terminal。
+  assert.equal(defaultWorkspaceModeForAvailability({
+    browserAvailable: false,
+    terminalSupported: false,
+    webAvailable: false,
   }), 'terminal')
   // 隔离客户端内 Web 优先。
   assert.equal(defaultWorkspaceModeForAvailability({
@@ -110,7 +116,7 @@ test('默认模式：普通浏览器远程浏览器优先，隔离客户端原�
     browserAvailable: false,
     terminalSupported: false,
     webAvailable: true,
-  }), 'terminal')
+  }, false), 'web')
   assert.equal(parseWorkspaceMode('browser'), 'browser')
   assert.equal(parseWorkspaceMode('terminal'), 'terminal')
   assert.equal(parseWorkspaceMode('web'), 'web')

@@ -30,7 +30,11 @@ function extractBootstrapLink(text, allowedOrigin) {
   if (url.username || url.password) return null;
   if (url.origin !== allowedOrigin) return null;
   if (url.pathname !== BOOTSTRAP_PATH) return null;
-  const ticket = url.searchParams.get('ticket');
+  if (url.hash || raw.includes('#')) return null;
+  // 仅允许单个 ticket 参数，避免 ?ticket=a&ticket=b 导致客户端去重摘要与后端消费值错位。
+  const params = Array.from(url.searchParams.entries());
+  if (params.length !== 1 || params[0][0] !== 'ticket') return null;
+  const ticket = params[0][1];
   if (!ticket || !TICKET_PATTERN.test(ticket)) return null;
   return {
     url: url.toString(),
@@ -60,7 +64,9 @@ function createClipboardWatcher(options) {
 
   function clearClipboardIfUnchanged(originalText) {
     try {
-      if (clipboard.readText() === originalText) clipboard.writeText('');
+      const expected = String(originalText || '').trim();
+      const current = String(clipboard.readText() || '').trim();
+      if (expected && current === expected) clipboard.writeText('');
     } catch {
       /* 剪贴板可能被占用或无权限，不影响打开 */
     }

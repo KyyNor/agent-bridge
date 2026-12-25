@@ -62,10 +62,10 @@ function parseTomlScalar(raw) {
   return text;
 }
 
-/** 只解析顶层 host/port（server.toml 里这两个键位于首个 [section] 之前）。 */
+/** 只解析顶层 host/port/mode（server.toml 里这些键位于首个 [section] 之前）。 */
 function parseServerToml(text) {
   const source = String(text || '');
-  const result = { host: undefined, port: undefined };
+  const result = { host: undefined, port: undefined, mode: undefined };
   let inTopLevel = true;
   for (const rawLine of source.split(/\r?\n/)) {
     const line = stripTomlComment(rawLine).trim();
@@ -82,6 +82,8 @@ function parseServerToml(text) {
     else if (key === 'port') {
       const parsed = parseTomlScalar(valueText);
       result.port = typeof parsed === 'number' ? parsed : Number(String(parsed));
+    } else if (key === 'mode') {
+      result.mode = String(parseTomlScalar(valueText)).trim();
     }
   }
   return result;
@@ -96,12 +98,23 @@ function isWildcardHost(host) {
 }
 
 /**
- * 从 server.toml 文本推导可用的 serverUrl；host 非具体 IP（含通配地址）时回落占位符。
+ * 从 server.toml 文本推导可用的 serverUrl；mode 为 https 或 host 非具体 IP（含通配地址）时回落占位符。
  */
 function serverUrlFromToml(text) {
   const parsed = parseServerToml(text);
   const host = unwrapHostname(parsed.host ?? DEFAULT_TOML_HOST).trim();
   const port = parsed.port ?? DEFAULT_TOML_PORT;
+  const mode = parsed.mode ? String(parsed.mode).trim().toLowerCase() : 'http';
+  if (mode === 'https') {
+    return {
+      serverUrl: PLACEHOLDER_SERVER_URL,
+      placeholder: true,
+      host,
+      port,
+      mode,
+      reason: 'server.toml 配置了 mode = "https"，但隔离客户端仅支持纯 HTTP 单点目标，已回落占位符，请确认接入地址后手动配置 config.json',
+    };
+  }
   if (isWildcardHost(host) || net.isIP(host) === 0) {
     return {
       serverUrl: PLACEHOLDER_SERVER_URL,
@@ -164,7 +177,7 @@ const PORTABLE_README = `Agent Bridge 隔离客户端（Windows x64 绿色版）
 2. 双击 AgentBridgeClient.exe 启动。
 3. 首次启动如未登录，请在普通浏览器打开 Agent Bridge「Agent 工作台」，选择「Web 工作台」
    并点击「复制隔离客户端链接」，然后切回本窗口；客户端会自动识别剪贴板并打开工作台。
-   也可以点击顶栏「粘贴直达」或按 Ctrl+Shift+V 手动粘贴。
+   也可以点击顶栏「粘贴直达」或按 Ctrl+Alt+V（或 Ctrl+Shift+L）手动粘贴。
 4. 客户端只允许访问 config.json 中的单 IP 单端口，其它域名/IP/端口与协议一律拦截。
    顶栏右侧显示拦截计数，点击可查看最近被拦截的外联记录。
 5. 绿色版不写注册表；用户数据保存在系统用户目录下的 agent-bridge-desktop-client 文件夹，

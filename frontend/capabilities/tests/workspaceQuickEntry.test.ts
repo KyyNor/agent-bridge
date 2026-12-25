@@ -265,7 +265,7 @@ test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent �
   for (const agent of ['dsh', 'pi', 'dshbot', 'orca'] as const) {
     assert.equal(defaultWorkspaceModeForAgent(agent, descriptor(agent)), 'browser', agent)
   }
-  // 后端报告远程浏览器不可用：DSH/Pi 回退网页终端；Orca/DSH Bots 无可用界面（返回终态兜底）。
+  // 后端报告远程浏览器不可用：DSH/Pi 回退网页终端；Orca/DSH Bots 在 Web 卡片可用时回落到 Web（展示复制直达链接），Web 禁用时返回终态兜底。
   for (const agent of ['dsh', 'pi'] as const) {
     assert.equal(
       defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false })),
@@ -276,11 +276,18 @@ test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent �
   for (const agent of ['dshbot', 'orca'] as const) {
     assert.equal(
       defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false })),
+      'web',
+      agent,
+    )
+    assert.equal(
+      defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false }), {
+        webUnavailableReason: 'Web 工作台已临时禁用',
+      }),
       'terminal',
       agent,
     )
   }
-  // 显式不可用原因与后端不可用一致：DSH/Pi 回退终端；不支持终端的 Agent 仍不可用。
+  // 显式不可用原因与后端不可用一致：DSH/Pi 回退终端；不支持终端的 Agent 在 Web 可用时回落到 Web。
   assert.equal(
     defaultWorkspaceModeForAgent('dsh', descriptor('dsh'), { browserSecurityReason: '远程浏览器不可用' }),
     'terminal',
@@ -291,7 +298,7 @@ test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent �
   )
   assert.equal(
     defaultWorkspaceModeForAgent('dshbot', descriptor('dshbot'), { browserSecurityReason: '远程浏览器不可用' }),
-    'terminal',
+    'web',
   )
   // 目录缺失或 supports_browser=false 时保守不选远程浏览器。
   assert.equal(defaultWorkspaceModeForAgent('dsh', null), 'terminal')
@@ -300,10 +307,10 @@ test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent �
     defaultWorkspaceModeForAgent('dsh', descriptor('dsh', { supports_browser: false })),
     'terminal',
   )
-  // 普通浏览器下保持远程浏览器 → 终端的回落，不默认直开 Web（Web 需复制直达链接）。
+  // 无远程浏览器且不支持终端时，Web 卡片可用则落到 Web（复制直达链接）。
   assert.equal(
     defaultWorkspaceModeForAgent('orca', descriptor('orca', { browser_available: false }), { webUnavailableReason: null }),
-    'terminal',
+    'web',
   )
 })
 

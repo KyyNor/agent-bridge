@@ -392,6 +392,14 @@ function createTabManager(options) {
 
   function openBootstrapUrl(url) {
     if (!config) return null;
+    if (!isUrlAllowed(url, config)) {
+      onBlock({
+        layer: 'navigation',
+        url: redactUrlForLog(url),
+        target: describeTarget(url),
+      });
+      return null;
+    }
     if (isReusableHomeTab(tabs[0])) {
       const tab = tabs[0];
       tab.title = '正在打开工作台…';

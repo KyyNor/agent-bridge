@@ -403,3 +403,14 @@ def test_handoff_cookie_secure_follows_identity_config(wm_paths) -> None:
 def test_handoff_required_reason_text() -> None:
     assert ISOLATED_CLIENT_UA_TOKEN in CLIENT_UA
     assert "隔离客户端" in WEB_WORKSPACE_CLIENT_REQUIRED_REASON
+
+
+def test_client_error_html_escapes_message() -> None:
+    from agent_bridge.api.routes.workspace_client import _client_error_html
+
+    resp = _client_error_html('<script>alert("x")</script> & ok', status_code=400)
+    body = resp.body.decode("utf-8")
+    assert "<script>" not in body
+    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; ok" in body
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["referrer-policy"] == "no-referrer"

@@ -41,7 +41,10 @@ test('extractBootstrapLink 只接受当前服务器 origin、bootstrap 路径与
   assert.equal(extractBootstrapLink(`  ${URL_OK}\n`, ORIGIN).ticketHash, sha256(TICKET));
   assert.equal(extractBootstrapLink(`${URL_OK}\nextra`, ORIGIN), null);
   assert.equal(extractBootstrapLink(URL_OK.replace('127.0.0.1:18765', '127.0.0.1:18766'), ORIGIN), null);
-  assert.equal(extractBootstrapLink(`${URL_OK}&x=1`, ORIGIN).ticketHash, sha256(TICKET));
+  assert.equal(extractBootstrapLink(`${URL_OK}&x=1`, ORIGIN), null);
+  assert.equal(extractBootstrapLink(`${URL_OK}&ticket=second`, ORIGIN), null);
+  assert.equal(extractBootstrapLink(`${URL_OK}#frag`, ORIGIN), null);
+  assert.equal(extractBootstrapLink(`${URL_OK}#`, ORIGIN), null);
   assert.equal(extractBootstrapLink(`${ORIGIN}/agent-bridge/workspace?ticket=${TICKET}`, ORIGIN), null);
   assert.equal(extractBootstrapLink(`${ORIGIN}/agent-client/bootstrap`, ORIGIN), null);
   assert.equal(extractBootstrapLink(`${ORIGIN}/agent-client/bootstrap?ticket=`, ORIGIN), null);
@@ -109,10 +112,17 @@ test('手动粘贴兜底：非法链接给出中文提示，合法链接可打�
   assert.equal(opened.length, 1);
   assert.equal(opened[0].source, 'manual');
 
+  // 剪贴板含首尾换行/空白时，手动粘贴去空白文本后也能正确清空原剪贴板票据
+  const ticketWithNewline = `${ORIGIN}/agent-client/bootstrap?ticket=trimmed-ticket`;
+  clip.writeText(`  ${ticketWithNewline}\r\n`);
+  const trimmedOk = watcher.submitManual(ticketWithNewline);
+  assert.equal(trimmedOk.ok, true);
+  assert.equal(clip.peek(), '');
+
   const duplicate = watcher.submitManual(URL_OK);
   assert.equal(duplicate.ok, false);
   assert.match(duplicate.error, /已经在本次客户端会话中使用过/);
-  assert.equal(opened.length, 1);
+  assert.equal(opened.length, 2);
 });
 
 test('剪贴板非直达文本或读取异常时静默忽略', () => {

@@ -75,7 +75,7 @@ npm start          # 启动隔离客户端
 - `Ctrl+R` / `F5`：刷新当前标签页
 - `Ctrl+Tab` / `Ctrl+Shift+Tab`：切换标签页
 - `Ctrl+1..9`：跳转到指定序号标签页
-- `Ctrl+Shift+V`：展开顶栏「粘贴直达」面板
+- `Ctrl+Shift+L` 或 `Ctrl+Alt+V`（macOS `Cmd+Alt+V`）：展开顶栏「粘贴直达」面板（不劫持 `Ctrl+Shift+V`）
 
 ## 构建 Windows x64 绿色便携版
 
@@ -93,7 +93,7 @@ npm run pack:win -- --server-url http://192.168.0.118:8765
 # 或环境变量
 AGENT_BRIDGE_SERVER_URL=http://192.168.0.118:8765 npm run pack:win
 
-# 从 ../config/server.toml 读取（host 为 0.0.0.0 / :: 等通配地址时自动回落占位符并提示）
+# 从 ../config/server.toml 读取（mode = "https" 或 host 为 0.0.0.0 / :: 等通配地址时自动回落占位符并告警）
 npm run pack:win -- --from-server-toml
 npm run pack:win -- --from-server-toml /path/to/server.toml
 ```

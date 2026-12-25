@@ -103,6 +103,9 @@ test('describeTarget / sanitizeUrlForDisplay 不泄露 ticket 明文', () => {
   const display = sanitizeUrlForDisplay('http://127.0.0.1:18765/agent-client/bootstrap?ticket=secret');
   assert.ok(!display.includes('secret'));
   assert.ok(display.includes('ticket=***'));
+  const { redactSensitiveText } = require('../src/networkLock');
+  assert.equal(redactSensitiveText('<a href="http://x/?ticket=secret">hi</a>'), '<a href="http://x/?ticket=***">hi</a>');
+  assert.equal(redactSensitiveText('<http://x/?ticket=secret>'), '<http://x/?ticket=***>');
   assert.equal(formatHostPort('::1', 8765), '[::1]:8765');
   assert.equal(formatHostPort('127.0.0.1', 8765), '127.0.0.1:8765');
 });

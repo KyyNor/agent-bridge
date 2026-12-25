@@ -113,7 +113,8 @@ export function hasAvailableWorkspaceMode(availability: WorkspaceModeAvailabilit
 }
 
 /** 按当前可用性选择默认或回落界面。
- *  隔离客户端内原生 Web 优先；普通浏览器保持远程浏览器 → 网页终端，不默认直开 Web。 */
+ *  隔离客户端内原生 Web 优先；普通浏览器优先远程浏览器 → 网页终端，两者均不可用且
+ *  Web 卡片可用时回落到 Web（入口页展示「复制隔离客户端链接」，避免落到不可用的终端）。 */
 export function defaultWorkspaceModeForAvailability(
   availability: WorkspaceModeAvailability,
   isolatedClient: boolean = isRunningInIsolatedClient(),
@@ -121,6 +122,7 @@ export function defaultWorkspaceModeForAvailability(
   if (isolatedClient && availability.webAvailable) return 'web'
   if (availability.browserAvailable) return 'browser'
   if (availability.terminalSupported) return 'terminal'
+  if (availability.webAvailable) return 'web'
   return 'terminal'
 }
 

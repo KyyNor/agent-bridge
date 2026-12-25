@@ -189,17 +189,23 @@ watch(mode, () => {
 watch(scope, () => {
   if (!ready.value) return
   actionError.value = ''
+  copyNotice.value = ''
   void loadRuntime()
 })
 watch(agent, () => {
   if (!ready.value) return
   actionError.value = ''
+  copyNotice.value = ''
   // 当前模式与 Agent 能力不匹配时回落到可用模式，避免进入必然失败的组合。
   if (mode.value === 'terminal' && !terminalSupported.value) mode.value = fallbackWorkspaceMode()
   if (mode.value === 'browser' && !browserAvailable.value) mode.value = fallbackWorkspaceMode()
   // Agent 不支持小组共享时回落到个人范围，避免进入必然失败的组合。
   if (scope.value === 'shared' && !sharedSupported.value) scope.value = 'personal'
   else void loadRuntime()
+})
+watch(selectedProfile, () => {
+  if (!ready.value) return
+  copyNotice.value = ''
 })
 watch(terminalSupported, () => {
   if (!ready.value) return

@@ -70,7 +70,7 @@ test('进入 /workspace 默认选中远程浏览器，不可用时回退网页�
     browserAvailable: false,
     terminalSupported: false,
     webAvailable: true,
-  }), 'terminal')
+  }), 'web')
   assert.equal(defaultWorkspaceModeForAvailability({
     browserAvailable: false,
     terminalSupported: false,
@@ -83,7 +83,7 @@ test('进入 /workspace 默认选中远程浏览器，不可用时回退网页�
   }), 'terminal')
 })
 
-test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH Bots/Orca 仅远程浏览器', () => {
+test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH Bots/Orca 无浏览器回落 Web 卡片', () => {
   for (const agent of ['dsh', 'pi'] as const) {
     assert.equal(defaultWorkspaceModeForAgent(agent, descriptor(agent)), 'browser', agent)
     assert.equal(
@@ -105,7 +105,7 @@ test('各 Agent 的默认与回退模式保持兼容：DSH/Pi 支持终端，DSH
       defaultWorkspaceModeForAgent(agent, descriptor(agent), {
         browserSecurityReason: '远程浏览器不可用',
       }),
-      'terminal',
+      'web',
       agent,
     )
     const availability = workspaceAgentModeAvailability(agent, descriptor(agent, {

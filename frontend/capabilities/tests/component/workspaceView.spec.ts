@@ -295,11 +295,11 @@ describe('WorkspaceView 组件渲染', () => {
     expect(wrapper.find('#workspace-terminal-unavailable').text()).toContain('Orca 暂不支持网页终端')
   })
 
-  it('远程浏览器与终端均不可用时普通浏览器仍可选中 Web 卡片复制链接', async () => {
-    rememberSelection('orca')
+  it('远程浏览器与终端均不可用时普通浏览器默认回落选中 Web 卡片并展示复制直达链接按钮', async () => {
+    rememberSelection('dshbot')
     setBrowserContext('http://10.0.0.222/workspace', false)
     vi.mocked(api.listWorkspaceAgents).mockResolvedValue(
-      defaultAgents().map(item => item.agent === 'orca'
+      defaultAgents().map(item => item.agent === 'dshbot'
         ? { ...item, browser_available: false, browser_unavailable_reason: 'Docker 不可用' }
         : item),
     )
@@ -309,8 +309,57 @@ describe('WorkspaceView 组件渲染', () => {
     expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
     expect(modeButton(wrapper, '网页终端').attributes('disabled')).toBeDefined()
     expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeUndefined()
-    // 缺省回落保持远程浏览器优先 / 终端兜底，不自动直开 Web。
+    // 无远程浏览器且不支持终端时直接落到 Web 卡片，主按钮为「复制隔离客户端链接」。
     expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('false')
-    expect(modeButton(wrapper, 'Web 工作台').attributes('aria-pressed')).toBe('false')
+    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('false')
+    expect(modeButton(wrapper, 'Web 工作台').attributes('aria-pressed')).toBe('true')
+    const copyButton = wrapper.findAll('button').find(item => item.text().includes('复制隔离客户端链接'))
+    expect(copyButton).toBeDefined()
+    expect(copyButton!.attributes('disabled')).toBeUndefined()
+  })
+
+  it('切换 Agent、范围或能力平面时清空已复制直达链接提示', async () => {
+    mockClipboard()
+    vi.spyOn(api, 'listProfiles').mockResolvedValue([
+      {
+        profile_key: 'prof-a',
+        name: '能力平面 A',
+        description: '',
+        status: 'active',
+      } as any,
+    ])
+    vi.spyOn(api, 'createWorkspaceClientHandoff').mockResolvedValue({
+      handoff_path: '/agent-client/bootstrap?ticket=t1',
+      handoff_url: 'https://bridge.example/agent-client/bootstrap?ticket=t1',
+      expires_in_seconds: 300,
+    })
+    const wrapper = await mountView()
+    await modeButton(wrapper, 'Web 工作台').trigger('click')
+    await flushPromises()
+    const copyButton = () => wrapper.findAll('button').find(item => item.text().includes('复制隔离客户端链接'))!
+
+    // 复制后切换 scope 清空 copyNotice
+    await copyButton().trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已复制直达链接')
+    await wrapper.find('input[name="workspace-scope"][value="shared"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已复制直达链接')
+
+    // 复制后切换 selectedProfile 清空 copyNotice
+    await copyButton().trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已复制直达链接')
+    await wrapper.find('input[name="workspace-profile"][value="prof-a"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已复制直达链接')
+
+    // 复制后切换 agent 清空 copyNotice
+    await copyButton().trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已复制直达链接')
+    await wrapper.find('input[name="workspace-agent"][value="pi"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已复制直达链接')
   })
 })

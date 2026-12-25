@@ -96,10 +96,14 @@ test('resolveConfigPath 优先级：环境变量 > 打包目录 > 开发目录',
   assert.equal(dev, path.join('/repo/desktop-client', 'config.json'));
 });
 
-test('loadConfig / loadConfigFromText：缺失、非法 JSON、占位符与合法配置', () => {
+test('loadConfig / loadConfigFromText：缺失、非法 JSON、UTF-8 BOM、占位符与合法配置', () => {
   const good = loadConfigFromText('{"serverUrl":"http://127.0.0.1:18765"}', '/tmp/config.json');
   assert.equal(good.ok, true);
   assert.equal(good.config.origin, 'http://127.0.0.1:18765');
+
+  const withBom = loadConfigFromText('\uFEFF{"serverUrl":"http://192.168.0.118:8765"}', '/tmp/config.json');
+  assert.equal(withBom.ok, true);
+  assert.equal(withBom.config.origin, 'http://192.168.0.118:8765');
 
   const placeholder = loadConfigFromText('{"serverUrl":"http://<SERVER_IP>:8765"}', '/tmp/config.json');
   assert.equal(placeholder.ok, false);

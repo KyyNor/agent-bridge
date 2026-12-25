@@ -182,7 +182,7 @@ DSH Bots 与 Orca 不提供网页终端，只能使用远程浏览器或隔离�
 仓库内置基于 Electron 的独立隔离客户端（`desktop-client/`，不影响根 Python 与管理后台构建）：
 
 - **四层单点死锁与零 DNS**：仅允许访问同目录 `config.json` 中配置的单个 `http://<IPv4/IPv6>:<端口>`（拒绝一切域名、`localhost`、`https://`、凭据与路径）。通过 L1 `host-resolver-rules`（屏蔽全部域名解析）、`force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `unsafely-treat-insecure-origin-as-secure`（纯 HTTP 内网 IP 下保持 `window.isSecureContext === true`），叠加 L2 本机 403 阻断代理（`<-loopback>;<IP>:<端口>`）与 `webRequest` 白名单，以及 L3 导航/重定向/弹窗/权限/下载锁（同源 `window.open` 转为新标签页，非同源拦截，禁止 `shell.openExternal`）。
-- **剪贴板自动识别与顶栏多标签**：窗口获得焦点时自动识别剪贴板中的 `/agent-client/bootstrap?ticket=...` 一次性链接，立即清空该条票据并新开/复用标签页直达工作台；顶栏保留「粘贴直达」（`Ctrl+Shift+V`）与右侧隔离状态胶囊/拦截明细弹层。
+- **剪贴板自动识别与顶栏多标签**：窗口获得焦点时自动识别剪贴板中的 `/agent-client/bootstrap?ticket=...` 一次性链接，立即清空该条票据并新开/复用标签页直达工作台；顶栏保留「粘贴直达」（`Ctrl+Alt+V` / `Ctrl+Shift+L`）与右侧隔离状态胶囊/拦截明细弹层。
 - **开发测试与 Windows x64 绿色版交叉构建**（无需 Wine，详见 `desktop-client/README.md`）：
 
 ```bash

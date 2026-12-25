@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 from datetime import timedelta
 from urllib.parse import urlencode
@@ -38,7 +39,7 @@ def _client_error_html(message: str, *, status_code: int = 400) -> HTMLResponse:
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
         "<meta name=\"referrer\" content=\"no-referrer\">"
         "<title>隔离客户端</title></head><body style=\"font-family: sans-serif; padding: 2rem;\">"
-        f"<h1>无法打开隔离客户端链接</h1><p>{message}</p></body></html>"
+        f"<h1>无法打开隔离客户端链接</h1><p>{html.escape(message)}</p></body></html>"
     )
     return HTMLResponse(
         content=body,

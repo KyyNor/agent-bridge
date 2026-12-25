@@ -135,7 +135,7 @@ function describeTarget(rawUrl) {
 }
 
 function redactSensitiveText(value) {
-  return String(value || '').replace(/(ticket=)[^&\s'"]+/gi, '$1***');
+  return String(value || '').replace(/(ticket=)[^&\s'"<>]+/gi, '$1***');
 }
 
 function redactUrlForLog(rawUrl) {

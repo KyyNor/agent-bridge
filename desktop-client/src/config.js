@@ -98,7 +98,9 @@ function resolveConfigPath(options = {}) {
 function loadConfigFromText(text, configPath) {
   let raw;
   try {
-    raw = JSON.parse(text);
+    // Windows 记事本与 PowerShell 5.1 写 UTF-8 时常带 BOM，解析前统一剥离。
+    const normalizedText = String(text ?? '').replace(/^\uFEFF/, '');
+    raw = JSON.parse(normalizedText);
   } catch (exc) {
     return {
       ok: false,
