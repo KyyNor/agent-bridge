@@ -120,6 +120,9 @@ async function startClient(electron, loaded, options = {}) {
   let stateTimer = null;
   let watcher = null;
   let clipboardTimer = null;
+  let agentsMenuWindow = null;
+  let sessionExpiredOnStartup = false;
+  const LOGIN_EXPIRED_MESSAGE = '登录已失效，请回到 Agent Bridge 的 Agent 工作台重新复制隔离客户端链接。';
   let shellWindow = null;
   let shellSession = null;
   let workspaceSession = null;
@@ -175,6 +178,102 @@ async function startClient(electron, loaded, options = {}) {
     });
   }
 
+  async function hasValidSession() {
+    if (!config || !workspaceSession) return false;
+    try {
+      const cookies = await workspaceSession.cookies.get({ url: `${config.origin}/` });
+      const sso = cookies.find((cookie) => cookie.name === 'agent_bridge_sso');
+      if (!sso) return false;
+      if (typeof sso.expirationDate === 'number' && sso.expirationDate * 1000 <= Date.now()) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function openAgentTab(agent) {
+    const allowed = ['dsh', 'pi', 'dshbot', 'orca'];
+    const slug = String(agent || '').toLowerCase();
+    if (!allowed.includes(slug)) return { ok: false, error: '不支持的 Coding Agent' };
+    if (!config || !tabManager) return { ok: false, error: '配置无效，无法打开工作台' };
+    if (!(await hasValidSession())) {
+      return { ok: false, error: LOGIN_EXPIRED_MESSAGE };
+    }
+    const query = new URLSearchParams({ agent: slug, scope: 'personal', mode: 'web' }).toString();
+    tabManager.createTab(`${config.origin}/agent-bridge/workspace/live?${query}`, { activate: true });
+    return { ok: true, agent: slug };
+  }
+
+  function notifyAgentsMenuState(open) {
+    if (!shellWindow || shellWindow.isDestroyed()) return;
+    const wc = shellWindow.webContents;
+    if (wc.isDestroyed()) return;
+    wc.send('shell:agents-menu-state', { open: Boolean(open) });
+  }
+
+  function closeAgentsMenu() {
+    if (agentsMenuWindow && !agentsMenuWindow.isDestroyed()) {
+      agentsMenuWindow.close();
+    }
+  }
+
+  function showAgentsMenu(anchor) {
+    if (!config || !shellWindow || shellWindow.isDestroyed()) return;
+    closeAgentsMenu();
+    const rect = shellWindow.getContentBounds();
+    const width = 220;
+    const height = 168;
+    const offsetX = Math.max(0, Number(anchor && anchor.x) || 0);
+    const offsetY = Math.max(0, Number(anchor && anchor.y) || TOP_BAR_HEIGHT);
+    const menuWindow = new BrowserWindow({
+      x: Math.round(rect.x + offsetX),
+      y: Math.round(rect.y + offsetY),
+      width,
+      height,
+      parent: shellWindow,
+      frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      show: false,
+      hasShadow: true,
+      webPreferences: {
+        partition: SHELL_PARTITION,
+        preload: path.join(shellDir, 'agents-menu-preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+        webSecurity: true,
+      },
+    });
+    agentsMenuWindow = menuWindow;
+    menuWindow.once('ready-to-show', () => {
+      if (agentsMenuWindow !== menuWindow || menuWindow.isDestroyed()) return;
+      menuWindow.show();
+      notifyAgentsMenuState(true);
+    });
+    menuWindow.on('blur', () => {
+      if (agentsMenuWindow === menuWindow) closeAgentsMenu();
+    });
+    menuWindow.on('closed', () => {
+      if (agentsMenuWindow !== menuWindow) return;
+      agentsMenuWindow = null;
+      notifyAgentsMenuState(false);
+    });
+    const theme = nativeTheme && nativeTheme.themeSource === 'dark' ? 'dark' : 'light';
+    menuWindow.loadFile(path.join(shellDir, 'agents-menu.html'), { query: { theme } }).catch(() => {
+      if (agentsMenuWindow === menuWindow) closeAgentsMenu();
+    });
+  }
+
   function addBlock(entry) {
     blockCount += 1;
     const normalized = {
@@ -201,6 +300,16 @@ async function startClient(electron, loaded, options = {}) {
     }
   }
 
+  function openAgentsPanel() {
+    if (!shellWindow || shellWindow.isDestroyed()) return;
+    shellWindow.webContents.send('shell:open-agents');
+    try {
+      shellWindow.focus();
+    } catch {
+      /* ignore */
+    }
+  }
+
   function handleShortcut(event, input) {
     if (!input || input.type !== 'keyDown') return;
     const ctrl = Boolean(input.control || input.meta);
@@ -217,7 +326,7 @@ async function startClient(electron, loaded, options = {}) {
     if (!tabManager) return;
     if (ctrl && !shift && key === 't') {
       event.preventDefault();
-      openPastePanel();
+      openAgentsPanel();
       return;
     }
     if (ctrl && !shift && key === 'w') {
@@ -301,10 +410,10 @@ async function startClient(electron, loaded, options = {}) {
       const data = (payload && payload.payload) || {};
       switch (type) {
         case 'new-tab':
-          // 新标签不直接打开 Agent Bridge 页面（普通业务用户通常无首页权限），
-          // 改为引导粘贴/自动识别隔离客户端直达链接。
-          openPastePanel();
+          openAgentsPanel();
           return { ok: true };
+        case 'open-agent':
+          return await openAgentTab(data.agent);
         case 'set-theme': {
           const theme = data.theme === 'dark' ? 'dark' : 'light';
           if (nativeTheme) nativeTheme.themeSource = theme;
@@ -348,6 +457,36 @@ async function startClient(electron, loaded, options = {}) {
           return { ok: false, error: `未知操作：${type}` };
       }
     });
+    ipcMain.handle('shell:open-agents-menu', (event, anchor) => {
+      if (!isShellSender(event)) throw new Error('未授权的 IPC 调用来源');
+      if (!config) return { ok: false, error: '配置无效' };
+      showAgentsMenu(anchor);
+      return { ok: true };
+    });
+    ipcMain.on('shell:close-agents-menu', (event) => {
+      if (
+        agentsMenuWindow &&
+        !agentsMenuWindow.isDestroyed() &&
+        event.sender === agentsMenuWindow.webContents
+      ) {
+        closeAgentsMenu();
+      }
+    });
+    ipcMain.handle('shell:agents-menu-choose', async (event, agent) => {
+      if (
+        !agentsMenuWindow ||
+        agentsMenuWindow.isDestroyed() ||
+        event.sender !== agentsMenuWindow.webContents
+      ) {
+        throw new Error('未授权的 IPC 调用来源');
+      }
+      const result = await openAgentTab(agent);
+      closeAgentsMenu();
+      if (!result.ok && result.error) {
+        sendNotice(result.error, { kind: 'error', duration: 6000 });
+      }
+      return result;
+    });
     ipcMain.on('shell:set-content-top', (event, value) => {
       if (!isShellSender(event)) return;
       const numeric = Number(value);
@@ -372,7 +511,7 @@ async function startClient(electron, loaded, options = {}) {
     backgroundColor: '#f1f4f9',
     autoHideMenuBar: true,
     show: false,
-    title: 'Agent Bridge 隔离客户端',
+    title: '智能中枢 Agent 客户端',
     webPreferences: {
       partition: SHELL_PARTITION,
       preload: path.join(shellDir, 'preload.js'),
@@ -466,8 +605,11 @@ async function startClient(electron, loaded, options = {}) {
   });
   shellWindow.on('resize', () => tabManager.layout());
   shellWindow.on('closed', () => {
+    closeAgentsMenu();
     shellWindow = null;
   });
+  shellWindow.on('resize', () => closeAgentsMenu());
+  shellWindow.on('move', () => closeAgentsMenu());
 
   await shellWindow.loadFile(path.join(shellDir, 'index.html'));
   if (!hideWindow) shellWindow.show();
@@ -475,11 +617,19 @@ async function startClient(electron, loaded, options = {}) {
   if (config) {
     const saved = tabManager.loadSavedTabs();
     if (saved.length) {
-      for (const url of saved) tabManager.createTab(url, { activate: false });
-      tabManager.activateTab(tabManager.tabs[0].id);
+      if (await hasValidSession()) {
+        for (const url of saved) tabManager.createTab(url, { activate: false });
+        tabManager.activateTab(tabManager.tabs[0].id);
+      } else {
+        tabManager.clearSavedTabs();
+        sessionExpiredOnStartup = true;
+      }
     }
   }
   sendState();
+  if (sessionExpiredOnStartup) {
+    sendNotice(LOGIN_EXPIRED_MESSAGE, { kind: 'error', duration: 12000 });
+  }
 
   if (watcher) {
     // 首次窗口就绪时检查一次剪贴板，随后持续轮询；focus 事件也会触发检查（已消费票据按 hash 去重）。
@@ -511,10 +661,12 @@ async function startClient(electron, loaded, options = {}) {
         : Promise.resolve({ ok: false, error: '配置无效，无法打开直达链接。' }),
     layout: tabManager.layout,
     sendNotice,
+    getAgentsMenuWindow: () => agentsMenuWindow,
     async shutdown() {
       if (stateTimer) clearTimeout(stateTimer);
       if (clipboardTimer) clearInterval(clipboardTimer);
       clipboardTimer = null;
+      closeAgentsMenu();
       tabManager.shutdown();
       if (blocker) await blocker.close();
       if (shellWindow && !shellWindow.isDestroyed()) shellWindow.destroy();

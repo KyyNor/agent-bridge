@@ -15,4 +15,8 @@ contextBridge.exposeInMainWorld('agentBridgeShell', {
   onState: (callback) => subscribe('shell:state', callback),
   onNotice: (callback) => subscribe('shell:notice', callback),
   onOpenPaste: (callback) => subscribe('shell:open-paste', callback),
+  onOpenAgents: (callback) => subscribe('shell:open-agents', callback),
+  openAgentsMenu: (anchor) => ipcRenderer.invoke('shell:open-agents-menu', anchor),
+  closeAgentsMenu: () => ipcRenderer.send('shell:close-agents-menu'),
+  onAgentsMenuState: (callback) => subscribe('shell:agents-menu-state', callback),
 });

@@ -18,8 +18,8 @@ const ISOLATED_CLIENT_UA_PATTERN = /(?:^|[^A-Za-z0-9._/-])AgentBridgeClient\/\d+
 
 export type WorkspaceMode = 'web' | 'terminal' | 'browser'
 
-/** 选择页界面模式按钮的展示顺序：远程浏览器第一，网页终端第二，Web 工作台最后。 */
-export const WORKSPACE_MODE_ORDER: readonly WorkspaceMode[] = ['browser', 'terminal', 'web']
+/** 选择页界面模式按钮的展示顺序：远程浏览器第一，Web 工作台居中，网页终端最后。 */
+export const WORKSPACE_MODE_ORDER: readonly WorkspaceMode[] = ['browser', 'web', 'terminal']
 
 function currentUserAgent(): string {
   return typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'

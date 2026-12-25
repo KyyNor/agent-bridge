@@ -7,7 +7,7 @@
       content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'self'; base-uri 'none'; form-action 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Agent Bridge 隔离客户端</title>
+    <title>智能中枢 Agent 客户端</title>
     <link rel="stylesheet" href="./shell.css" />
   </head>
   <body>
@@ -28,15 +28,17 @@
 
           <div class="tab-strip" id="tab-strip" role="tablist" aria-label="工作台标签页"></div>
 
-          <button id="btn-new-tab" class="icon-btn new-tab" type="button" title="粘贴直达链接打开新标签 (Ctrl+T)" aria-label="粘贴直达链接打开新标签">
+          <button id="btn-new-tab" class="icon-btn new-tab" type="button" title="新建工作台标签 (Ctrl+T)" aria-label="新建工作台标签" aria-haspopup="menu" aria-expanded="false">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
           </button>
 
           <div class="topbar-spacer"></div>
 
-          <button id="btn-paste" class="text-btn" type="button" title="粘贴直达链接 (Ctrl+Alt+V / Ctrl+Shift+L)" aria-expanded="false">粘贴直达</button>
+          <span id="profile-badge" class="topbar-control profile-badge" hidden></span>
 
-          <button id="btn-theme" class="icon-btn theme-toggle" type="button" title="切换到黑夜模式" aria-label="切换到黑夜模式">
+          <button id="btn-paste" class="topbar-control text-btn" type="button" title="粘贴直达链接 (Ctrl+Alt+V / Ctrl+Shift+L)" aria-expanded="false">粘贴直达</button>
+
+          <button id="btn-theme" class="icon-btn topbar-control theme-toggle" type="button" title="切换到黑夜模式" aria-label="切换到黑夜模式">
             <svg viewBox="0 0 16 16" aria-hidden="true">
               <path class="theme-icon-moon" d="M13.1 9.7A5.5 5.5 0 0 1 6.3 2.9a5.5 5.5 0 1 0 6.8 6.8Z" />
               <g class="theme-icon-sun">
@@ -46,11 +48,10 @@
             </svg>
           </button>
 
-          <div class="status-pill" id="status-pill" title="当前网络访问范围">
+          <button class="topbar-control status-pill" id="status-pill" type="button" title="点击查看隔离目标 IP:端口与最近拦截记录">
             <span class="status-dot" id="status-dot" aria-hidden="true"></span>
-            <span class="status-text" id="status-text">正在检查配置…</span>
-            <button id="block-badge" class="block-badge" type="button" hidden>已拦截 0</button>
-          </div>
+            <span class="status-text" id="status-text">已拦截 0</span>
+          </button>
         </header>
 
         <div id="toast" class="notice-bar" role="status" aria-live="polite" hidden>
@@ -79,8 +80,13 @@
 
           <div id="blocks-panel" class="panel blocks-panel" hidden>
             <div class="panel-heading">
-              <div class="panel-title">最近拦截（最近 20 条）</div>
+              <div class="panel-title">隔离目标与最近拦截（最近 20 条）</div>
               <button id="blocks-close" class="pill-btn" type="button">收起</button>
+            </div>
+            <div class="blocks-target-row">
+              <span class="blocks-target-label">当前仅放行</span>
+              <code id="blocks-target" class="blocks-target-value"></code>
+              <span class="blocks-target-hint">其余域名、IP、端口一律拦截（零 DNS）</span>
             </div>
             <div id="blocks-list" class="blocks-list"></div>
           </div>
