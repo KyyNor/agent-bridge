@@ -100,7 +100,7 @@ BROWSER_LOCALE = "zh_CN.UTF-8"
 BROWSER_LANGUAGE = "zh_CN:zh"
 # Chromium 界面语言与页面语言偏好；仅作用于远程浏览器容器内的 Chromium。
 BROWSER_CHROMIUM_LOCALE_FLAGS = "--lang=zh-CN --accept-lang=zh-CN,zh"
-# 远程浏览器默认低带宽视频流参数：默认初始 1600x900、20 帧、CRF 40，并开放 Selkies
+# 远程浏览器默认低带宽视频流参数：默认固定 1600x900、20 帧、CRF 40，并开放 Selkies
 # 范围语法（`<初始值>,<最小>-<最大>`）让用户在侧栏视频设置中调整画质/帧率并立即生效：
 # CRF 允许 5-50、帧率允许 8-240；不设置 SELKIES_ENCODER，保持镜像默认的编码器菜单。
 # 同时用 Selkies 布尔锁定语法 `false|locked` 关闭音频/麦克风/摄像头/游戏手柄，
@@ -136,14 +136,14 @@ BROWSER_STREAM_ENV: tuple[tuple[str, str], ...] = (
     ("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS", "false"),
 )
 # 远程浏览器画面分辨率：按业务用户偏好保存，默认保持固定 1600x900 手动分辨率。
-# `auto` 关闭 Selkies 手动锁定（SELKIES_MANUAL_RESOLUTION=false），宽高仍保留 1600x900
-# 作为初始兜底，随后由 Selkies 跟随客户端窗口动态调整。
+# Selkies 2.3.1 只要收到 `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT` 就会把手动分辨率
+# 锁定为手动模式（即使 `SELKIES_MANUAL_RESOLUTION=false`，客户端 resize 请求也会被忽略），
+# 因此 `auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且不传宽高，让 Selkies 跟随客户端窗口
+# 动态调整；预设分辨率才写宽高并开启手动锁定。
 BROWSER_RESOLUTION_AUTO = "auto"
 BROWSER_RESOLUTION_PRESETS: tuple[str, ...] = ("1280x720", "1600x900", "1920x1080")
 DEFAULT_BROWSER_RESOLUTION = "1600x900"
 BROWSER_RESOLUTION_OPTIONS: tuple[str, ...] = (BROWSER_RESOLUTION_AUTO, *BROWSER_RESOLUTION_PRESETS)
-BROWSER_RESOLUTION_FALLBACK_WIDTH = 1600
-BROWSER_RESOLUTION_FALLBACK_HEIGHT = 900
 
 
 def normalize_browser_resolution(value: Any) -> str:
@@ -155,19 +155,15 @@ def normalize_browser_resolution(value: Any) -> str:
 
 
 def browser_resolution_env(resolution: str | None = None) -> tuple[tuple[str, str], ...]:
-    """生成 Selkies 分辨率环境变量；auto 仅关闭手动锁定并保留初始宽高兜底。"""
+    """生成 Selkies 分辨率环境变量；auto 只关闭手动锁定且不传宽高。"""
     normalized = normalize_browser_resolution(resolution or DEFAULT_BROWSER_RESOLUTION)
     if normalized == BROWSER_RESOLUTION_AUTO:
-        width = str(BROWSER_RESOLUTION_FALLBACK_WIDTH)
-        height = str(BROWSER_RESOLUTION_FALLBACK_HEIGHT)
-        manual = "false"
-    else:
-        width, height = normalized.split("x", 1)
-        manual = "true"
+        return (("SELKIES_MANUAL_RESOLUTION", "false"),)
+    width, height = normalized.split("x", 1)
     return (
         ("SELKIES_MANUAL_WIDTH", width),
         ("SELKIES_MANUAL_HEIGHT", height),
-        ("SELKIES_MANUAL_RESOLUTION", manual),
+        ("SELKIES_MANUAL_RESOLUTION", "true"),
     )
 # 容器内 Chromium 启动参数：避免 `/config` 持久化后上次未优雅退出弹出 crash restore
 # 气泡挡住工作台页面，并默认使用中文界面。
@@ -177,7 +173,7 @@ BROWSER_CHROMIUM_STARTUP_FLAGS = (
 )
 # Chromeless 启动：用 `--app=<URL>` 打开无地址栏、无标签栏的独立应用窗口，配合容器
 # `NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`）去掉窗口标题栏与边框，
-# 页面占据 1600x900 整个 Selkies 画面。目标切换时同一 Chromium 进程为新目标新开无边框应用窗口。
+# 页面占据 Selkies 整个画面（默认固定 1600x900，自适应模式随客户端窗口）。目标切换时同一 Chromium 进程为新目标新开无边框应用窗口。
 BROWSER_CHROMIUM_APP_FLAG = "--app="
 # 停止清理失败后的按需启动抑制窗口，避免残留容器继续请求工作台时拉起 runtime。
 BROWSER_STOP_AUTOSTART_COOLDOWN_SECONDS = 30.0
@@ -204,9 +200,9 @@ BROWSER_FILE_MANAGER_ENV = "SELKIES_FILE_MANAGER_PATH"
 BROWSER_CHROMIUM_POLICY_MOUNT_DIR = "/etc/chromium/policies/managed"
 BROWSER_DOWNLOAD_POLICY_FILENAME = "agent-bridge-downloads.json"
 BROWSER_POLICY_STATE_SUBDIR = "policies"
-# 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径、GPU 透传或
-# 挂载变更时递增，使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
-BROWSER_MANAGED_CONFIG_REVISION = 6
+# 受管容器环境/挂载规则的配置版本；下载目录策略、桌面壳参数、侧栏路径、GPU 透传、
+# 分辨率环境或挂载变更时递增，使旧状态文件的 config_digest 不匹配并在下次会话重建容器。
+BROWSER_MANAGED_CONFIG_REVISION = 7
 # 窗口切换：Selkies 2.3.1 自带窗口管理器与桌面壳（selkies-desktop）。以桌面壳模式启动
 # 后在画面顶部提供一条很薄的任务栏：只显示已打开目标窗口的标题按钮，左键点击切换，
 # 不提供最小化/关闭按钮；rc.xml 挂载到镜像读取的 XDG 配置路径，保持窗口最大化、

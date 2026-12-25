@@ -319,6 +319,12 @@ def _assert_browser_stream_env(
         assert _env_value(args, name) == value, name
     for name, value in browser_resolution_env(resolution):
         assert _env_value(args, name) == value, name
+    if resolution == "auto":
+        # Selkies 2.3.1 只要看到 SELKIES_MANUAL_WIDTH/HEIGHT 就会锁定手动分辨率，
+        # 即使 SELKIES_MANUAL_RESOLUTION=false 也会忽略客户端 resize；auto 不得传宽高。
+        assert _env_value(args, "SELKIES_MANUAL_WIDTH") is None
+        assert _env_value(args, "SELKIES_MANUAL_HEIGHT") is None
+        assert _env_value(args, "SELKIES_MANUAL_RESOLUTION") == "false"
     # 编码器保持镜像默认菜单；文件传输与剪贴板不被关闭。
     assert _env_value(args, "SELKIES_ENCODER") is None
     assert not any("SELKIES_ENCODER" in token for token in args)
@@ -3695,10 +3701,9 @@ def test_browser_resolution_helper_and_stream_env() -> None:
         "SELKIES_MANUAL_HEIGHT": "720",
         "SELKIES_MANUAL_RESOLUTION": "true",
     }
-    # auto 关闭手动锁定并保留 1600x900 作为初始兜底。
+    # auto 只关闭手动锁定，不传 SELKIES_MANUAL_WIDTH/HEIGHT：Selkies 2.3.1 只要看到
+    # 任一手动分辨率设置就会锁定手动模式，忽略客户端窗口 resize。
     assert dict(browser_resolution_env("auto")) == {
-        "SELKIES_MANUAL_WIDTH": "1600",
-        "SELKIES_MANUAL_HEIGHT": "900",
         "SELKIES_MANUAL_RESOLUTION": "false",
     }
 

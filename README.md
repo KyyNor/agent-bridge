@@ -403,11 +403,15 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   表，按当前登录用户隔离、跨设备一致，只影响该用户自己的浏览器容器。固定分辨率写入
   `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT` 且 `SELKIES_MANUAL_RESOLUTION=true`
   （Selkies 2.3.1 会令 `manual_resolution.locked=true`，**侧栏屏幕设置无法调整分辨率**）；
-  「自适应」写 `SELKIES_MANUAL_RESOLUTION=false` 并保留 1600×900 作为初始兜底，由 Selkies
-  跟随客户端浏览器窗口动态调整。分辨率偏好纳入容器 `config_digest`，容器运行期间不热改：
-  保存后显示“下次启动生效（将重建浏览器容器）”，再次进入远程浏览器时若已有容器与当前偏好
-  不一致会停止旧容器并重建，已挂载的 home 与 `/config` 数据保留；首次使用默认仍为固定
-  1600×900。同时关闭音频、麦克风、摄像头与
+  「自适应」只写 `SELKIES_MANUAL_RESOLUTION=false`，**不传** `SELKIES_MANUAL_WIDTH`/
+  `SELKIES_MANUAL_HEIGHT`：Selkies 2.3.1 只要看到任一宽高设置就会锁定手动模式（即使
+  `SELKIES_MANUAL_RESOLUTION=false` 也会忽略客户端窗口 resize），不传宽高后由 Selkies
+  跟随客户端浏览器窗口尺寸动态调整（实测 1280×720 → 1024×768 可实时切换；手动模式与
+  误传宽高的配置实测均锁定 1600×900 并忽略 resize）。分辨率偏好纳入容器 `config_digest`，
+  容器运行期间不热改：保存后显示“下次启动生效（将重建浏览器容器）”，再次进入远程浏览器时
+  若已有容器与当前偏好不一致会停止旧容器并重建，已挂载的 home 与 `/config` 数据保留；
+  受管配置版本已递增一次（`BROWSER_MANAGED_CONFIG_REVISION=7`），升级后已有「自适应」
+  容器会在下次进入时重建以去掉残留的宽高参数；首次使用默认仍为固定 1600×900。同时关闭音频、麦克风、摄像头与
   游戏手柄：`SELKIES_AUDIO_ENABLED=false|locked`、`SELKIES_MICROPHONE_ENABLED=false|locked`、
   `NO_WEBCAM=true`、`SELKIES_WEBCAM_ENABLED=false|locked`、`NO_GAMEPAD=true`、
   `SELKIES_GAMEPAD_ENABLED=false|locked`。**同用户多页面共享**：保留
