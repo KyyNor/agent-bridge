@@ -516,8 +516,12 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   函数返回成功，使 Selkies 自动协商 `jpeg` 编码并通过 `ws://` + Canvas 出帧；安全上下文
   分支（`window.VideoDecoder === undefined` 与正常 WebCodecs）原样保留，因此本机回环访问
   仍可走完整 WebCodecs H.264。响应去掉 `content-encoding`/`content-length`/`etag`、按改写
-  后 UTF-8 字节重算 `content-length` 并加 `Cache-Control: no-cache`；HTTPS 请求或正则未命中
-  （上游镜像改版）时记录 warning 并原样透传，不损坏 JS。会话接口与 `/workspace` 不再要求
+  后 UTF-8 字节重算 `content-length` 并加 `Cache-Control: no-cache`；HTTPS 请求原样流式
+  透传；正则未命中（上游镜像改版）时记录 warning 并原样返回响应体（响应头仍去掉
+  `etag`/`Cache-Control` 等缓存校验头、按原始字节重算 `content-length` 并加
+  `Cache-Control: no-cache`），不损坏 JS。HTTP 非安全上下文下，浏览器自动剪贴板同步受
+  W3C 规范限制仍会降级为 Selkies 侧栏剪贴板框（文件上传/下载不受影响）；容器内 Chromium
+  因显式放行内部 origin 仍保持安全上下文。会话接口与 `/workspace` 不再要求
   客户端安全上下文；HTTPS 反向代理（浏览器看到 HTTPS）仍按上文保留 `Host` 与
   `X-Forwarded-Proto: https` 并让 uvicorn 信任代理来源。
 - 生产环境通过 HTTPS 反向代理暴露 Agent Bridge 时使用默认 http 监听模式，代理必须保留原始 `Host` 并传递

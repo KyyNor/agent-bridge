@@ -912,6 +912,7 @@ class SSHBrowserRuntime:
         uid: int,
         gid: int,
         chrome_spki: str | None = None,
+        insecure_origin: str | None = None,
     ) -> bool:
         # 延迟导入避免与 browser_service 循环依赖；复用同一 Chromium 启动参数。
         from agent_bridge.agent_workspace.browser_service import (
@@ -921,7 +922,9 @@ class SSHBrowserRuntime:
             chromium_launch_args,
         )
 
-        extra_args = chromium_launch_args(url, chrome_spki=chrome_spki)
+        extra_args = chromium_launch_args(
+            url, chrome_spki=chrome_spki, insecure_origin=insecure_origin
+        )
         args = [
             "exec", "-d", "-u", f"{uid}:{gid}", ref,
             BROWSER_CONTAINER_ENV_WRAPPER, BROWSER_CHROMIUM_WRAPPER, *extra_args,

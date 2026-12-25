@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import errno
+import ipaddress
 import hashlib
 import json
 import logging
@@ -263,32 +264,71 @@ CHROME_SPKI_FLAG = "--ignore-certificate-errors-spki-list"
 # crypto.subtle、设备密钥持久化等能力不降级；仅传入单个纯 origin，不含路径或空白。
 CHROME_INSECURE_ORIGIN_FLAG = "--unsafely-treat-insecure-origin-as-secure"
 _CHROME_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-_CHROME_ORIGIN_UNSAFE_CHARS = frozenset("\"'\\`$;&|<>(){}")
+_CHROME_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def chromium_insecure_secure_origin(internal_base: str) -> str | None:
-    """http 内部地址且 hostname 非原生安全上下文时返回需放行的纯 origin。"""
+    """http 内部地址且 hostname 非原生安全上下文时返回需放行的纯 origin。
+
+    从解析后的 hostname 与可选 port 重建 origin，只接受合法 DNS/IPv4 字符集或
+    经 ``ipaddress`` 校验的 IPv6 字面量，天然拒绝逗号（Chromium 多 origin 分隔）、
+    控制字符、空白、shell glob 与特殊字符，避免参数拆分或注入。
+    """
     base = str(internal_base or "").strip()
     if not base or base.lower().startswith("https://"):
         return None
-    parts = urlsplit(base)
-    if parts.scheme.lower() != "http" or not parts.hostname:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in base):
+        logger.warning(
+            "远程浏览器内部地址包含控制字符，跳过 Chromium 不安全来源放行参数 base=%s",
+            sanitize_browser_text(base, max_chars=200),
+        )
         return None
-    if parts.hostname.strip().lower() in _CHROME_LOOPBACK_HOSTS:
+    try:
+        parts = urlsplit(base)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        logger.warning(
+            "远程浏览器内部地址解析失败，跳过 Chromium 不安全来源放行参数 base=%s 原因=%s",
+            sanitize_browser_text(base, max_chars=200),
+            exc,
+        )
+        return None
+    if parts.scheme.lower() != "http" or not hostname:
+        return None
+    normalized_host = hostname.strip().lower()
+    if normalized_host in _CHROME_LOOPBACK_HOSTS:
         return None
     if parts.username is not None or parts.password is not None:
         logger.warning("远程浏览器内部地址包含凭据，跳过 Chromium 不安全来源放行参数")
         return None
-    origin = f"{parts.scheme.lower()}://{parts.netloc}"
-    if not origin or any(ch.isspace() for ch in origin) or any(
-        ch in _CHROME_ORIGIN_UNSAFE_CHARS for ch in origin
-    ):
-        logger.warning(
-            "远程浏览器内部地址包含不安全字符，跳过 Chromium 不安全来源放行参数 base=%s",
-            sanitize_browser_text(base, max_chars=200),
-        )
-        return None
-    return origin
+    if ":" in normalized_host:
+        try:
+            address = ipaddress.ip_address(normalized_host)
+        except ValueError:
+            logger.warning(
+                "远程浏览器内部地址 IPv6 字面量非法，跳过 Chromium 不安全来源放行参数 base=%s",
+                sanitize_browser_text(base, max_chars=200),
+            )
+            return None
+        if address.version != 6:
+            logger.warning(
+                "远程浏览器内部地址主机名不合法，跳过 Chromium 不安全来源放行参数 base=%s",
+                sanitize_browser_text(base, max_chars=200),
+            )
+            return None
+        netloc = f"[{normalized_host}]"
+    else:
+        if not _CHROME_HOSTNAME_RE.fullmatch(normalized_host):
+            logger.warning(
+                "远程浏览器内部地址包含不安全字符，跳过 Chromium 不安全来源放行参数 base=%s",
+                sanitize_browser_text(base, max_chars=200),
+            )
+            return None
+        netloc = normalized_host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return f"http://{netloc}"
 
 
 def chromium_launch_args(

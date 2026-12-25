@@ -620,9 +620,12 @@ HTTP 模式下 `api/workspace_browser_proxy.py` 对 `GET /agent-browser/selkies-
 `FATAL: Not in a secure context`）捕获回落函数名，仅把不安全上下文 false 分支改为
 `console.warn` + 调用该回落函数（固定 `jpeg`）+ 返回 `!0`；安全上下文分支原样保留，
 HTTPS/反代后 HTTPS 原样流式透传，正则未命中（恰好命中 1 次才改写）记录 warning 并原样
-返回；响应去掉 `content-encoding`/`content-length`/`etag`、重算 `content-length` 并加
+返回响应体；无论是否改写，响应头都去掉 `content-encoding`/`content-length`/`etag`/
+`cache-control` 等缓存与编码头、按返回字节重算 `content-length` 并加
 `Cache-Control: no-cache`。这样用户浏览器在 `window.isSecureContext === false` 下也自动
-协商 jpeg 编码出帧；会话接口、前端 `WorkspaceView`/`WorkspaceLiveView` 与
+协商 jpeg 编码出帧；HTTP 非安全上下文下浏览器自动剪贴板同步受 W3C 规范限制仍会降级为
+Selkies 侧栏剪贴板框（文件上传/下载不受影响），容器内 Chromium 因显式放行内部 origin
+仍保持安全上下文。会话接口、前端 `WorkspaceView`/`WorkspaceLiveView` 与
 `remoteBrowserSecurityReason` 不再拒绝非安全上下文。HTTPS 反向代理（浏览器看到 HTTPS）
 继续使用默认 http 监听模式并需保留 `Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn
 信任该代理来源（默认仅信任回环；其他代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止
