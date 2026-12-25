@@ -171,6 +171,68 @@ function createTabManager(options) {
     }
   }
 
+  const WORKSPACE_WEB_HEADER_CSS = '[data-workspace-live-header]{display:none !important;}';
+  const WORKSPACE_HEADER_MERGE_SCRIPT = `(() => {
+    const syncTitle = () => {
+      const header = document.querySelector('[data-workspace-live-header]');
+      if (!header) return;
+      const titleEl = header.querySelector('[data-workspace-live-title]');
+      const profileEl = header.querySelector('[data-workspace-live-profile]');
+      const title = titleEl ? String(titleEl.textContent || '').trim() : '';
+      const profile = profileEl ? String(profileEl.textContent || '').trim() : '';
+      if (!title) return;
+      const showProfile = profile && profile.indexOf('未注入') === -1;
+      const nextTitle = showProfile ? title + ' · ' + profile : title;
+      // 设置 document.title 会改动 <title>，必须值变化时才写入，避免 MutationObserver 自激死循环。
+      if (document.title !== nextTitle) document.title = nextTitle;
+    };
+    const existing = window.__agentBridgeShellHeaderMerge;
+    if (existing && typeof existing.sync === 'function') {
+      existing.sync();
+      return;
+    }
+    const handle = { sync: syncTitle };
+    window.__agentBridgeShellHeaderMerge = handle;
+    try {
+      const observer = new MutationObserver(syncTitle);
+      observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
+      handle.observer = observer;
+    } catch (error) {
+      /* 页面不支持 MutationObserver 时仍执行一次同步 */
+    }
+    syncTitle();
+    setTimeout(syncTitle, 150);
+    setTimeout(syncTitle, 600);
+  })();`;
+
+  function isWebWorkbenchLiveUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      return (
+        parsed.origin === config.origin &&
+        parsed.pathname === '/agent-bridge/workspace/live' &&
+        parsed.searchParams.get('mode') === 'web'
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** 隔离客户端内把工作台页自己的白色顶栏收进标签栏：隐藏页内顶栏并把标题同步为标签标题。 */
+  function mergeWorkspaceHeaderIntoTabBar(tab) {
+    if (!config || !tab || tab.destroyed) return;
+    const wc = tab.view.webContents;
+    let url = '';
+    try {
+      url = wc.getURL();
+    } catch {
+      return;
+    }
+    if (!isWebWorkbenchLiveUrl(url)) return;
+    wc.insertCSS(WORKSPACE_WEB_HEADER_CSS).catch(() => {});
+    wc.executeJavaScript(WORKSPACE_HEADER_MERGE_SCRIPT).catch(() => {});
+  }
+
   function attachWorkspaceGuards(tab) {
     const wc = tab.view.webContents;
     wc.on('will-navigate', (details, legacyUrl) => {
@@ -219,6 +281,7 @@ function createTabManager(options) {
       return { action: 'deny' };
     });
     wc.on('before-input-event', onShortcut);
+    wc.on('dom-ready', () => mergeWorkspaceHeaderIntoTabBar(tab));
   }
 
   function createTab(url, tabOptions = {}) {

@@ -216,13 +216,13 @@ function stopKeepAlive() {
 <template>
   <!-- 伪全屏工作台：只在独立标签页打开，浏览器地址保持 Agent Bridge 域名 -->
   <div class="fixed inset-0 z-[60] flex flex-col bg-background">
-    <div class="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-4">
+    <div class="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-4" data-workspace-live-header>
       <div class="flex items-center gap-3">
-        <span class="text-sm font-medium">{{ displayTitle }}</span>
-        <span v-if="activeProfile" class="rounded-full bg-primary/10 px-2 py-px text-xs text-primary">
+        <span class="text-sm font-medium" data-workspace-live-title>{{ displayTitle }}</span>
+        <span v-if="activeProfile" class="rounded-full bg-primary/10 px-2 py-px text-xs text-primary" data-workspace-live-profile>
           能力平面：{{ activeProfile }}
         </span>
-        <span v-else-if="phase === 'active'" class="rounded-full bg-muted px-2 py-px text-xs text-muted-foreground">
+        <span v-else-if="phase === 'active'" class="rounded-full bg-muted px-2 py-px text-xs text-muted-foreground" data-workspace-live-profile>
           未注入能力平面
         </span>
       </div>

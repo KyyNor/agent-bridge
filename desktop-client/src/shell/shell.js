@@ -10,6 +10,7 @@
   const btnReload = document.getElementById('btn-reload');
   const btnNewTab = document.getElementById('btn-new-tab');
   const btnPaste = document.getElementById('btn-paste');
+  const btnTheme = document.getElementById('btn-theme');
   const statusDot = document.getElementById('status-dot');
   const statusText = document.getElementById('status-text');
   const blockBadge = document.getElementById('block-badge');
@@ -36,6 +37,38 @@
   let currentState = null;
   let activePanel = null;
   let toastTimer = null;
+
+  const THEME_STORAGE_KEY = 'agent-bridge-client-theme';
+
+  function readStoredTheme() {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  }
+
+  function applyTheme(theme) {
+    const next = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    if (btnTheme) {
+      const label = next === 'dark' ? '切换到白天模式' : '切换到黑夜模式';
+      btnTheme.title = label;
+      btnTheme.setAttribute('aria-label', label);
+      btnTheme.setAttribute('aria-pressed', next === 'dark' ? 'true' : 'false');
+    }
+    // 同步给主进程的 nativeTheme，让工作台页面的 prefers-color-scheme 与外层一致。
+    Promise.resolve(api.action('set-theme', { theme: next })).catch(() => {});
+  }
+
+  function syncPanelButtons() {
+    if (!btnPaste) return;
+    const open = activePanel === 'paste';
+    btnPaste.classList.toggle('active', open);
+    btnPaste.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  applyTheme(readStoredTheme());
 
   function syncContentTop() {
     if (!chromeTop) return;
@@ -64,6 +97,7 @@
     activePanel = null;
     pastePanel.hidden = true;
     blocksPanel.hidden = true;
+    syncPanelButtons();
     syncContentTop();
   }
 
@@ -75,6 +109,7 @@
     activePanel = name;
     pastePanel.hidden = name !== 'paste';
     blocksPanel.hidden = name !== 'blocks';
+    syncPanelButtons();
     if (name === 'paste') {
       pasteError.hidden = true;
       pasteError.textContent = '';
@@ -88,12 +123,9 @@
     }
   }
 
-  function openPastePanel() {
+  function togglePastePanel() {
     if (activePanel === 'paste') {
-      pasteError.hidden = true;
-      pasteError.textContent = '';
-      pasteInput.focus();
-      pasteInput.select();
+      closePanel();
       return;
     }
     activePanel = null;
@@ -277,11 +309,20 @@
   btnBack.addEventListener('click', () => api.action('back'));
   btnForward.addEventListener('click', () => api.action('forward'));
   btnReload.addEventListener('click', () => api.action('reload'));
-  btnNewTab.addEventListener('click', () => openPastePanel());
-  btnPaste.addEventListener('click', () => openPastePanel());
+  btnNewTab.addEventListener('click', () => togglePastePanel());
+  btnPaste.addEventListener('click', () => togglePastePanel());
+  btnTheme.addEventListener('click', () => {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      /* 隐私模式或磁盘不可写时仅本次生效 */
+    }
+    applyTheme(next);
+  });
   blockBadge.addEventListener('click', () => openPanel('blocks'));
   blocksClose.addEventListener('click', () => closePanel());
-  emptyNewTab.addEventListener('click', () => openPastePanel());
+  emptyNewTab.addEventListener('click', () => togglePastePanel());
 
   pasteSubmit.addEventListener('click', () => {
     void submitPaste();
@@ -321,7 +362,7 @@
     if (!payload) return;
     showToast(payload.message, { kind: payload.kind, duration: payload.duration });
   });
-  api.onOpenPaste(() => openPastePanel());
+  api.onOpenPaste(() => togglePastePanel());
 
   api.getState().then(render).catch(() => {});
 })();

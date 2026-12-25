@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -34,7 +34,17 @@
 
           <div class="topbar-spacer"></div>
 
-          <button id="btn-paste" class="text-btn" type="button" title="粘贴直达链接 (Ctrl+Alt+V / Ctrl+Shift+L)">粘贴直达</button>
+          <button id="btn-paste" class="text-btn" type="button" title="粘贴直达链接 (Ctrl+Alt+V / Ctrl+Shift+L)" aria-expanded="false">粘贴直达</button>
+
+          <button id="btn-theme" class="icon-btn theme-toggle" type="button" title="切换到黑夜模式" aria-label="切换到黑夜模式">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path class="theme-icon-moon" d="M13.1 9.7A5.5 5.5 0 0 1 6.3 2.9a5.5 5.5 0 1 0 6.8 6.8Z" />
+              <g class="theme-icon-sun">
+                <circle cx="8" cy="8" r="2.9" />
+                <path d="M8 1.4v1.5M8 13.1v1.5M1.4 8h1.5M13.1 8h1.5M3.35 3.35l1.05 1.05M11.6 11.6l1.05 1.05M12.65 3.35 11.6 4.4M4.4 11.6l-1.05 1.05" />
+              </g>
+            </svg>
+          </button>
 
           <div class="status-pill" id="status-pill" title="当前网络访问范围">
             <span class="status-dot" id="status-dot" aria-hidden="true"></span>

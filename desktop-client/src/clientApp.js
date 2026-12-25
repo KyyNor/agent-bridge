@@ -106,8 +106,11 @@ async function startClient(electron, loaded, options = {}) {
     session,
     clipboard: electronClipboard,
     ipcMain,
+    nativeTheme,
   } = electron;
   const clipboardApi = options.clipboard || electronClipboard;
+  // 默认亮色：同步 Chromium 的 prefers-color-scheme，让「跟随系统」的工作台页面与外壳一致。
+  if (nativeTheme) nativeTheme.themeSource = 'light';
   const config = loaded && loaded.ok ? loaded.config : null;
   const shellDir = path.join(__dirname, 'shell');
 
@@ -302,6 +305,11 @@ async function startClient(electron, loaded, options = {}) {
           // 改为引导粘贴/自动识别隔离客户端直达链接。
           openPastePanel();
           return { ok: true };
+        case 'set-theme': {
+          const theme = data.theme === 'dark' ? 'dark' : 'light';
+          if (nativeTheme) nativeTheme.themeSource = theme;
+          return { ok: true, theme };
+        }
         case 'close-tab':
           if (tabManager) tabManager.closeTab(Number(data.id));
           return { ok: true };
@@ -361,7 +369,7 @@ async function startClient(electron, loaded, options = {}) {
     height: 920,
     minWidth: 1024,
     minHeight: 640,
-    backgroundColor: '#111214',
+    backgroundColor: '#f1f4f9',
     autoHideMenuBar: true,
     show: false,
     title: 'Agent Bridge 隔离客户端',

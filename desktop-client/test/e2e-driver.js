@@ -87,7 +87,38 @@ async function run({ app, electron, controller }) {
     report.checks.startsWithoutServerTabs =
       controller.tabs.length === 0 && startupCheck.emptyStateVisible === true;
 
-    // 先验证顶栏「粘贴直达」对非法链接的提示
+    await sleep(120);
+    const themeDefault = await controller.shellWindow.webContents.executeJavaScript(
+      `document.documentElement.getAttribute('data-theme')`,
+    );
+    const nativeThemeDefault = electron.nativeTheme ? electron.nativeTheme.themeSource : '';
+    const themeDark = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
+      document.getElementById('btn-theme').click();
+      await new Promise((r) => setTimeout(r, 30));
+      return document.documentElement.getAttribute('data-theme');
+    })()`);
+    await sleep(90);
+    const nativeThemeDark = electron.nativeTheme ? electron.nativeTheme.themeSource : '';
+    const themeLight = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
+      document.getElementById('btn-theme').click();
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        theme: document.documentElement.getAttribute('data-theme'),
+        stored: localStorage.getItem('agent-bridge-client-theme'),
+      };
+    })()`);
+    await sleep(90);
+    const nativeThemeLight = electron.nativeTheme ? electron.nativeTheme.themeSource : '';
+    report.checks.themeDefaultLight =
+      themeDefault === 'light' && nativeThemeDefault === 'light';
+    report.checks.themeToggleWorks =
+      themeDark === 'dark' &&
+      themeLight.theme === 'light' &&
+      themeLight.stored === 'light' &&
+      nativeThemeDark === 'dark' &&
+      nativeThemeLight === 'light';
+
+    // 先验证顶栏「粘贴直达」对非法链接的提示，并验证再次点击可收起面板
     const manualInvalidCheck = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
       document.getElementById('btn-paste').click();
       await new Promise((r) => setTimeout(r, 80));
@@ -106,6 +137,18 @@ async function run({ app, electron, controller }) {
     })()`);
     await sleep(100);
     report.checks.manualInvalidCheck = manualInvalidCheck;
+
+    const pasteToggleCheck = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
+      const btn = document.getElementById('btn-paste');
+      btn.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const opened = !document.getElementById('paste-panel').hidden && btn.classList.contains('active');
+      btn.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const closed = document.getElementById('paste-panel').hidden && !btn.classList.contains('active');
+      return { opened, closed };
+    })()`);
+    report.checks.pasteButtonTogglesPanel = pasteToggleCheck.opened && pasteToggleCheck.closed;
 
     await electron.clipboard.writeText(handoffUrl);
     const clipAfterWrite = await electron.clipboard.readText();
@@ -202,6 +245,29 @@ async function run({ app, electron, controller }) {
     report.checks.ssoCookieHttpOnly = Boolean(ssoCookie && ssoCookie.httpOnly);
 
     const page = opened.tab.view.webContents;
+    const headerMerge = await waitFor('工作台页内顶栏合并到标签栏', 8000, async () => {
+      const info = await page.executeJavaScript(`(() => {
+        const header = document.querySelector('[data-workspace-live-header]');
+        return {
+          hasHeader: Boolean(header),
+          headerDisplay: header ? getComputedStyle(header).display : '',
+          documentTitle: document.title,
+        };
+      })()`);
+      const tabTitle = controller.getActiveTab() ? controller.getActiveTab().title : '';
+      if (
+        info.hasHeader &&
+        info.headerDisplay === 'none' &&
+        /工作台/.test(info.documentTitle) &&
+        tabTitle === info.documentTitle
+      ) {
+        return { ...info, tabTitle };
+      }
+      return null;
+    });
+    report.checks.headerMergedIntoTopbar = true;
+    report.checks.mergedHeaderTitle = headerMerge.tabTitle;
+
     const runtime = await page.executeJavaScript(`({
       isSecureContext: window.isSecureContext === true,
       userAgent: navigator.userAgent,
@@ -381,6 +447,10 @@ async function run({ app, electron, controller }) {
     report.ok = Boolean(
       (report.checks.osClipboardAvailable ? report.checks.clipboardCleared : true) &&
       report.checks.startsWithoutServerTabs &&
+      report.checks.themeDefaultLight &&
+      report.checks.themeToggleWorks &&
+      report.checks.pasteButtonTogglesPanel &&
+      report.checks.headerMergedIntoTopbar &&
       report.checks.plusOpensPastePanel &&
       report.checks.manualInvalidCheck &&
       report.checks.manualInvalidCheck.errorVisible &&
