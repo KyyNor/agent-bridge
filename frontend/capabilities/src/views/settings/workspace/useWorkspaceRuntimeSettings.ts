@@ -432,6 +432,17 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     state.modelSyncError = ''
     state.modelSyncMessage = ''
     try {
+      // 同步接口读取已保存配置；若表单有未保存修改（如刚填写的专用 Key 或 Base URL），
+      // 必须先保存再同步，否则会拿旧配置发起请求导致 401 或同步到错误端点。
+      if (runtimeDirty.value) {
+        const saved = await saveRuntimeConfig()
+        if (!saved) {
+          state.modelSyncError = !runtimeValid.value
+            ? '运行配置校验未通过，已中止同步，请先修正表单'
+            : state.runtimeSaveError || '保存运行配置失败，已中止同步'
+          return
+        }
+      }
       const result = await api.syncDshRuntimeModels()
       if (result.changed) {
         applyConfig(result.config)
@@ -463,15 +474,17 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     }
   }
 
-  async function saveRuntimeConfig(): Promise<boolean> {
-    if (!state.runtimeConfig || !runtimeValid.value) return false
+  let saveInFlight: Promise<boolean> | null = null
+
+  async function performSaveRuntimeConfig(): Promise<boolean> {
     state.runtimeSaving = true
     state.runtimeSaveError = ''
     state.runtimeMessage = ''
     try {
       const saved = await api.saveDshRuntimeConfig(
-        buildWorkspaceRuntimeUpdate(currentDraft(), state.runtimeConfig.edit_token),
+        buildWorkspaceRuntimeUpdate(currentDraft(), state.runtimeConfig?.edit_token),
       )
+      // applyConfig 用服务端响应刷新 edit_token、基线快照与 model_sync_api_key_set 等状态。
       applyConfig(saved)
       state.runtimeMessage = '运行配置已保存，下次启动工作台时生效'
       return true
@@ -481,6 +494,16 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     } finally {
       state.runtimeSaving = false
     }
+  }
+
+  async function saveRuntimeConfig(): Promise<boolean> {
+    if (!state.runtimeConfig || !runtimeValid.value) return false
+    // 并发点击（例如保存进行中又点「立即同步」）共用同一保存请求，避免携带旧编辑令牌重复提交。
+    if (saveInFlight) return saveInFlight
+    saveInFlight = performSaveRuntimeConfig().finally(() => {
+      saveInFlight = null
+    })
+    return saveInFlight
   }
 
   function openCreateDialog() {

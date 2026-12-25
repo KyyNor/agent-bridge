@@ -254,7 +254,7 @@ const syncSummaryText = computed(() => modelSyncSummaryText(ctx.state.runtimeCon
             </label>
           </div>
           <template #hint>
-            该 Key 同时用于 <code class="font-mono">/v1/models</code> 与 <code class="font-mono">/model/info</code>；只保存服务端且不回显。手动「从端点获取模型列表」未填 Key 时也会复用该 Key。
+            该 Key 同时用于 <code class="font-mono">/v1/models</code> 与 <code class="font-mono">/model/info</code>；只保存服务端且不回显。手动「从端点获取模型列表」未填 Key 时也会复用已保存的 Key；刚填写的 Key 保存运行配置后生效，点「立即同步」会自动先保存再同步。
           </template>
         </SettingsField>
 
@@ -268,7 +268,7 @@ const syncSummaryText = computed(() => modelSyncSummaryText(ctx.state.runtimeCon
             {{ ctx.state.modelSyncing ? '同步中...' : '立即同步' }}
           </Button>
           <span class="text-xs text-muted-foreground">
-            同步只刷新模型去留与新增模型元数据；已有模型的上下文、输出上限与图片设置不会覆盖。
+            立即同步使用已保存配置；若有未保存修改会先自动保存运行配置，保存失败则中止同步。同步只刷新模型去留与新增模型元数据；已有模型的上下文、输出上限与图片设置不会覆盖。
           </span>
         </div>
 

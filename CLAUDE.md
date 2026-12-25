@@ -794,7 +794,10 @@ DSH 专属语义（`dsh/`）：
   `clear_group_default_models` / `update_model_sync_status` 专用入口，禁止复用公开
   `save_runtime_config` 的严格校验或伪造管理员 actor。管理员可经
   `POST /api/v1/agent-workspace/runtime-config/models/sync`（别名 `/api/v1/dsh/...`）立即同步；
-  设置页提供开关、间隔、专用 Key、立即同步与状态展示。同步仅影响下次启动的 runtime，
+  设置页提供开关、间隔、专用 Key、立即同步与状态展示；「立即同步」读取已保存配置，
+  表单有未保存修改（含刚输入的专用 Key 或 Base URL）时先自动调用 `saveRuntimeConfig()`
+  保存（失败则中止同步），保存与同步共用防重状态并刷新编辑令牌与 `model_sync_api_key_set`。
+  同步仅影响下次启动的 runtime，
   不做运行中实例 digest/自动重启。
 - DSH 与 Pi 共用 `WorkspaceModel` 和逐模型声明。上限为 0 省略该键，不能改用 DSH
   `defaultContextWindow`，因为同名内置模型会抢先匹配。上限须为整数；

@@ -580,7 +580,10 @@ linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链�
   返回 `model_sync_last_run_at` / `model_sync_last_success_at` / `model_sync_last_error` /
   `model_sync_last_summary`；管理员可用
   `POST /api/v1/agent-workspace/runtime-config/models/sync`（别名
-  `/api/v1/dsh/runtime-config/models/sync`）立即同步。同步路径不覆盖已有模型的人工配置，
+  `/api/v1/dsh/runtime-config/models/sync`）立即同步。管理页「立即同步」使用已保存配置：
+  若运行配置表单有未保存修改（如刚填写的专用 Key 或 Base URL），会先自动保存运行配置
+  （包含编辑令牌刷新与 `model_sync_api_key_set` 状态更新），保存失败则中止同步并显示保存错误。
+  同步路径不覆盖已有模型的人工配置，
   也不受手动保存「默认模型必须在列表/被小组引用不能删」的校验约束。已知限制：虚拟 key
   与更多 LiteLLM 版本语义未做端到端验证；`/model/info` 不可用时图片能力回落为关闭。
 - **组级配置**：`linux_user`（小组映射的 Linux 用户，默认取小组标识）、
