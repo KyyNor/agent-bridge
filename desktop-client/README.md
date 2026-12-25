@@ -68,9 +68,18 @@ npm run e2e        # 真实 Agent Bridge + 真实 Electron 端到端与拦截验
 npm start          # 启动隔离客户端
 ```
 
+### 启动与直达链接
+
+- 启动时不自动打开 Agent Bridge 页面：显示本地「等待直达链接」引导页，不发起任何服务端请求；
+  仅在普通浏览器打开 Agent Bridge「Agent 工作台 › Web 工作台」点击「复制隔离客户端链接」，
+  或在顶栏「粘贴直达」/ `Ctrl+Alt+V` 提交链接后才会打开工作台标签页。
+- 剪贴板每 500ms 轮询一次（同时监听窗口 `focus`）：兼容 Electron 45 的 Promise 剪贴板 API，
+  复制链接后即使不切换窗口也能自动识别并打开；已消费票据按摘要去重。
+- 仅恢复上次保存的 `/agent-bridge/workspace/live` 工作台标签页，不恢复 Agent Bridge 后台页面。
+
 ### 快捷键
 
-- `Ctrl+T` / `Cmd+T`：新建工作台标签页
+- `Ctrl+T` / `Cmd+T`：打开「粘贴直达」面板（不会自动新建 Agent Bridge 页面）
 - `Ctrl+W` / `Cmd+W`：关闭当前标签页（也支持鼠标中键关闭）
 - `Ctrl+R` / `F5`：刷新当前标签页
 - `Ctrl+Tab` / `Ctrl+Shift+Tab`：切换标签页

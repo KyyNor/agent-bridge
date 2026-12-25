@@ -37,8 +37,16 @@ function createTabManager(options) {
   let nextTabId = 1;
   let persistTimer = null;
 
-  function defaultWorkspaceUrl() {
-    return `${config.origin}/agent-bridge/workspace`;
+  function isWorkbenchLiveUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      return (
+        parsed.origin === config.origin &&
+        parsed.pathname === '/agent-bridge/workspace/live'
+      );
+    } catch {
+      return false;
+    }
   }
 
   function activeTab() {
@@ -128,7 +136,13 @@ function createTabManager(options) {
       try {
         const urls = tabs
           .map((tab) => tabUrl(tab))
-          .filter((url) => url && !isBootstrapUrl(url) && isUrlAllowed(url, config))
+          .filter(
+            (url) =>
+              url &&
+              !isBootstrapUrl(url) &&
+              isWorkbenchLiveUrl(url) &&
+              isUrlAllowed(url, config),
+          )
           .slice(0, MAX_STORED_TABS);
         fs.mkdirSync(app.getPath('userData'), { recursive: true });
         fs.writeFileSync(tabsStorePath(), JSON.stringify({ tabs: urls }), 'utf8');
@@ -144,7 +158,13 @@ function createTabManager(options) {
       const payload = JSON.parse(fs.readFileSync(tabsStorePath(), 'utf8'));
       const list = Array.isArray(payload && payload.tabs) ? payload.tabs : [];
       return list
-        .filter((url) => typeof url === 'string' && !isBootstrapUrl(url) && isUrlAllowed(url, config))
+        .filter(
+          (url) =>
+            typeof url === 'string' &&
+            !isBootstrapUrl(url) &&
+            isWorkbenchLiveUrl(url) &&
+            isUrlAllowed(url, config),
+        )
         .slice(0, MAX_STORED_TABS);
     } catch {
       return [];
@@ -382,14 +402,6 @@ function createTabManager(options) {
     }
   }
 
-  function isReusableHomeTab(tab) {
-    if (!tab || tab.destroyed) return false;
-    if (tabs.length !== 1) return false;
-    const current = tabUrl(tab).replace(/\/+$/, '');
-    const home = defaultWorkspaceUrl().replace(/\/+$/, '');
-    return !current || current === 'about:blank' || current === home;
-  }
-
   function openBootstrapUrl(url) {
     if (!config) return null;
     if (!isUrlAllowed(url, config)) {
@@ -399,21 +411,6 @@ function createTabManager(options) {
         target: describeTarget(url),
       });
       return null;
-    }
-    if (isReusableHomeTab(tabs[0])) {
-      const tab = tabs[0];
-      tab.title = '正在打开工作台…';
-      tab.loading = true;
-      onStateChange();
-      activateTab(tab.id);
-      tab.view.webContents.loadURL(url).catch(() => {
-        if (!tab.destroyed) {
-          tab.loading = false;
-          tab.title = '直达链接打开失败';
-          onStateChange();
-        }
-      });
-      return tab;
     }
     return createTab(url, { activate: true });
   }
@@ -443,7 +440,6 @@ function createTabManager(options) {
     tabs,
     getActiveTabId: () => activeTabId,
     getActiveTab: activeTab,
-    defaultWorkspaceUrl,
     createTab,
     closeTab,
     activateTab,

@@ -55,7 +55,7 @@ test('extractBootstrapLink 只接受当前服务器 origin、bootstrap 路径与
   assert.equal(extractBootstrapLink(null, ORIGIN), null);
 });
 
-test('剪贴板自动识别：命中一次后清空票据并去重，集合有上限', () => {
+test('剪贴板自动识别：命中一次后清空票据并去重，集合有上限', async () => {
   const clip = fakeClipboard(URL_OK);
   const opened = [];
   const notices = [];
@@ -67,7 +67,7 @@ test('剪贴板自动识别：命中一次后清空票据并去重，集合有�
     maxConsumed: 2,
   });
 
-  const hit = watcher.check();
+  const hit = await watcher.check();
   assert.ok(hit);
   assert.equal(opened.length, 1);
   assert.equal(opened[0].source, 'clipboard');
@@ -79,21 +79,39 @@ test('剪贴板自动识别：命中一次后清空票据并去重，集合有�
 
   // 相同票据再次出现不会重复消费（即使剪贴板又出现相同文本）
   clip.writeText(URL_OK);
-  assert.equal(watcher.check(), null);
+  assert.equal(await watcher.check(), null);
   assert.equal(opened.length, 1);
   assert.equal(watcher.consumedCount(), 1);
 
   // 容量上限 2：第三个不同票据会淘汰最早的摘要
   clip.writeText(`${ORIGIN}/agent-client/bootstrap?ticket=ticket-two`);
-  assert.ok(watcher.check());
+  assert.ok(await watcher.check());
   clip.writeText(`${ORIGIN}/agent-client/bootstrap?ticket=ticket-three`);
-  assert.ok(watcher.check());
+  assert.ok(await watcher.check());
   assert.equal(watcher.consumedCount(), 2);
   assert.equal(watcher.hasConsumed(sha256(TICKET)), false);
   assert.equal(watcher.hasConsumed(sha256('ticket-three')), true);
 });
 
-test('手动粘贴兜底：非法链接给出中文提示，合法链接可打开且重复使用被拒', () => {
+test('Electron 45 Promise 剪贴板：异步 readText/writeText 也能识别并清空票据', async () => {
+  const clip = fakeClipboard(URL_OK);
+  const asyncClipboard = {
+    readText: async () => clip.readText(),
+    writeText: async (value) => clip.writeText(value),
+  };
+  const opened = [];
+  const watcher = createClipboardWatcher({
+    clipboard: asyncClipboard,
+    allowedOrigin: ORIGIN,
+    onOpen: (entry) => opened.push(entry),
+  });
+  const hit = await watcher.check();
+  assert.ok(hit);
+  assert.equal(opened.length, 1);
+  assert.equal(clip.peek(), '');
+});
+
+test('手动粘贴兜底：非法链接给出中文提示，合法链接可打开且重复使用被拒', async () => {
   const clip = fakeClipboard('');
   const opened = [];
   const watcher = createClipboardWatcher({
@@ -102,12 +120,12 @@ test('手动粘贴兜底：非法链接给出中文提示，合法链接可打�
     onOpen: (entry) => opened.push(entry),
   });
 
-  const invalid = watcher.submitManual('http://evil.example/agent-client/bootstrap?ticket=abc');
+  const invalid = await watcher.submitManual('http://evil.example/agent-client/bootstrap?ticket=abc');
   assert.equal(invalid.ok, false);
   assert.match(invalid.error, /不是当前服务器的合法直达链接/);
   assert.match(invalid.error, /agent-client\/bootstrap/);
 
-  const ok = watcher.submitManual(URL_OK);
+  const ok = await watcher.submitManual(URL_OK);
   assert.equal(ok.ok, true);
   assert.equal(opened.length, 1);
   assert.equal(opened[0].source, 'manual');
@@ -115,17 +133,17 @@ test('手动粘贴兜底：非法链接给出中文提示，合法链接可打�
   // 剪贴板含首尾换行/空白时，手动粘贴去空白文本后也能正确清空原剪贴板票据
   const ticketWithNewline = `${ORIGIN}/agent-client/bootstrap?ticket=trimmed-ticket`;
   clip.writeText(`  ${ticketWithNewline}\r\n`);
-  const trimmedOk = watcher.submitManual(ticketWithNewline);
+  const trimmedOk = await watcher.submitManual(ticketWithNewline);
   assert.equal(trimmedOk.ok, true);
   assert.equal(clip.peek(), '');
 
-  const duplicate = watcher.submitManual(URL_OK);
+  const duplicate = await watcher.submitManual(URL_OK);
   assert.equal(duplicate.ok, false);
   assert.match(duplicate.error, /已经在本次客户端会话中使用过/);
   assert.equal(opened.length, 2);
 });
 
-test('剪贴板非直达文本或读取异常时静默忽略', () => {
+test('剪贴板非直达文本或读取异常时静默忽略', async () => {
   const opened = [];
   const clip = fakeClipboard('随便一段文字');
   const watcher = createClipboardWatcher({
@@ -133,7 +151,7 @@ test('剪贴板非直达文本或读取异常时静默忽略', () => {
     allowedOrigin: ORIGIN,
     onOpen: (entry) => opened.push(entry),
   });
-  assert.equal(watcher.check(), null);
+  assert.equal(await watcher.check(), null);
   const throwing = {
     readText() {
       throw new Error('clipboard busy');
@@ -145,6 +163,16 @@ test('剪贴板非直达文本或读取异常时静默忽略', () => {
     allowedOrigin: ORIGIN,
     onOpen: (entry) => opened.push(entry),
   });
-  assert.equal(watcher2.check(), null);
+  assert.equal(await watcher2.check(), null);
+  const rejecting = {
+    readText: () => Promise.reject(new Error('clipboard denied')),
+    writeText: async () => {},
+  };
+  const watcher3 = createClipboardWatcher({
+    clipboard: rejecting,
+    allowedOrigin: ORIGIN,
+    onOpen: (entry) => opened.push(entry),
+  });
+  assert.equal(await watcher3.check(), null);
   assert.equal(opened.length, 0);
 });

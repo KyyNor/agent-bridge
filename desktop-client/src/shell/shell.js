@@ -277,11 +277,11 @@
   btnBack.addEventListener('click', () => api.action('back'));
   btnForward.addEventListener('click', () => api.action('forward'));
   btnReload.addEventListener('click', () => api.action('reload'));
-  btnNewTab.addEventListener('click', () => api.action('new-tab'));
+  btnNewTab.addEventListener('click', () => openPastePanel());
   btnPaste.addEventListener('click', () => openPastePanel());
   blockBadge.addEventListener('click', () => openPanel('blocks'));
   blocksClose.addEventListener('click', () => closePanel());
-  emptyNewTab.addEventListener('click', () => api.action('new-tab'));
+  emptyNewTab.addEventListener('click', () => openPastePanel());
 
   pasteSubmit.addEventListener('click', () => {
     void submitPaste();
