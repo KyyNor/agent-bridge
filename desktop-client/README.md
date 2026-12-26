@@ -11,11 +11,11 @@ desktop-client/
 ├── src/
 │   ├── main.js              # 主进程入口：加载配置、在 ready 前应用 L1 开关
 │   ├── config.js            # config.json 路径解析与严格单 IP 目标校验
-│   ├── switches.js          # L1 内核参数（host-resolver-rules / WebRTC / 安全上下文）
-│   ├── networkLock.js       # L2 403 阻断代理、Proxy 规则、webRequest 白名单与 UA 注入
+│   ├── switches.js          # L1 内核参数（零 DNS / WebRTC / 预取 / DoH / 后台联网关闭）
+│   ├── networkLock.js       # L2 无监听死胡同代理、webRequest 白名单、URL/下载链校验与 UA 注入
 │   ├── clipboardWatch.js    # 剪贴板自动识别 /agent-client/bootstrap?ticket=... 与手动粘贴兜底
-│   ├── tabManager.js        # WebContentsView 多标签页生命周期、导航/弹窗守卫与持久化
-│   ├── clientApp.js         # 顶栏壳层窗口、菜单清理、权限/下载锁与 IPC
+│   ├── tabManager.js        # WebContentsView 多标签页生命周期、主/子帧导航守卫、WebRTC 封堵与持久化
+│   ├── clientApp.js         # 顶栏壳层窗口、菜单清理、权限/下载链锁与 IPC
 │   ├── packaging.js         # server.toml 读取与绿色版 config.json / 使用说明.txt 生成
 │   └── shell/               # 40px 深色极简顶栏壳层（独立本地无网 Session）
 ├── scripts/
@@ -26,29 +26,35 @@ desktop-client/
 
 ## 安全边界（四层单点死锁）
 
-1. **L1 内核参数**（`app.whenReady()` 前注入）：
-   - `host-resolver-rules`：`MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`（非回环目标 IP 追加 `EXCLUDE <IP>`，所有域名在 OS DNS 之前判死，零 DNS 查询）；
-   - `force-webrtc-ip-handling-policy=disable_non_proxied_udp`，关闭后台联网、组件更新、同步、翻译与 ping；
+1. **L1 内核参数**（`app.whenReady()` 前注入，`src/switches.js`）：
+   - `host-resolver-rules`：`MAP * ~NOTFOUND`（仅追加 `EXCLUDE <目标IP>`，所有域名与其它 IP 字面量在 OS DNS 之前判死，零 DNS 查询；目标 IP 同样不产生 DNS 查询）；
+   - `force-webrtc-ip-handling-policy=disable_non_proxied_udp` + 禁用 `WebRtcHideLocalIpsWithMdns`；
+   - `dns-over-https-mode=off`，禁用 `DnsOverHttps`/`AsyncDns`/`UseDnsHttpsSvcb*` 等 DoH 与 SVCB 查询特性；
+   - `disable-background-networking`、`disable-component-update`、`disable-component-extensions-with-background-pages`、`disable-domain-reliability`、`disable-sync`、`no-pings`、`disable-client-side-phishing-detection`、`disable-default-apps`、`disable-extensions`；
+   - `dns-prefetch-disable`、`disable-preconnect`、`disable-quic` 及 `NetworkPrediction`/`Prerender2`/`SpeculationRulesPrefetch`/`CertificateTransparencyComponentUpdater`/`NetworkTimeServiceQuerying` 等特性关闭；
    - `unsafely-treat-insecure-origin-as-secure=<config.origin>`，保证纯 HTTP 内网 IP 下 `window.isSecureContext === true`（Orca `crypto.subtle` 与原生剪贴板可用）。
-2. **L2 403 阻断代理 + `webRequest` 双锁**：
-   - 本机 `127.0.0.1:0` 极简阻断代理，对任何 HTTP / `CONNECT` / `UPGRADE` 请求直接回 `403 Forbidden` 并断开，不发任何出站 socket 或 DNS；
-   - 工作台分区（`persist:agent-bridge-workspace`）与默认分区均设 `fixed_servers` 代理 + `proxyBypassRules: '<-loopback>;<IP>:<端口>'`，叠加 `onBeforeRequest` 仅放行同源 `http:`/`ws:`/`blob:` 及 `data:`/`about:blank`；
+2. **L2 无监听固定代理 + `webRequest` 双锁**（`src/networkLock.js`）：
+   - **不启动任何本地监听端口**：非目标请求经 Chromium `fixed_servers` 指向死胡同代理 `http://127.0.0.1:1`（本应用不监听该端口，连接立即被拒绝，fail-closed，不产生出站 socket 或 DNS 查询）；
+   - 工作台分区（`persist:agent-bridge-workspace`）与默认分区均设 `fixed_servers` + `proxyBypassRules: '<-loopback>;<目标IP>:<端口>'`，叠加 `onBeforeRequest` 仅放行同源 `http:`/`ws:`、同源 `blob:` 及 `data:`/`about:blank`；
    - 顶栏壳层使用独立 `agent-bridge-shell` 分区，仅放行本地 `src/shell/` 文件，禁止一切网络请求。
-3. **L3 导航、弹窗、权限、下载与菜单锁**：
-   - 拦截非同源 `will-navigate`、`will-redirect` 与 `will-download`；
+3. **L3 导航、子帧、弹窗、权限、下载链与菜单锁**（`src/clientApp.js`、`src/tabManager.js`）：
+   - 同时监听 `will-frame-navigate`、`will-navigate`、`will-redirect`，覆盖主帧与所有子帧，任何非白名单导航/重定向一律阻断并记录；
    - 同源 `window.open` 在当前窗口新开顶部标签页，非同源直接拒绝并计入拦截记录；全项目禁止 `shell.openExternal`；
+   - 下载严格校验 `getURL()` 与完整 `getURLChain()`（含所有重定向）；任一读取失败、链为空或任一项不在白名单即取消下载（fail-closed）；
+   - 新标签页在导航到目标前通过 CDP `Page.addScriptToEvaluateOnNewDocument` 在所有帧移除 `RTCPeerConnection` / `RTCDataChannel` / `getUserMedia` / `mediaDevices`（注入失败则 fail-closed 不加载目标页）；
    - 仅对允许源放行剪贴板读写权限，移除默认 Help 外链菜单。
-4. **专属 UA**：
+4. **可信 UA**：
    - 从 Chromium 默认 UA 去掉 `Electron/...`，保留 `Chrome/...`，追加 `AgentBridgeClient/1.0`，覆盖 `session`、`WebContentsView` 与 `onBeforeSendHeaders`。
 
 ## 配置与启动
 
 配置文件读取优先级：
 
-1. 环境变量 `AGENT_BRIDGE_CLIENT_CONFIG`；
-2. 打包态：可执行文件同目录 `config.json`；开发态：`desktop-client/config.json`。
+1. 仅当**未打包运行且显式设置 `AGENT_BRIDGE_CLIENT_TEST_MODE=1`**（显式测试模式）时，可使用环境变量 `AGENT_BRIDGE_CLIENT_CONFIG` 覆盖路径；
+2. 打包态：固定为可执行文件同目录 `config.json`（忽略所有环境变量覆盖）；
+3. 开发态：固定为 `desktop-client/config.json`。
 
-格式（仅允许 `http://<IPv4 或 IPv6>:<端口>`，严格拒绝一切域名、`localhost`、`https://`、凭据、路径与查询参数）：
+格式（仅允许 `http://<规范 IPv4 或规范 IPv6>:<端口>`，严格拒绝一切域名、`localhost`、`https://`、凭据、路径与查询参数，以及十进制/十六进制/八进制/简写 IPv4、未指定地址 `0.0.0.0`/`::`、广播/组播/保留地址与非规范 IPv6 写法）：
 
 ```json
 {
@@ -65,8 +71,12 @@ cd desktop-client
 npm ci
 npm test           # 单元测试（node --test）
 npm run e2e        # 真实 Agent Bridge + 真实 Electron 端到端与拦截验证
+                   # 覆盖：无额外本地监听端口、除目标外无出站连接、子帧/导航/弹窗/下载/WebRTC 封堵、
+                   # 配置绕过与生产环境变量测试入口屏蔽
 npm start          # 启动隔离客户端
 ```
+
+> 测试入口（`AGENT_BRIDGE_CLIENT_E2E_SCRIPT`、`AGENT_BRIDGE_CLIENT_USER_DATA`、`AGENT_BRIDGE_CLIENT_CONFIG`）仅在未打包且 `AGENT_BRIDGE_CLIENT_TEST_MODE=1` 时生效；打包运行时一律忽略。
 
 ### 启动与直达链接
 

@@ -1,23 +1,31 @@
 'use strict';
 
 /**
- * 隔离网络锁：UA 注入、URL 白名单、403 死胡同阻断代理与 Electron Session 配置。
+ * 隔离网络锁：UA 注入、URL 白名单、死胡同固定代理与 Electron Session 配置。
  *
  * 四层死锁：
- *  L1 switches.js（host-resolver-rules + WebRTC policy + 后台联网关闭）
- *  L2 本机 127.0.0.1 403 阻断代理 + fixed_servers 代理 + webRequest 白名单
- *  L3 导航/重定向/弹窗/权限/下载锁（clientApp.js）
+ *  L1 switches.js（host-resolver-rules + WebRTC policy + 后台联网/预取/DoH 关闭）
+ *  L2 无本地监听的死胡同固定代理（127.0.0.1:1，连接必拒绝）+ webRequest 白名单
+ *  L3 主帧/子帧/重定向/弹窗/权限/下载链锁（clientApp.js / tabManager.js）
  *  L4 仅允许 config.origin 单 IP 单端口；blob/data/about:blank 按白名单放行
+ *
+ * 死胡同代理不启动任何本地监听端口：任何绕过 webRequest 的请求都会在连接一个不存在
+ * 的本机端口时立即失败（fail-closed），不会产生出站 socket 或 DNS 查询。
  */
 
 const crypto = require('node:crypto');
-const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 
 const LEADING_USER_AGENT_TOKEN = 'AgentBridgeClient/1.0';
 const ISOLATED_CLIENT_UA_TOKEN = LEADING_USER_AGENT_TOKEN;
+
+// 非目标的 HTTP/WS 请求被固定代理灰度到本机 1 号端口；本应用不监听该端口，
+// 连接会立即被拒绝（fail-closed），因此不存在额外本地监听端口。
+const DEAD_PROXY_HOST = '127.0.0.1';
+const DEAD_PROXY_PORT = 1;
+const DEAD_PROXY_URL = `http://${DEAD_PROXY_HOST}:${DEAD_PROXY_PORT}`;
 
 function buildUserAgent(defaultUserAgent) {
   const base = String(defaultUserAgent || '').trim();
@@ -49,9 +57,62 @@ function effectivePort(url) {
   return NaN;
 }
 
-function isSameHttpOrigin(url, config) {
+/**
+ * 提取原始 URL 文本中的 host/port 字面量（不经过 URL 归一化），用于拒绝十进制 IP、
+ * 前导零端口、凭据与反斜杠等会导致解析漂移的写法。
+ */
+function extractRawHostPort(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text || /[\s\\]/.test(text)) return null;
+  const match = /^([a-z][a-z0-9+.-]*):\/\/([^/?#\\]*)/i.exec(text);
+  if (!match) return null;
+  const scheme = `${match[1].toLowerCase()}:`;
+  const authority = match[2];
+  if (!authority || authority.includes('@')) return null;
+  if (authority.startsWith('[')) {
+    const end = authority.indexOf(']');
+    if (end < 0) return null;
+    const host = authority.slice(1, end);
+    const rest = authority.slice(end + 1);
+    let portText = '';
+    if (rest) {
+      if (!rest.startsWith(':')) return null;
+      portText = rest.slice(1);
+      if (!portText || !/^\d{1,5}$/.test(portText) || (portText.length > 1 && portText.startsWith('0'))) {
+        return null;
+      }
+    }
+    return { scheme, host, portText };
+  }
+  const colon = authority.lastIndexOf(':');
+  if (colon >= 0) {
+    const host = authority.slice(0, colon);
+    const portText = authority.slice(colon + 1);
+    if (!host || host.includes(':')) return null;
+    if (!portText || !/^\d{1,5}$/.test(portText) || (portText.length > 1 && portText.startsWith('0'))) {
+      return null;
+    }
+    return { scheme, host, portText };
+  }
+  return { scheme, host: authority, portText: '' };
+}
+
+function rawTargetMatchesConfig(raw, config, allowedSchemes) {
+  if (!raw || !allowedSchemes.includes(raw.scheme)) return false;
+  if (raw.host !== config.host) return false;
+  if (raw.portText) {
+    if (Number(raw.portText) !== config.port) return false;
+  } else if (config.port !== 80) {
+    return false;
+  }
+  return true;
+}
+
+function isSameHttpOrigin(url, rawText, config) {
   if (!config || url.protocol !== 'http:') return false;
   if (url.username || url.password) return false;
+  const raw = extractRawHostPort(rawText);
+  if (!rawTargetMatchesConfig(raw, config, ['http:'])) return false;
   return (
     url.origin === config.origin &&
     unwrapHostname(url.hostname) === config.host &&
@@ -65,7 +126,7 @@ function isAllowedBlobUrl(rawUrl, config) {
   const innerText = rawUrl.slice('blob:'.length);
   try {
     const inner = new URL(innerText);
-    return isSameHttpOrigin(inner, config);
+    return isSameHttpOrigin(inner, innerText, config);
   } catch {
     return false;
   }
@@ -84,14 +145,12 @@ function isUrlAllowed(rawUrl, config) {
   }
   const protocol = url.protocol.toLowerCase();
   if (protocol === 'data:') return true;
-  if (protocol === 'http:') return isSameHttpOrigin(url, config);
+  if (protocol === 'http:') return isSameHttpOrigin(url, text, config);
   if (protocol === 'ws:') {
-    return (
-      !url.username &&
-      !url.password &&
-      unwrapHostname(url.hostname) === config.host &&
-      effectivePort(url) === config.port
-    );
+    if (url.username || url.password) return false;
+    const raw = extractRawHostPort(text);
+    if (!rawTargetMatchesConfig(raw, config, ['ws:'])) return false;
+    return unwrapHostname(url.hostname) === config.host && effectivePort(url) === config.port;
   }
   if (protocol === 'blob:') return isAllowedBlobUrl(text, config);
   return false;
@@ -109,6 +168,7 @@ function isShellLocalUrlAllowed(rawUrl, shellDir) {
   }
   if (url.protocol === 'data:') return true;
   if (url.protocol !== 'file:') return false;
+  if (url.hostname && url.hostname !== 'localhost') return false;
   try {
     const target = path.resolve(fileURLToPath(url));
     const root = path.resolve(shellDir);
@@ -117,6 +177,51 @@ function isShellLocalUrlAllowed(rawUrl, shellDir) {
   } catch {
     return false;
   }
+}
+
+/** 校验下载项完整 URL 链（含所有重定向与当前 URL）；任一读取失败或非白名单即 fail-closed。 */
+function evaluateDownloadItem(item, config) {
+  const result = { ok: false, urls: [], current: '' };
+  if (!config || !item) return result;
+  let current;
+  let chain;
+  try {
+    if (typeof item.getURL !== 'function' || typeof item.getURLChain !== 'function') return result;
+    current = item.getURL();
+    chain = item.getURLChain();
+  } catch {
+    return result;
+  }
+  if (typeof current !== 'string' || !current) return result;
+  if (!Array.isArray(chain) || chain.length === 0) return result;
+  const urls = [];
+  for (const entry of chain) {
+    if (typeof entry !== 'string' || !entry) return { ok: false, urls, current };
+    urls.push(entry);
+  }
+  result.current = current;
+  result.urls = [...urls, current];
+  result.ok = isUrlAllowed(current, config) && urls.every((url) => isUrlAllowed(url, config));
+  return result;
+}
+
+/** Electron will-download 处理器：校验失败时阻止下载并记录拦截信息。 */
+function guardDownloadEvent(event, item, config, onBlock = () => {}) {
+  const result = evaluateDownloadItem(item, config);
+  if (result.ok) return true;
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  const offending =
+    result.urls.find((url) => !isUrlAllowed(url, config)) || result.urls[0] || result.current || '';
+  try {
+    onBlock({
+      layer: 'download',
+      url: redactUrlForLog(offending),
+      target: describeTarget(offending),
+    });
+  } catch {
+    /* 拦截日志失败不影响取消下载 */
+  }
+  return false;
 }
 
 function describeTarget(rawUrl) {
@@ -154,131 +259,13 @@ function sanitizeUrlForDisplay(rawUrl) {
   }
 }
 
-function parseProxyTarget(reqUrl, headers = {}) {
-  const raw = String(reqUrl || '');
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
-    try {
-      const url = new URL(raw);
-      const host = unwrapHostname(url.hostname);
-      if (host) return formatHostPort(host, effectivePort(url));
-    } catch {
-      /* fall through */
-    }
-  }
-  const hostHeader = String(headers.host || '').trim();
-  if (hostHeader) return redactSensitiveText(hostHeader);
-  return redactSensitiveText(raw).slice(0, 160) || '(unknown-target)';
-}
-
-function parseConnectTarget(reqUrl) {
-  const raw = String(reqUrl || '').trim();
-  if (!raw) return '(unknown-target)';
-  const bracketed = /^\[([^\]]+)\]:(\d+)$/.exec(raw);
-  if (bracketed) return `[${bracketed[1]}]:${bracketed[2]}`;
-  const lastColon = raw.lastIndexOf(':');
-  if (lastColon > 0 && /^\d+$/.test(raw.slice(lastColon + 1))) {
-    const host = unwrapHostname(raw.slice(0, lastColon));
-    return formatHostPort(host, Number(raw.slice(lastColon + 1)));
-  }
-  return redactSensitiveText(raw);
-}
-
-function proxySettingsFor(config, blockerPort) {
+function proxySettingsFor(config) {
   const bypassRules = ['<-loopback>'];
   if (config && config.proxyBypassRule) bypassRules.push(config.proxyBypassRule);
   return {
     mode: 'fixed_servers',
-    proxyRules: `http://127.0.0.1:${blockerPort}`,
+    proxyRules: DEAD_PROXY_URL,
     proxyBypassRules: bypassRules.join(';'),
-  };
-}
-
-/**
- * 启动 127.0.0.1 随机端口的 403 死胡同代理：不发任何出站 socket 或 DNS 查询。
- */
-async function startBlockerProxy(options = {}) {
-  const onBlock = typeof options.onBlock === 'function' ? options.onBlock : () => {};
-  const record = (entry) => {
-    try {
-      onBlock(entry);
-    } catch {
-      /* 拦截日志失败不影响拒绝响应 */
-    }
-  };
-  const server = http.createServer((req, res) => {
-    const target = parseProxyTarget(req.url, req.headers);
-    record({
-      layer: 'proxy',
-      method: String(req.method || 'GET'),
-      url: redactUrlForLog(req.url),
-      target,
-    });
-    const body = Buffer.from(
-      '403 Forbidden: 此请求已被 Agent Bridge 隔离客户端拦截（禁止访问允许目标以外的任何网络地址）。\n',
-      'utf8',
-    );
-    res.writeHead(403, {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Content-Length': body.length,
-      Connection: 'close',
-      'Cache-Control': 'no-store',
-    });
-    res.end(body);
-  });
-  server.on('connect', (req, socket) => {
-    const target = parseConnectTarget(req.url);
-    record({
-      layer: 'proxy',
-      method: 'CONNECT',
-      url: redactUrlForLog(req.url),
-      target,
-    });
-    socket.write(
-      'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
-    );
-    socket.end();
-    socket.destroy();
-  });
-  server.on('upgrade', (req, socket) => {
-    const target = parseProxyTarget(req.url, req.headers);
-    record({
-      layer: 'proxy',
-      method: 'UPGRADE',
-      url: redactUrlForLog(req.url),
-      target,
-    });
-    socket.write(
-      'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
-    );
-    socket.end();
-    socket.destroy();
-  });
-  server.on('clientError', (_err, socket) => {
-    if (socket.writable) {
-      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-    }
-  });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve();
-    });
-  });
-  const address = server.address();
-  const port = typeof address === 'object' && address ? address.port : 0;
-  return {
-    server,
-    port,
-    url: `http://127.0.0.1:${port}`,
-    close: () =>
-      new Promise((resolve) => {
-        try {
-          server.close(() => resolve());
-        } catch {
-          resolve();
-        }
-      }),
   };
 }
 
@@ -292,8 +279,8 @@ function setUserAgentHeader(headers, userAgent) {
   return next;
 }
 
-async function configureProxyLock(session, config, blockerPort) {
-  await session.setProxy(proxySettingsFor(config, blockerPort));
+async function configureProxyLock(session, config) {
+  await session.setProxy(proxySettingsFor(config));
 }
 
 function configureUserAgent(session, userAgent) {
@@ -306,14 +293,13 @@ function configureUserAgent(session, userAgent) {
 }
 
 /**
- * 为 Session 安装 L2 网络锁（代理 + webRequest 白名单 + UA 头覆盖）。
+ * 为 Session 安装 L2 网络锁（死胡同固定代理 + webRequest 白名单 + UA 头覆盖）。
  * config 为空时按“全部拒绝”处理（配置缺失时的默认拒网）。
  */
 async function configureSessionNetworkLock(options) {
   const {
     session,
     config,
-    blockerPort,
     userAgent,
     onBlock = () => {},
     allowedPredicate = null,
@@ -325,7 +311,7 @@ async function configureSessionNetworkLock(options) {
       /* ignore */
     }
   };
-  await configureProxyLock(session, config, blockerPort);
+  await configureProxyLock(session, config);
   if (userAgent) configureUserAgent(session, userAgent);
   const predicate = allowedPredicate || ((url) => isUrlAllowed(url, config));
   session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
@@ -350,8 +336,8 @@ async function configureSessionNetworkLock(options) {
 }
 
 async function configureDenyAllNetworkLock(options) {
-  const { session, blockerPort, userAgent, onBlock = () => {} } = options;
-  await configureProxyLock(session, null, blockerPort);
+  const { session, userAgent, onBlock = () => {} } = options;
+  await configureProxyLock(session, null);
   if (userAgent) configureUserAgent(session, userAgent);
   session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
     const rawUrl = String(details.url || '');
@@ -381,20 +367,23 @@ function sha256Hex(value) {
 module.exports = {
   ISOLATED_CLIENT_UA_TOKEN,
   LEADING_USER_AGENT_TOKEN,
+  DEAD_PROXY_HOST,
+  DEAD_PROXY_PORT,
+  DEAD_PROXY_URL,
   buildUserAgent,
   unwrapHostname,
   formatHostPort,
   effectivePort,
+  extractRawHostPort,
   isUrlAllowed,
   isShellLocalUrlAllowed,
+  evaluateDownloadItem,
+  guardDownloadEvent,
   describeTarget,
   redactSensitiveText,
   redactUrlForLog,
   sanitizeUrlForDisplay,
-  parseProxyTarget,
-  parseConnectTarget,
   proxySettingsFor,
-  startBlockerProxy,
   setUserAgentHeader,
   configureProxyLock,
   configureUserAgent,

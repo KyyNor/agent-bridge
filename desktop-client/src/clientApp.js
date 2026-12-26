@@ -11,11 +11,10 @@ const path = require('node:path');
 
 const {
   buildUserAgent,
-  startBlockerProxy,
   configureSessionNetworkLock,
   configureDenyAllNetworkLock,
-  isUrlAllowed,
   isShellLocalUrlAllowed,
+  guardDownloadEvent,
   describeTarget,
   redactUrlForLog,
 } = require('./networkLock');
@@ -126,7 +125,6 @@ async function startClient(electron, loaded, options = {}) {
   let shellWindow = null;
   let shellSession = null;
   let workspaceSession = null;
-  let blocker = null;
   let userAgent = '';
   let tabManager = null;
 
@@ -369,24 +367,8 @@ async function startClient(electron, loaded, options = {}) {
 
   function installDownloadHandler(sess) {
     sess.on('will-download', (event, item) => {
-      const urls = [];
-      try {
-        if (typeof item.getURL === 'function') urls.push(item.getURL());
-        if (typeof item.getURLChain === 'function') urls.push(...item.getURLChain());
-      } catch {
-        /* ignore */
-      }
-      const chain = urls.filter(Boolean).map(String);
-      const ok = Boolean(config) && chain.length > 0 && chain.every((url) => isUrlAllowed(url, config));
-      if (!ok) {
-        event.preventDefault();
-        const first = chain[0] || '';
-        addBlock({
-          layer: 'download',
-          url: redactUrlForLog(first),
-          target: describeTarget(first),
-        });
-      }
+      // fail-closed：必须成功读取完整重定向链与当前 URL，且每一项都在白名单内。
+      guardDownloadEvent(event, item, config, addBlock);
     });
   }
 
@@ -497,12 +479,11 @@ async function startClient(electron, loaded, options = {}) {
   }
 
   // -- 初始化顺序 --
-  blocker = await startBlockerProxy({ onBlock: addBlock });
   userAgent = buildUserAgent(session.defaultSession.getUserAgent());
   app.userAgentFallback = userAgent;
   workspaceSession = session.fromPartition(WORKSPACE_PARTITION);
 
-  const hideWindow = Boolean(process.env.AGENT_BRIDGE_CLIENT_E2E_SCRIPT);
+  const hideWindow = options.hideWindow === true;
   shellWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -528,16 +509,25 @@ async function startClient(electron, loaded, options = {}) {
   await configureSessionNetworkLock({
     session: shellSession,
     config: null,
-    blockerPort: blocker.port,
     onBlock: addBlock,
     allowedPredicate: (url) => isShellLocalUrlAllowed(url, shellDir),
   });
   installPermissionHandlers(shellSession, false);
   installDownloadHandler(shellSession);
   shellWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  shellWindow.webContents.on('will-navigate', (details) => {
-    details.preventDefault();
-  });
+  const blockShellNavigation = (details, legacyUrl) => {
+    const url = (details && details.url) || legacyUrl || '';
+    if (isShellLocalUrlAllowed(url, shellDir)) return;
+    if (details && typeof details.preventDefault === 'function') details.preventDefault();
+    addBlock({
+      layer: 'navigation',
+      url: redactUrlForLog(url),
+      target: describeTarget(url),
+    });
+  };
+  shellWindow.webContents.on('will-navigate', blockShellNavigation);
+  shellWindow.webContents.on('will-frame-navigate', blockShellNavigation);
+  shellWindow.webContents.on('will-redirect', blockShellNavigation);
 
   tabManager = createTabManager({
     app,
@@ -556,14 +546,12 @@ async function startClient(electron, loaded, options = {}) {
     await configureSessionNetworkLock({
       session: workspaceSession,
       config,
-      blockerPort: blocker.port,
       userAgent,
       onBlock: addBlock,
     });
     await configureSessionNetworkLock({
       session: session.defaultSession,
       config,
-      blockerPort: blocker.port,
       userAgent,
       onBlock: addBlock,
     });
@@ -582,13 +570,11 @@ async function startClient(electron, loaded, options = {}) {
   } else {
     await configureDenyAllNetworkLock({
       session: workspaceSession,
-      blockerPort: blocker.port,
       userAgent,
       onBlock: addBlock,
     });
     await configureDenyAllNetworkLock({
       session: session.defaultSession,
-      blockerPort: blocker.port,
       userAgent,
       onBlock: addBlock,
     });
@@ -641,7 +627,6 @@ async function startClient(electron, loaded, options = {}) {
     config,
     loaded,
     userAgent,
-    blocker,
     shellWindow,
     workspaceSession,
     shellSession,
@@ -668,7 +653,6 @@ async function startClient(electron, loaded, options = {}) {
       clipboardTimer = null;
       closeAgentsMenu();
       tabManager.shutdown();
-      if (blocker) await blocker.close();
       if (shellWindow && !shellWindow.isDestroyed()) shellWindow.destroy();
     },
   };

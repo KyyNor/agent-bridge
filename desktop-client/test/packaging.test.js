@@ -103,7 +103,7 @@ test('config.json 与 使用说明.txt 生成逻辑', () => {
   }
 });
 
-test('L1 switches 覆盖零 DNS、WebRTC、后台联网与不安全来源放行', () => {
+test('L1 switches 覆盖零 DNS、WebRTC、DNS 预取/DoH/预连接、后台联网与不安全来源放行', () => {
   const switches = buildSwitches({
     origin: 'http://192.168.0.118:18765',
     host: '192.168.0.118',
@@ -111,30 +111,60 @@ test('L1 switches 覆盖零 DNS、WebRTC、后台联网与不安全来源放行'
     proxyBypassRule: '192.168.0.118:18765',
   });
   const map = new Map(switches);
-  assert.equal(
-    map.get('host-resolver-rules'),
-    'MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE 192.168.0.118',
-  );
+  assert.equal(map.get('host-resolver-rules'), 'MAP * ~NOTFOUND, EXCLUDE 192.168.0.118');
   assert.equal(map.get('force-webrtc-ip-handling-policy'), 'disable_non_proxied_udp');
+  assert.equal(map.get('dns-over-https-mode'), 'off');
   for (const flag of [
     'disable-background-networking',
     'disable-component-update',
+    'disable-component-extensions-with-background-pages',
     'disable-domain-reliability',
     'disable-sync',
     'no-pings',
+    'disable-client-side-phishing-detection',
+    'disable-default-apps',
+    'disable-extensions',
+    'dns-prefetch-disable',
+    'disable-preconnect',
+    'disable-quic',
   ]) {
     assert.equal(map.has(flag), true, flag);
     assert.equal(map.get(flag), null);
   }
-  assert.equal(
-    map.get('disable-features'),
-    'MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,OptimizationHints,Translate',
-  );
+  const disabledFeatures = map.get('disable-features').split(',');
+  for (const feature of [
+    'MediaRouter',
+    'DialMediaRouteProvider',
+    'AutofillServerCommunication',
+    'OptimizationHints',
+    'Translate',
+    'DnsOverHttps',
+    'AsyncDns',
+    'CertificateTransparencyComponentUpdater',
+    'NetworkTimeServiceQuerying',
+    'WebRtcHideLocalIpsWithMdns',
+    'NetworkPrediction',
+  ]) {
+    assert.ok(disabledFeatures.includes(feature), feature);
+  }
   assert.equal(
     map.get('unsafely-treat-insecure-origin-as-secure'),
     'http://192.168.0.118:18765',
   );
-  assert.equal(new Map(buildSwitches(null)).has('unsafely-treat-insecure-origin-as-secure'), false);
+
+  const noConfig = new Map(buildSwitches(null));
+  assert.equal(noConfig.get('host-resolver-rules'), 'MAP * ~NOTFOUND');
+  assert.equal(noConfig.has('unsafely-treat-insecure-origin-as-secure'), false);
+
+  const loopbackTarget = new Map(
+    buildSwitches({
+      origin: 'http://127.0.0.1:8765',
+      host: '127.0.0.1',
+      port: 8765,
+      proxyBypassRule: '127.0.0.1:8765',
+    }),
+  );
+  assert.equal(loopbackTarget.get('host-resolver-rules'), 'MAP * ~NOTFOUND, EXCLUDE 127.0.0.1');
 
   const ipv6Switches = new Map(
     buildSwitches({
@@ -146,7 +176,7 @@ test('L1 switches 覆盖零 DNS、WebRTC、后台联网与不安全来源放行'
   );
   assert.equal(
     ipv6Switches.get('host-resolver-rules'),
-    'MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE ::1, EXCLUDE [::1]',
+    'MAP * ~NOTFOUND, EXCLUDE ::1, EXCLUDE [::1]',
   );
   assert.equal(ipv6Switches.get('unsafely-treat-insecure-origin-as-secure'), 'http://[::1]:8765');
 });

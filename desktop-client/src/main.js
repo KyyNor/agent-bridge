@@ -4,12 +4,29 @@ const path = require('node:path');
 const electron = require('electron');
 const { app, BrowserWindow, WebContentsView, session, clipboard, ipcMain } = electron;
 
-const { loadConfig, resolveConfigPath } = require('./config');
+const { loadConfig, resolveConfigPath, isTestMode } = require('./config');
 const { applySwitches } = require('./switches');
 const { startClient } = require('./clientApp');
 
-// 测试隔离：允许 E2E 指定临时 userData，避免污染真实用户目录与持久化分区。
-if (process.env.AGENT_BRIDGE_CLIENT_USER_DATA) {
+// 测试模式必须显式开启且仅限未打包运行；生产包（app.isPackaged）无条件关闭所有测试入口。
+const testMode = isTestMode({ env: process.env, isPackaged: app.isPackaged });
+
+// 清理可能影响 Chromium 代理/网络行为的环境变量，避免通过环境变量绕开单端口锁定。
+for (const name of [
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+]) {
+  delete process.env[name];
+}
+
+// 测试隔离：仅在显式测试模式下允许覆盖临时 userData，避免污染真实用户目录与持久化分区。
+if (testMode && process.env.AGENT_BRIDGE_CLIENT_USER_DATA) {
   app.setPath('userData', path.resolve(String(process.env.AGENT_BRIDGE_CLIENT_USER_DATA)));
 }
 
@@ -18,6 +35,7 @@ const configPath = resolveConfigPath({
   isPackaged: app.isPackaged,
   moduleDir: __dirname,
   execPath: process.execPath,
+  testMode,
 });
 const loaded = loadConfig(configPath);
 
@@ -29,13 +47,15 @@ app.on('web-contents-created', (_event, contents) => {
 });
 
 app.whenReady().then(async () => {
-  const controller = await startClient(electron, loaded);
+  const e2eScript = testMode ? String(process.env.AGENT_BRIDGE_CLIENT_E2E_SCRIPT || '').trim() : '';
+  const controller = await startClient(electron, loaded, {
+    hideWindow: Boolean(e2eScript),
+  });
   app.on('window-all-closed', () => app.quit());
 
-  const e2eScript = process.env.AGENT_BRIDGE_CLIENT_E2E_SCRIPT;
   if (e2eScript) {
     try {
-      const driver = require(path.resolve(String(e2eScript)));
+      const driver = require(path.resolve(e2eScript));
       await driver.run({ app, electron, controller, loaded });
     } catch (error) {
       // 测试驱动失败时输出可读诊断（不包含票据/URL 明细）。

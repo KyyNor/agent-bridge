@@ -9,13 +9,14 @@ const test = require('node:test');
 const {
   DEFAULT_PLACEHOLDER_URL,
   ConfigValidationError,
+  isTestMode,
   loadConfig,
   loadConfigFromText,
   resolveConfigPath,
   validateServerUrl,
 } = require('../src/config');
 
-test('validateServerUrl 接受 IPv4 / IPv6 与显式/默认端口', () => {
+test('validateServerUrl 接受规范 IPv4 / IPv6 与显式/默认端口', () => {
   assert.deepEqual(validateServerUrl('http://127.0.0.1:8765'), {
     origin: 'http://127.0.0.1:8765',
     host: '127.0.0.1',
@@ -33,6 +34,8 @@ test('validateServerUrl 接受 IPv4 / IPv6 与显式/默认端口', () => {
   assert.equal(v6.host, '::1');
   assert.equal(v6.port, 8765);
   assert.equal(v6.proxyBypassRule, '[::1]:8765');
+  const v6Ula = validateServerUrl('http://[fd00::1]:8765');
+  assert.equal(v6Ula.origin, 'http://[fd00::1]:8765');
   const defaultPort = validateServerUrl('http://127.0.0.1');
   assert.equal(defaultPort.port, 80);
   assert.equal(defaultPort.origin, 'http://127.0.0.1');
@@ -72,21 +75,79 @@ test('validateServerUrl 严格拒绝域名、localhost、https、凭据、路径
   assert.throws(() => validateServerUrl(123), ConfigValidationError);
 });
 
-test('resolveConfigPath 优先级：环境变量 > 打包目录 > 开发目录', () => {
+test('validateServerUrl 拒绝十进制/十六进制/八进制/简写 IPv4、未指定/广播/组播/保留地址与漂移写法', () => {
+  const badInputs = [
+    'http://3221225985:8765', // 十进制 192.0.2.1
+    'http://2130706433:8765', // 十进制 127.0.0.1
+    'http://0x7f000001:8765', // 十六进制
+    'http://0177.0.0.1:8765', // 八进制
+    'http://127.1:8765', // 简写
+    'http://127.0.1:8765',
+    'http://0.0.0.0:8765',
+    'http://0.1.2.3:8765',
+    'http://255.255.255.255:8765',
+    'http://224.0.0.1:8765',
+    'http://239.255.255.250:8765',
+    'http://240.0.0.1:8765',
+    'http://169.254.1.1:8765',
+    'http://192.0.2.1:8765',
+    'http://198.51.100.1:8765',
+    'http://203.0.113.1:8765',
+    'http://198.18.0.1:8765',
+    'http://192.0.0.1:8765',
+    'http://127.0.0.1:08765', // 前导零端口
+    'http://127.0.0.1:',
+    'http://127.0.0.1:8765\\evil',
+    'http://[::]:8765',
+    'http://[ff02::1]:8765',
+    'http://[fe80::1]:8765',
+    'http://[::ffff:127.0.0.1]:8765',
+    'http://[::ffff:7f00:1]:8765',
+    'http://[::2]:8765',
+    'http://[0:0:0:0:0:0:0:1]:8765',
+    'http://[2001:db8::1]:8765',
+    'http://[2001:DB8::1]:8765',
+    'http://[fe80::1%25en0]:8765',
+    'http://[::1]:08765',
+    'http://127.0.0.1.:8765',
+    'http://127.0.0.1:8765//',
+  ];
+  for (const input of badInputs) {
+    assert.throws(
+      () => validateServerUrl(input),
+      ConfigValidationError,
+      `应拒绝：${input}`,
+    );
+  }
+});
+
+test('resolveConfigPath：环境变量覆盖仅限显式测试模式的未打包运行，打包态只读固定路径', () => {
   const envPath = resolveConfigPath({
-    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json' },
-    isPackaged: true,
-    moduleDir: '/app/src',
-    execPath: '/app/bin/AgentBridgeClient.exe',
+    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json', AGENT_BRIDGE_CLIENT_TEST_MODE: '1' },
+    isPackaged: false,
+    moduleDir: '/repo/desktop-client/src',
+    execPath: '/x/electron',
   });
   assert.equal(envPath, path.resolve('/tmp/custom.json'));
+
+  // 普通启动（未显式测试模式）忽略环境变量覆盖
+  const devNoTestMode = resolveConfigPath({
+    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json' },
+    isPackaged: false,
+    moduleDir: '/repo/desktop-client/src',
+    execPath: '/x/electron',
+  });
+  assert.equal(devNoTestMode, path.join('/repo/desktop-client', 'config.json'));
+
+  // 打包态即使设置测试环境变量也不接受覆盖
   const packaged = resolveConfigPath({
-    env: {},
+    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json', AGENT_BRIDGE_CLIENT_TEST_MODE: '1' },
     isPackaged: true,
     moduleDir: '/app/resources/app/src',
     execPath: '/app/AgentBridgeClient.exe',
   });
   assert.equal(packaged, path.join('/app', 'config.json'));
+
   const dev = resolveConfigPath({
     env: {},
     isPackaged: false,
@@ -94,6 +155,14 @@ test('resolveConfigPath 优先级：环境变量 > 打包目录 > 开发目录',
     execPath: '/x/electron',
   });
   assert.equal(dev, path.join('/repo/desktop-client', 'config.json'));
+});
+
+test('isTestMode 仅未打包且显式设置 AGENT_BRIDGE_CLIENT_TEST_MODE=1 时启用', () => {
+  assert.equal(isTestMode({ env: {}, isPackaged: false }), false);
+  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: '1' }, isPackaged: false }), true);
+  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: '1' }, isPackaged: true }), false);
+  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: '0' }, isPackaged: false }), false);
+  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: 'true' }, isPackaged: false }), false);
 });
 
 test('loadConfig / loadConfigFromText：缺失、非法 JSON、UTF-8 BOM、占位符与合法配置', () => {

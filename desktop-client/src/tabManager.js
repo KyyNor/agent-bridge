@@ -18,6 +18,118 @@ const {
 
 const MAX_STORED_TABS = 20;
 
+/**
+ * 注入页面主世界的 WebRTC 封堵脚本：在页面脚本执行前移除 RTCPeerConnection /
+ * RTCDataChannel / getUserMedia 等入口，防止绕过 Session 代理与单端口网络锁。
+ * 工作台正常功能使用 HTTP/WS/SSE，不依赖 WebRTC。
+ */
+const WEBRTC_BLOCK_SCRIPT = `(() => {
+  const kill = (target, prop) => {
+    try {
+      Object.defineProperty(target, prop, { value: undefined, writable: false, configurable: false });
+    } catch (error) {}
+  };
+  for (const name of [
+    'RTCPeerConnection',
+    'webkitRTCPeerConnection',
+    'RTCDataChannel',
+    'RTCSessionDescription',
+    'RTCIceCandidate',
+  ]) {
+    kill(window, name);
+  }
+  for (const name of ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia']) {
+    kill(Navigator.prototype, name);
+  }
+  try {
+    Object.defineProperty(Navigator.prototype, 'mediaDevices', {
+      get: () => undefined,
+      configurable: false,
+    });
+  } catch (error) {}
+  try {
+    if (typeof MediaDevices !== 'undefined') kill(MediaDevices.prototype, 'getUserMedia');
+  } catch (error) {}
+})();`;
+
+async function installWebRtcGuard(webContents) {
+  const dbg = webContents.debugger;
+  if (!dbg || typeof dbg.attach !== 'function') {
+    throw new Error('当前 Electron 环境不支持 debugger 注入');
+  }
+  if (!dbg.isAttached()) dbg.attach('1.3');
+  await dbg.sendCommand('Page.enable');
+  await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
+    source: WEBRTC_BLOCK_SCRIPT,
+  });
+}
+
+/**
+ * 导航守卫（主帧 + 子帧 + 重定向 + window.open）：任何非白名单导航一律阻断并记录。
+ * 独立导出便于单元测试覆盖主帧/子帧/重定向/弹窗分支。
+ */
+function installNavigationGuards(options) {
+  const { webContents, config, onBlock = () => {}, onSameOriginOpen = () => {} } = options;
+  const record = (entry) => {
+    try {
+      onBlock(entry);
+    } catch {
+      /* ignore */
+    }
+  };
+  const guardNavigation = (layer, details, legacyUrl, { log = true, fallbackIsMainFrame = true } = {}) => {
+    const url = (details && details.url) || legacyUrl || '';
+    if (isUrlAllowed(url, config)) return true;
+    if (details && typeof details.preventDefault === 'function') details.preventDefault();
+    if (log) {
+      const isMainFrame =
+        details && typeof details.isMainFrame === 'boolean' ? details.isMainFrame : fallbackIsMainFrame;
+      record({
+        layer: isMainFrame || layer !== 'navigation' ? layer : 'frame-navigation',
+        url: redactUrlForLog(url),
+        target: describeTarget(url),
+      });
+    }
+    return false;
+  };
+
+  webContents.on('will-frame-navigate', (details, legacyUrl) => {
+    const isMainFrame =
+      details && typeof details.isMainFrame === 'boolean' ? details.isMainFrame : true;
+    guardNavigation(isMainFrame ? 'navigation' : 'frame-navigation', details, legacyUrl);
+  });
+  // 兼容兜底：即使 will-frame-navigate 未触发也会阻断主帧导航（不再重复记录，避免一次拦截计两次）。
+  webContents.on('will-navigate', (details, legacyUrl) => {
+    guardNavigation('navigation', details, legacyUrl, { log: false });
+  });
+  webContents.on('will-redirect', (details, legacyUrl) => {
+    guardNavigation('redirect', details, legacyUrl);
+  });
+  webContents.setWindowOpenHandler(({ url }) => {
+    let sameOrigin = false;
+    try {
+      const parsed = new URL(url);
+      sameOrigin =
+        parsed.protocol === 'http:' &&
+        !parsed.username &&
+        !parsed.password &&
+        isUrlAllowed(url, config);
+    } catch {
+      sameOrigin = false;
+    }
+    if (sameOrigin) {
+      onSameOriginOpen(url);
+    } else {
+      record({
+        layer: 'window-open',
+        url: redactUrlForLog(url),
+        target: describeTarget(url),
+      });
+    }
+    return { action: 'deny' };
+  });
+}
+
 function createTabManager(options) {
   const {
     app,
@@ -244,50 +356,11 @@ function createTabManager(options) {
 
   function attachWorkspaceGuards(tab) {
     const wc = tab.view.webContents;
-    wc.on('will-navigate', (details, legacyUrl) => {
-      const url = (details && details.url) || legacyUrl || '';
-      if (!isUrlAllowed(url, config)) {
-        details.preventDefault();
-        onBlock({
-          layer: 'navigation',
-          url: redactUrlForLog(url),
-          target: describeTarget(url),
-        });
-      }
-    });
-    wc.on('will-redirect', (details, legacyUrl) => {
-      const url = (details && details.url) || legacyUrl || '';
-      if (!isUrlAllowed(url, config)) {
-        details.preventDefault();
-        onBlock({
-          layer: 'redirect',
-          url: redactUrlForLog(url),
-          target: describeTarget(url),
-        });
-      }
-    });
-    wc.setWindowOpenHandler(({ url }) => {
-      let sameOrigin = false;
-      try {
-        const parsed = new URL(url);
-        sameOrigin =
-          parsed.protocol === 'http:' &&
-          parsed.origin === config.origin &&
-          !parsed.username &&
-          !parsed.password;
-      } catch {
-        sameOrigin = false;
-      }
-      if (sameOrigin) {
-        setImmediate(() => createTab(url, { activate: true }));
-      } else {
-        onBlock({
-          layer: 'window-open',
-          url: redactUrlForLog(url),
-          target: describeTarget(url),
-        });
-      }
-      return { action: 'deny' };
+    installNavigationGuards({
+      webContents: wc,
+      config,
+      onBlock,
+      onSameOriginOpen: (url) => setImmediate(() => createTab(url, { activate: true })),
     });
     wc.on('before-input-event', onShortcut);
     wc.on('dom-ready', () => mergeWorkspaceHeaderIntoTabBar(tab));
@@ -333,6 +406,9 @@ function createTabManager(options) {
       attached: false,
       destroyed: false,
       profileLabel: '',
+      initializing: true,
+      webRtcGuardInstalled: false,
+      webRtcGuardError: '',
     };
     const view = new WebContentsView({
       webPreferences: {
@@ -353,26 +429,31 @@ function createTabManager(options) {
 
     wc.on('page-title-updated', (event, title) => {
       event.preventDefault();
+      if (tab.initializing) return;
       const cleaned = String(title || '').trim();
       if (cleaned) tab.title = cleaned;
       onStateChange();
     });
     wc.on('did-start-loading', () => {
+      if (tab.initializing) return;
       tab.loading = true;
       tab.profileLabel = '';
       onStateChange();
     });
     wc.on('did-stop-loading', () => {
+      if (tab.initializing) return;
       tab.loading = false;
       refreshNavState(tab);
       onStateChange();
       persistTabs();
     });
     wc.on('did-finish-load', () => {
+      if (tab.initializing) return;
       refreshNavState(tab);
       onStateChange();
     });
     wc.on('did-fail-load', (_event, errorCode, _errorDescription, _validatedURL, isMainFrame) => {
+      if (tab.initializing) return;
       if (isMainFrame && errorCode !== -3) {
         tab.loading = false;
         if (tab.title === '加载中…') tab.title = '加载失败';
@@ -381,6 +462,7 @@ function createTabManager(options) {
       }
     });
     const onNavigated = (_event, navigatedUrl) => {
+      if (tab.initializing) return;
       if (typeof navigatedUrl === 'string') {
         const display = sanitizeUrlForDisplay(navigatedUrl);
         if (display) tab.displayUrl = display;
@@ -402,13 +484,34 @@ function createTabManager(options) {
       syncViewAttachment();
       onStateChange();
     }
-    wc.loadURL(url).catch(() => {
-      if (!tab.destroyed) {
-        tab.loading = false;
-        tab.title = '加载失败';
-        onStateChange();
+    // 先加载 about:blank，attach debugger 注入 WebRTC 封堵脚本后再导航到目标页面，
+    // 保证页面脚本执行前 WebRTC 入口已被移除；注入失败时 fail-closed 不加载目标页。
+    (async () => {
+      try {
+        await wc.loadURL('about:blank');
+        if (tab.destroyed) return;
+        await installWebRtcGuard(wc);
+        tab.webRtcGuardInstalled = true;
+      } catch (error) {
+        tab.webRtcGuardError = String((error && error.message) || error);
+        if (!tab.destroyed) {
+          tab.initializing = false;
+          tab.loading = false;
+          tab.title = '安全初始化失败';
+          onStateChange();
+        }
+        return;
       }
-    });
+      if (tab.destroyed) return;
+      tab.initializing = false;
+      wc.loadURL(url).catch(() => {
+        if (!tab.destroyed) {
+          tab.loading = false;
+          tab.title = '加载失败';
+          onStateChange();
+        }
+      });
+    })();
     return tab;
   }
 
@@ -518,6 +621,7 @@ function createTabManager(options) {
       canGoBack: tab.canGoBack,
       canGoForward: tab.canGoForward,
       profileLabel: tab.profileLabel || '',
+      webRtcGuardInstalled: tab.webRtcGuardInstalled === true,
     }));
   }
 
@@ -549,4 +653,10 @@ function createTabManager(options) {
   };
 }
 
-module.exports = { createTabManager, MAX_STORED_TABS };
+module.exports = {
+  createTabManager,
+  installNavigationGuards,
+  installWebRtcGuard,
+  WEBRTC_BLOCK_SCRIPT,
+  MAX_STORED_TABS,
+};
