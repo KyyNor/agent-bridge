@@ -9,6 +9,8 @@ const {
   buildUserAgent,
   configureProxyLock,
   describeTarget,
+  verifyDnsLock,
+  verifyProxyLock,
   evaluateDownloadItem,
   formatHostPort,
   isShellLocalUrlAllowed,
@@ -119,7 +121,7 @@ test('describeTarget / sanitizeUrlForDisplay 不泄露 ticket 明文', () => {
   assert.equal(formatHostPort('127.0.0.1', 8765), '127.0.0.1:8765');
 });
 
-test('setUserAgentHeader 覆盖大小写不同的 User-Agent，proxySettings 使用无监听的死胡同代理', () => {
+test('setUserAgentHeader 覆盖大小写不同的 User-Agent，proxySettings 使用 0.0.0.0:0 死胡同代理与精确旁路', () => {
   const headers = setUserAgentHeader(
     { 'user-agent': 'old', Accept: 'text/html', 'User-Agent': 'older' },
     'AgentBridgeClient/1.0',
@@ -131,7 +133,7 @@ test('setUserAgentHeader 覆盖大小写不同的 User-Agent，proxySettings 使
   const settings = proxySettingsFor(CONFIG);
   assert.equal(settings.mode, 'fixed_servers');
   assert.equal(settings.proxyRules, DEAD_PROXY_URL);
-  assert.equal(settings.proxyRules, 'http://127.0.0.1:1');
+  assert.equal(settings.proxyRules, 'http://0.0.0.0:0');
   assert.equal(settings.proxyBypassRules, '<-loopback>;127.0.0.1:18765');
   const settingsNoConfig = proxySettingsFor(null);
   assert.equal(settingsNoConfig.proxyBypassRules, '<-loopback>');
@@ -141,10 +143,79 @@ test('setUserAgentHeader 覆盖大小写不同的 User-Agent，proxySettings 使
     setProxy: async (value) => {
       fakeSession.proxy = value;
     },
+    resolveProxy: async (url) => {
+      if (url === 'http://127.0.0.1:18765/' || url === 'ws://127.0.0.1:18765/') return 'DIRECT';
+      return 'PROXY 0.0.0.0:0';
+    },
   };
   return configureProxyLock(fakeSession, CONFIG).then(() => {
     assert.deepEqual(fakeSession.proxy, settings);
   });
+});
+
+test('verifyProxyLock：目标必须 DIRECT，同 IP 其它端口/域名必须死胡同代理且无 DIRECT 回退', async () => {
+  const makeSession = (overrides = {}) => ({
+    resolveProxy: async (url) => {
+      if (overrides[url]) return overrides[url];
+      if (url === 'http://127.0.0.1:18765/' || url === 'ws://127.0.0.1:18765/') return 'DIRECT';
+      return 'PROXY 0.0.0.0:0';
+    },
+  });
+  await verifyProxyLock(makeSession(), CONFIG);
+
+  // 同 IP 其它端口返回 DIRECT -> 必须报错
+  await assert.rejects(
+    verifyProxyLock(
+      makeSession({ 'http://127.0.0.1:1/': 'DIRECT' }),
+      CONFIG,
+    ),
+    /代理白名单自检失败/,
+  );
+  // 非目标出现 DIRECT fallback -> 必须报错
+  await assert.rejects(
+    verifyProxyLock(
+      makeSession({ 'http://blocked-host.invalid/': 'PROXY 0.0.0.0:0; DIRECT' }),
+      CONFIG,
+    ),
+    /代理白名单自检失败/,
+  );
+  // 目标没有 DIRECT -> 必须报错
+  await assert.rejects(
+    verifyProxyLock(
+      makeSession({ 'http://127.0.0.1:18765/': 'PROXY 0.0.0.0:0' }),
+      CONFIG,
+    ),
+    /代理白名单自检失败/,
+  );
+  // config 为空时所有地址必须走死胡同代理
+  await verifyProxyLock(
+    { resolveProxy: async () => 'PROXY 0.0.0.0:0' },
+    null,
+  );
+  await assert.rejects(
+    verifyProxyLock({ resolveProxy: async () => 'DIRECT' }, null),
+    /全拒网代理自检失败/,
+  );
+  await assert.rejects(
+    verifyProxyLock({}, CONFIG),
+    /无法验证代理锁定/,
+  );
+});
+
+test('verifyDnsLock：localhost 必须返回 ERR_NAME_NOT_RESOLVED，否则 fail-closed', async () => {
+  const makeModule = (fetchError) => ({
+    fromPartition: () => ({
+      setProxy: async () => {},
+      fetch: async () => {
+        if (fetchError) throw new Error(fetchError);
+        return { status: 200 };
+      },
+    }),
+  });
+  assert.equal(await verifyDnsLock(makeModule('net::ERR_NAME_NOT_RESOLVED (-105)'), CONFIG), true);
+  await assert.rejects(verifyDnsLock(makeModule('net::ERR_CONNECTION_REFUSED'), CONFIG), /DNS 零解析自检失败/);
+  await assert.rejects(verifyDnsLock(makeModule(''), CONFIG), /DNS 零解析自检失败/);
+  await assert.rejects(verifyDnsLock(null, CONFIG), /无法验证 DNS 锁/);
 });
 
 test('evaluateDownloadItem 校验完整重定向链：任一读取失败或任一项非白名单都 fail-closed', () => {

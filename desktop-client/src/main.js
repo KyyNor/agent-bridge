@@ -1,18 +1,13 @@
 'use strict';
 
-const path = require('node:path');
 const electron = require('electron');
 const { app, BrowserWindow, WebContentsView, session, clipboard, ipcMain } = electron;
 
-const { loadConfig, resolveConfigPath, isTestMode } = require('./config');
-const { applySwitches } = require('./switches');
+const { loadConfig, resolveConfigPath } = require('./config');
+const { applySwitches, verifyRuntimeSwitches } = require('./switches');
 const { startClient } = require('./clientApp');
 
-// 测试模式必须显式开启且仅限未打包运行；生产包（app.isPackaged）无条件关闭所有测试入口。
-const testMode = isTestMode({ env: process.env, isPackaged: app.isPackaged });
-
-// 清理可能影响 Chromium 代理/网络行为的环境变量，避免通过环境变量绕开单端口锁定。
-for (const name of [
+const PROXY_ENV_NAMES = [
   'http_proxy',
   'https_proxy',
   'all_proxy',
@@ -21,59 +16,76 @@ for (const name of [
   'HTTPS_PROXY',
   'ALL_PROXY',
   'NO_PROXY',
-]) {
-  delete process.env[name];
+];
+
+/** 清理可能影响 Chromium 代理/网络行为的环境变量，避免通过环境变量绕开单端口锁定。 */
+function sanitizeNetworkEnv(env = process.env) {
+  for (const name of PROXY_ENV_NAMES) delete env[name];
 }
 
-// 测试隔离：仅在显式测试模式下允许覆盖临时 userData，避免污染真实用户目录与持久化分区。
-if (testMode && process.env.AGENT_BRIDGE_CLIENT_USER_DATA) {
-  app.setPath('userData', path.resolve(String(process.env.AGENT_BRIDGE_CLIENT_USER_DATA)));
-}
-
-const configPath = resolveConfigPath({
-  env: process.env,
-  isPackaged: app.isPackaged,
-  moduleDir: __dirname,
-  execPath: process.execPath,
-  testMode,
-});
-const loaded = loadConfig(configPath);
-
-// L1 必须在 app.whenReady() 之前完成；配置无效时同样启用域名阻断，并叠加全部拒绝锁。
-applySwitches(app, loaded.ok ? loaded.config : null);
-
-app.on('web-contents-created', (_event, contents) => {
-  contents.on('will-attach-webview', (event) => event.preventDefault());
-});
-
-app.whenReady().then(async () => {
-  const e2eScript = testMode ? String(process.env.AGENT_BRIDGE_CLIENT_E2E_SCRIPT || '').trim() : '';
-  const controller = await startClient(electron, loaded, {
-    hideWindow: Boolean(e2eScript),
-  });
-  app.on('window-all-closed', () => app.quit());
-
-  if (e2eScript) {
+/** 应用启动前准备：L1 开关与全局 WebContents 会话策略（必须在 app ready 前调用）。 */
+function prepareApplication(electronApi, loaded) {
+  const appApi = electronApi && electronApi.app ? electronApi.app : app;
+  applySwitches(appApi, loaded && loaded.ok ? loaded.config : null);
+  verifyRuntimeSwitches(appApi, loaded && loaded.ok ? loaded.config : null);
+  appApi.on('web-contents-created', (_event, contents) => {
+    contents.on('will-attach-webview', (event) => event.preventDefault());
     try {
-      const driver = require(path.resolve(e2eScript));
-      await driver.run({ app, electron, controller, loaded });
-    } catch (error) {
-      // 测试驱动失败时输出可读诊断（不包含票据/URL 明细）。
-      console.error(`[e2e] 失败：${error && error.message ? error.message : error}`);
-      try {
-        await controller.shutdown();
-      } catch {
-        /* ignore */
+      if (typeof contents.setWebRTCIPHandlingPolicy === 'function') {
+        contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
       }
-      app.exit(1);
+    } catch {
+      /* 具体受管标签页会再次强制校验并 fail-closed */
     }
-  }
-});
+    try {
+      contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    } catch {
+      /* ignore */
+    }
+  });
+}
 
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
+async function launchApplication(electronApi, loaded, options = {}) {
+  const appApi = electronApi && electronApi.app ? electronApi.app : app;
+  const controller = await startClient(electronApi, loaded, options);
+  appApi.on('window-all-closed', () => appApi.quit());
+  return controller;
+}
+
+if (require.main === module) {
+  sanitizeNetworkEnv();
+  const configPath = resolveConfigPath({
+    isPackaged: app.isPackaged,
+    moduleDir: __dirname,
+    execPath: process.execPath,
+  });
+  const loaded = loadConfig(configPath);
+  try {
+    prepareApplication(electron, loaded);
+  } catch (error) {
+    console.error(`[client] 安全策略初始化失败：${error && error.message ? error.message : error}`);
+    process.exit(1);
+  }
+  app.whenReady()
+    .then(() => launchApplication(electron, loaded))
+    .catch((error) => {
+      console.error(`[client] 启动失败：${error && error.message ? error.message : error}`);
+      process.exit(1);
+    });
+  app.on('activate', () => {
     // 当前客户端单窗口；关闭后直接退出，不自动重建。
-  }
-});
+  });
+}
 
-module.exports = { electron, app, BrowserWindow, WebContentsView, session, clipboard, ipcMain };
+module.exports = {
+  electron,
+  app,
+  BrowserWindow,
+  WebContentsView,
+  session,
+  clipboard,
+  ipcMain,
+  prepareApplication,
+  launchApplication,
+  sanitizeNetworkEnv,
+};

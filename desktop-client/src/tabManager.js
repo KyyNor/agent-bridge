@@ -17,13 +17,15 @@ const {
 } = require('./networkLock');
 
 const MAX_STORED_TABS = 20;
+const WEBRTC_GUARD_MARKER = '__agentBridgeClientGuard';
 
 /**
- * 注入页面主世界的 WebRTC 封堵脚本：在页面脚本执行前移除 RTCPeerConnection /
- * RTCDataChannel / getUserMedia 等入口，防止绕过 Session 代理与单端口网络锁。
- * 工作台正常功能使用 HTTP/WS/SSE，不依赖 WebRTC。
+ * 注入全部帧/worker 主世界的 WebRTC 封堵脚本：在页面脚本执行前移除
+ * RTCPeerConnection / RTCDataChannel / getUserMedia / mediaDevices 等入口，
+ * 并写入不可伪造的守卫标记供 E2E 验证“脚本先于页面执行”。
  */
 const WEBRTC_BLOCK_SCRIPT = `(() => {
+  const g = typeof globalThis !== 'undefined' ? globalThis : self;
   const kill = (target, prop) => {
     try {
       Object.defineProperty(target, prop, { value: undefined, writable: false, configurable: false });
@@ -36,40 +38,200 @@ const WEBRTC_BLOCK_SCRIPT = `(() => {
     'RTCSessionDescription',
     'RTCIceCandidate',
   ]) {
-    kill(window, name);
-  }
-  for (const name of ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia']) {
-    kill(Navigator.prototype, name);
+    kill(g, name);
+    try { if (typeof window !== 'undefined' && window !== g) kill(window, name); } catch (error) {}
   }
   try {
-    Object.defineProperty(Navigator.prototype, 'mediaDevices', {
-      get: () => undefined,
-      configurable: false,
-    });
+    if (typeof Navigator !== 'undefined' && Navigator.prototype) {
+      for (const name of ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia']) {
+        kill(Navigator.prototype, name);
+      }
+      Object.defineProperty(Navigator.prototype, 'mediaDevices', {
+        get: () => undefined,
+        configurable: false,
+      });
+    }
   } catch (error) {}
   try {
-    if (typeof MediaDevices !== 'undefined') kill(MediaDevices.prototype, 'getUserMedia');
+    if (typeof MediaDevices !== 'undefined' && MediaDevices.prototype) {
+      kill(MediaDevices.prototype, 'getUserMedia');
+    }
+  } catch (error) {}
+  try {
+    if (g.navigator) {
+      kill(g.navigator, 'getUserMedia');
+      try {
+        Object.defineProperty(g.navigator, 'mediaDevices', { get: () => undefined, configurable: false });
+      } catch (error) {}
+    }
+  } catch (error) {}
+  try {
+    Object.defineProperty(g, ${JSON.stringify(WEBRTC_GUARD_MARKER)}, {
+      value: 1,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
   } catch (error) {}
 })();`;
 
-async function installWebRtcGuard(webContents) {
+function assertWebRtcPolicy(webContents) {
+  if (typeof webContents.setWebRTCIPHandlingPolicy !== 'function') {
+    throw new Error('当前 Electron 环境不支持 setWebRTCIPHandlingPolicy');
+  }
+  if (typeof webContents.getWebRTCIPHandlingPolicy !== 'function') {
+    throw new Error('当前 Electron 环境缺少 getWebRTCIPHandlingPolicy 校验接口');
+  }
+  webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+  const actual = webContents.getWebRTCIPHandlingPolicy();
+  if (actual !== 'disable_non_proxied_udp') {
+    throw new Error(`WebRTC 原生策略未生效（当前 ${actual}）`);
+  }
+}
+
+/**
+ * 安装 WebRTC 双重守卫：Electron 原生 WebRTC IP 策略 + CDP 全 target 注入。
+ * 覆盖主帧/子帧/独立 OOPIF/worker/新 target；任一步失败或 debugger 被 detach 都立即
+ * 触发 onFailure（由调用方 fail-closed 停止页面）。页面脚本执行前脚本已注入完成。
+ */
+async function installWebRtcGuard(webContents, options = {}) {
+  const onFailure = typeof options.onFailure === 'function' ? options.onFailure : () => {};
+  const isDestroyed = typeof options.isDestroyed === 'function' ? options.isDestroyed : () => false;
+  assertWebRtcPolicy(webContents);
   const dbg = webContents.debugger;
-  if (!dbg || typeof dbg.attach !== 'function') {
+  if (
+    !dbg ||
+    typeof dbg.attach !== 'function' ||
+    typeof dbg.sendCommand !== 'function' ||
+    typeof dbg.on !== 'function'
+  ) {
     throw new Error('当前 Electron 环境不支持 debugger 注入');
   }
   if (!dbg.isAttached()) dbg.attach('1.3');
-  await dbg.sendCommand('Page.enable');
-  await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
-    source: WEBRTC_BLOCK_SCRIPT,
+  if (!dbg.isAttached()) throw new Error('debugger 附加失败');
+
+  let failed = false;
+  let failedReason = '';
+  const failGuard = (reason) => {
+    if (failed || isDestroyed()) return;
+    failed = true;
+    failedReason = String(reason || 'guard-failure');
+    try {
+      onFailure(failedReason);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  dbg.on('detach', (_event, reason) => {
+    if (isDestroyed()) return;
+    failGuard(`detach:${reason || 'unknown'}`);
   });
+
+  const prepareChildTarget = async (childSessionId, targetInfo) => {
+    const type = String((targetInfo && targetInfo.type) || '');
+    try {
+      await dbg.sendCommand(
+        'Target.setAutoAttach',
+        { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+        childSessionId,
+      );
+    } catch (error) {
+      failGuard(`target-auto-attach:${type || 'unknown'}:${error && error.message}`);
+      return;
+    }
+    try {
+      if (type === 'page' || type === 'iframe' || type === 'node') {
+        const result = await dbg.sendCommand(
+          'Page.addScriptToEvaluateOnNewDocument',
+          { source: WEBRTC_BLOCK_SCRIPT },
+          childSessionId,
+        );
+        if (!result || !result.identifier) {
+          throw new Error('Page.addScriptToEvaluateOnNewDocument 未返回 identifier');
+        }
+      } else {
+        // worker/service_worker 等独立 target：waitForDebuggerOnStart 暂停在脚本执行前，
+        // 先在全局移除 WebRTC 入口再恢复，确保 worker 页面脚本前守卫已生效。
+        await dbg.sendCommand(
+          'Runtime.evaluate',
+          { expression: WEBRTC_BLOCK_SCRIPT, awaitPromise: false },
+          childSessionId,
+        );
+      }
+    } catch (error) {
+      failGuard(`target-inject:${type || 'unknown'}:${error && error.message}`);
+      return;
+    }
+    try {
+      await dbg.sendCommand('Runtime.runIfWaitingForDebugger', {}, childSessionId);
+    } catch (error) {
+      failGuard(`target-resume:${type || 'unknown'}:${error && error.message}`);
+    }
+  };
+
+  dbg.on('message', (_event, method, params) => {
+    if (method !== 'Target.attachedToTarget' || !params || !params.sessionId) return;
+    prepareChildTarget(params.sessionId, params.targetInfo || {}).catch((error) => {
+      failGuard(`target-prepare:${error && error.message}`);
+    });
+  });
+
+  try {
+    await dbg.sendCommand('Page.enable');
+    const scriptResult = await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
+      source: WEBRTC_BLOCK_SCRIPT,
+    });
+    if (!scriptResult || !scriptResult.identifier) {
+      throw new Error('WebRTC 守卫脚本注册失败（缺少 identifier）');
+    }
+    await dbg.sendCommand('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+  } catch (error) {
+    try {
+      if (dbg.isAttached()) dbg.detach();
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+  if (failed) throw new Error(`WebRTC 守卫目标初始化失败：${failedReason}`);
+  if (!dbg.isAttached()) throw new Error('debugger 在初始化后意外脱离');
+  return {
+    isAttached: () => {
+      try {
+        return dbg.isAttached();
+      } catch {
+        return false;
+      }
+    },
+    detach: () => {
+      try {
+        if (dbg.isAttached()) dbg.detach();
+      } catch {
+        /* ignore */
+      }
+    },
+    failedReason: () => failedReason,
+  };
 }
 
 /**
  * 导航守卫（主帧 + 子帧 + 重定向 + window.open）：任何非白名单导航一律阻断并记录。
- * 独立导出便于单元测试覆盖主帧/子帧/重定向/弹窗分支。
+ * 同时要求 WebRTC 守卫已生效；守卫缺失时任何非 about:blank 导航直接 fail-closed。
  */
 function installNavigationGuards(options) {
-  const { webContents, config, onBlock = () => {}, onSameOriginOpen = () => {} } = options;
+  const {
+    webContents,
+    config,
+    onBlock = () => {},
+    onSameOriginOpen = () => {},
+    isGuardActive = null,
+    onGuardFailure = null,
+  } = options;
   const record = (entry) => {
     try {
       onBlock(entry);
@@ -79,6 +241,31 @@ function installNavigationGuards(options) {
   };
   const guardNavigation = (layer, details, legacyUrl, { log = true, fallbackIsMainFrame = true } = {}) => {
     const url = (details && details.url) || legacyUrl || '';
+    const guardRequired = typeof isGuardActive === 'function';
+    if (guardRequired && url && url !== 'about:blank') {
+      let guardOk = false;
+      try {
+        guardOk = isGuardActive() === true;
+      } catch {
+        guardOk = false;
+      }
+      if (!guardOk) {
+        if (details && typeof details.preventDefault === 'function') details.preventDefault();
+        record({
+          layer: 'guard-missing',
+          url: redactUrlForLog(url),
+          target: describeTarget(url),
+        });
+        if (typeof onGuardFailure === 'function') {
+          try {
+            onGuardFailure(url);
+          } catch {
+            /* ignore */
+          }
+        }
+        return false;
+      }
+    }
     if (isUrlAllowed(url, config)) return true;
     if (details && typeof details.preventDefault === 'function') details.preventDefault();
     if (log) {
@@ -354,6 +541,57 @@ function createTabManager(options) {
     wc.executeJavaScript(WORKSPACE_HEADER_MERGE_SCRIPT).catch(() => {});
   }
 
+  function handleGuardFailure(tab, reason) {
+    if (!tab || tab.destroyed) return;
+    tab.webRtcGuardInstalled = false;
+    tab.webRtcGuardError = String(reason || 'guard-failure');
+    onBlock({
+      layer: 'webrtc-guard',
+      url: '',
+      target: `guard:${tab.webRtcGuardError}`,
+    });
+    try {
+      tab.view.webContents.stop();
+    } catch {
+      /* ignore */
+    }
+    closeTab(tab.id);
+  }
+
+  function isTabGuardActive(tab) {
+    if (!tab || tab.destroyed || !tab.webRtcGuardInstalled || !tab.guard) return false;
+    try {
+      return tab.guard.isAttached() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function verifyTabGuard(tab) {
+    if (!tab || tab.destroyed || tab.initializing) return;
+    if (!isTabGuardActive(tab)) {
+      handleGuardFailure(tab, 'guard-inactive');
+      return;
+    }
+    try {
+      const state = await tab.view.webContents.executeJavaScript(
+        `({ rtc: typeof window.RTCPeerConnection, marker: window[${JSON.stringify(WEBRTC_GUARD_MARKER)}] })`,
+      );
+      if (!state || state.rtc !== 'undefined' || state.marker !== 1) {
+        handleGuardFailure(tab, 'guard-script-missing');
+      }
+    } catch (error) {
+      handleGuardFailure(tab, `guard-verify-error:${error && error.message ? error.message : error}`);
+    }
+  }
+
+  function ensureGuardActive(tab) {
+    if (!tab || tab.destroyed) return false;
+    if (isTabGuardActive(tab)) return true;
+    handleGuardFailure(tab, 'guard-inactive-before-navigation');
+    return false;
+  }
+
   function attachWorkspaceGuards(tab) {
     const wc = tab.view.webContents;
     installNavigationGuards({
@@ -361,9 +599,14 @@ function createTabManager(options) {
       config,
       onBlock,
       onSameOriginOpen: (url) => setImmediate(() => createTab(url, { activate: true })),
+      isGuardActive: () => isTabGuardActive(tab),
+      onGuardFailure: () => handleGuardFailure(tab, 'guard-missing-navigation'),
     });
     wc.on('before-input-event', onShortcut);
-    wc.on('dom-ready', () => mergeWorkspaceHeaderIntoTabBar(tab));
+    wc.on('dom-ready', () => {
+      mergeWorkspaceHeaderIntoTabBar(tab);
+      verifyTabGuard(tab).catch(() => {});
+    });
     wc.on('console-message', (_event, ...args) => {
       const details = args[0];
       const message =
@@ -407,6 +650,7 @@ function createTabManager(options) {
       destroyed: false,
       profileLabel: '',
       initializing: true,
+      guard: null,
       webRtcGuardInstalled: false,
       webRtcGuardError: '',
     };
@@ -484,15 +728,24 @@ function createTabManager(options) {
       syncViewAttachment();
       onStateChange();
     }
-    // 先加载 about:blank，attach debugger 注入 WebRTC 封堵脚本后再导航到目标页面，
-    // 保证页面脚本执行前 WebRTC 入口已被移除；注入失败时 fail-closed 不加载目标页。
+    // 先加载 about:blank，attach debugger 注入 WebRTC 封堵脚本并设置全 target 自动附加，
+    // 确认守卫生效后才导航到目标页面；注入失败或 debugger detach 即 fail-closed。
     (async () => {
       try {
         await wc.loadURL('about:blank');
-        if (tab.destroyed) return;
-        await installWebRtcGuard(wc);
+        if (tab.destroyed || shuttingDown) return;
+        const guard = await installWebRtcGuard(wc, {
+          isDestroyed: () => tab.destroyed || shuttingDown,
+          onFailure: (reason) => handleGuardFailure(tab, reason),
+        });
+        if (tab.destroyed || shuttingDown) {
+          guard.detach();
+          return;
+        }
+        tab.guard = guard;
         tab.webRtcGuardInstalled = true;
       } catch (error) {
+        tab.webRtcGuardInstalled = false;
         tab.webRtcGuardError = String((error && error.message) || error);
         if (!tab.destroyed) {
           tab.initializing = false;
@@ -502,7 +755,7 @@ function createTabManager(options) {
         }
         return;
       }
-      if (tab.destroyed) return;
+      if (tab.destroyed || shuttingDown) return;
       tab.initializing = false;
       wc.loadURL(url).catch(() => {
         if (!tab.destroyed) {
@@ -529,6 +782,11 @@ function createTabManager(options) {
       tab.attached = false;
     }
     tab.destroyed = true;
+    try {
+      if (tab.guard) tab.guard.detach();
+    } catch {
+      /* ignore */
+    }
     try {
       tab.view.webContents.close();
     } catch {
@@ -569,7 +827,7 @@ function createTabManager(options) {
 
   function reloadActive() {
     const tab = activeTab();
-    if (!tab || tab.destroyed) return;
+    if (!ensureGuardActive(tab)) return;
     try {
       tab.view.webContents.reload();
     } catch {
@@ -579,7 +837,7 @@ function createTabManager(options) {
 
   function goBackActive() {
     const tab = activeTab();
-    if (!tab || tab.destroyed) return;
+    if (!ensureGuardActive(tab)) return;
     try {
       const history = tab.view.webContents.navigationHistory;
       if (history.canGoBack()) history.goBack();
@@ -590,7 +848,7 @@ function createTabManager(options) {
 
   function goForwardActive() {
     const tab = activeTab();
-    if (!tab || tab.destroyed) return;
+    if (!ensureGuardActive(tab)) return;
     try {
       const history = tab.view.webContents.navigationHistory;
       if (history.canGoForward()) history.goForward();

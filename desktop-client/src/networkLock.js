@@ -4,13 +4,14 @@
  * 隔离网络锁：UA 注入、URL 白名单、死胡同固定代理与 Electron Session 配置。
  *
  * 四层死锁：
- *  L1 switches.js（host-resolver-rules + WebRTC policy + 后台联网/预取/DoH 关闭）
- *  L2 无本地监听的死胡同固定代理（127.0.0.1:1，连接必拒绝）+ webRequest 白名单
- *  L3 主帧/子帧/重定向/弹窗/权限/下载链锁（clientApp.js / tabManager.js）
+ *  L1 switches.js（已验证的 host-resolver-rules / disable-quic）+ DNS 运行时自检
+ *  L2 固定死胡同代理 http://0.0.0.0:0（端口 0 不可连接，不依赖本机监听或随机端口）
+ *     + 精确目标 host:port 旁路规则 + resolveProxy 自检 + webRequest 白名单
+ *  L3 主帧/子帧/重定向/弹窗/权限/下载链锁 + WebRTC 原生策略/CDP 封堵
  *  L4 仅允许 config.origin 单 IP 单端口；blob/data/about:blank 按白名单放行
  *
- * 死胡同代理不启动任何本地监听端口：任何绕过 webRequest 的请求都会在连接一个不存在
- * 的本机端口时立即失败（fail-closed），不会产生出站 socket 或 DNS 查询。
+ * 所有非精确目标 host:port 的 URL 请求在连接前由 webRequest 取消；任何绕过
+ * webRequest 的连接尝试都会经固定代理连接到不可用的 0.0.0.0:0 而失败（fail-closed）。
  */
 
 const crypto = require('node:crypto');
@@ -21,11 +22,18 @@ const { fileURLToPath } = require('node:url');
 const LEADING_USER_AGENT_TOKEN = 'AgentBridgeClient/1.0';
 const ISOLATED_CLIENT_UA_TOKEN = LEADING_USER_AGENT_TOKEN;
 
-// 非目标的 HTTP/WS 请求被固定代理灰度到本机 1 号端口；本应用不监听该端口，
-// 连接会立即被拒绝（fail-closed），因此不存在额外本地监听端口。
-const DEAD_PROXY_HOST = '127.0.0.1';
-const DEAD_PROXY_PORT = 1;
+// 非目标的请求被固定代理指向 0.0.0.0:0：端口 0 不可监听也不可连接，
+// 因此无需假定某个本机端口空闲，也不启动任何本地监听端口。
+const DEAD_PROXY_HOST = '0.0.0.0';
+const DEAD_PROXY_PORT = 0;
 const DEAD_PROXY_URL = `http://${DEAD_PROXY_HOST}:${DEAD_PROXY_PORT}`;
+
+class NetworkLockError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'NetworkLockError';
+  }
+}
 
 function buildUserAgent(defaultUserAgent) {
   const base = String(defaultUserAgent || '').trim();
@@ -259,14 +267,108 @@ function sanitizeUrlForDisplay(rawUrl) {
   }
 }
 
+function exactBypassRule(config) {
+  if (!config) return '';
+  const host = String(config.host || '').trim();
+  const port = Number(config.port);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new NetworkLockError('无法构造精确代理旁路规则：目标主机或端口非法');
+  }
+  return formatHostPort(host, port);
+}
+
 function proxySettingsFor(config) {
   const bypassRules = ['<-loopback>'];
-  if (config && config.proxyBypassRule) bypassRules.push(config.proxyBypassRule);
+  const exactRule = exactBypassRule(config);
+  if (exactRule) bypassRules.push(exactRule);
   return {
     mode: 'fixed_servers',
     proxyRules: DEAD_PROXY_URL,
     proxyBypassRules: bypassRules.join(';'),
   };
+}
+
+function proxyListFor(raw) {
+  return String(raw || '')
+    .split(';')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function isDirectProxyList(list) {
+  return list.includes('DIRECT') && !list.some((item) => item.startsWith('PROXY '));
+}
+
+function isDeadProxyList(list) {
+  return (
+    list.includes(`PROXY ${DEAD_PROXY_HOST}:${DEAD_PROXY_PORT}`) &&
+    !list.includes('DIRECT')
+  );
+}
+
+/** 连接前强制白名单自检：精确目标必须 DIRECT，任何其它 IP/端口/域名必须走死胡同代理。 */
+async function verifyProxyLock(session, config) {
+  if (!session || typeof session.resolveProxy !== 'function') {
+    throw new NetworkLockError('当前 Session 不支持 resolveProxy，无法验证代理锁定');
+  }
+  const deadTarget = `PROXY ${DEAD_PROXY_HOST}:${DEAD_PROXY_PORT}`;
+  if (config) {
+    const exactHostPort = formatHostPort(config.host, config.port);
+    const otherPort = config.port === 1 ? 2 : 1;
+    const otherHostPort = formatHostPort(config.host, otherPort);
+    const checks = [
+      { url: `${config.origin}/`, expect: 'direct' },
+      { url: `ws://${exactHostPort}/`, expect: 'direct' },
+      { url: `http://${otherHostPort}/`, expect: 'dead' },
+      { url: `ws://${otherHostPort}/`, expect: 'dead' },
+      { url: 'http://blocked-host.invalid/', expect: 'dead' },
+      { url: 'https://blocked-host.invalid/', expect: 'dead' },
+    ];
+    for (const check of checks) {
+      const list = proxyListFor(await session.resolveProxy(check.url));
+      const ok =
+        check.expect === 'direct' ? isDirectProxyList(list) : isDeadProxyList(list);
+      if (!ok) {
+        throw new NetworkLockError(
+          `代理白名单自检失败（${check.url} => ${list.join(';') || '(空)'}，期望 ${check.expect === 'direct' ? 'DIRECT' : deadTarget}）`,
+        );
+      }
+    }
+    return;
+  }
+  for (const url of ['http://127.0.0.1/', 'http://localhost/', 'http://blocked-host.invalid/', 'https://blocked-host.invalid/']) {
+    const list = proxyListFor(await session.resolveProxy(url));
+    if (!isDeadProxyList(list)) {
+      throw new NetworkLockError(
+        `全拒网代理自检失败（${url} => ${list.join(';') || '(空)'}，期望 ${deadTarget}）`,
+      );
+    }
+  }
+}
+
+/** 运行时 DNS 零解析自检：localhost 必须被 host-resolver-rules 判死且不触发系统解析。 */
+async function verifyDnsLock(electronSessionModule, config) {
+  if (!electronSessionModule || typeof electronSessionModule.fromPartition !== 'function') {
+    throw new NetworkLockError('缺少 Electron Session 模块，无法验证 DNS 锁');
+  }
+  const probe = electronSessionModule.fromPartition(`agent-bridge-dns-probe-${process.pid}`);
+  try {
+    await probe.setProxy({ mode: 'direct' });
+  } catch {
+    /* 自检不依赖代理设置；即使设置失败也继续验证解析 */
+  }
+  let errorMessage = '';
+  try {
+    await probe.fetch('http://localhost:65535/', { bypassCustomProtocolHandlers: true });
+  } catch (error) {
+    errorMessage = String((error && error.message) || error);
+  }
+  if (!errorMessage.includes('ERR_NAME_NOT_RESOLVED')) {
+    throw new NetworkLockError(
+      `DNS 零解析自检失败：localhost 未被 host-resolver-rules 判死（${errorMessage || '意外解析成功'}）`,
+    );
+  }
+  return true;
 }
 
 function setUserAgentHeader(headers, userAgent) {
@@ -280,7 +382,9 @@ function setUserAgentHeader(headers, userAgent) {
 }
 
 async function configureProxyLock(session, config) {
-  await session.setProxy(proxySettingsFor(config));
+  const settings = proxySettingsFor(config);
+  await session.setProxy(settings);
+  await verifyProxyLock(session, config);
 }
 
 function configureUserAgent(session, userAgent) {
@@ -311,6 +415,15 @@ async function configureSessionNetworkLock(options) {
       /* ignore */
     }
   };
+  if (session.extensions && typeof session.extensions.getAllExtensions === 'function') {
+    const loadedExtensions = session.extensions.getAllExtensions();
+    if (loadedExtensions.length > 0) {
+      throw new NetworkLockError(`检测到未授权扩展，拒绝启动网络会话：${loadedExtensions.length} 个`);
+    }
+  }
+  if (typeof session.setSpellCheckerEnabled === 'function') {
+    session.setSpellCheckerEnabled(false);
+  }
   await configureProxyLock(session, config);
   if (userAgent) configureUserAgent(session, userAgent);
   const predicate = allowedPredicate || ((url) => isUrlAllowed(url, config));
@@ -337,6 +450,9 @@ async function configureSessionNetworkLock(options) {
 
 async function configureDenyAllNetworkLock(options) {
   const { session, userAgent, onBlock = () => {} } = options;
+  if (typeof session.setSpellCheckerEnabled === 'function') {
+    session.setSpellCheckerEnabled(false);
+  }
   await configureProxyLock(session, null);
   if (userAgent) configureUserAgent(session, userAgent);
   session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
@@ -370,6 +486,7 @@ module.exports = {
   DEAD_PROXY_HOST,
   DEAD_PROXY_PORT,
   DEAD_PROXY_URL,
+  NetworkLockError,
   buildUserAgent,
   unwrapHostname,
   formatHostPort,
@@ -384,6 +501,8 @@ module.exports = {
   redactUrlForLog,
   sanitizeUrlForDisplay,
   proxySettingsFor,
+  verifyProxyLock,
+  verifyDnsLock,
   setUserAgentHeader,
   configureProxyLock,
   configureUserAgent,

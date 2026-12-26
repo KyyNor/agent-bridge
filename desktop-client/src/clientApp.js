@@ -15,6 +15,7 @@ const {
   configureDenyAllNetworkLock,
   isShellLocalUrlAllowed,
   guardDownloadEvent,
+  verifyDnsLock,
   describeTarget,
   redactUrlForLog,
 } = require('./networkLock');
@@ -479,6 +480,8 @@ async function startClient(electron, loaded, options = {}) {
   }
 
   // -- 初始化顺序 --
+  // 启动前完成 DNS 零解析运行时自检；失败直接抛错，由主进程 fail-closed 退出。
+  await verifyDnsLock(session, config);
   userAgent = buildUserAgent(session.defaultSession.getUserAgent());
   app.userAgentFallback = userAgent;
   workspaceSession = session.fromPartition(WORKSPACE_PARTITION);

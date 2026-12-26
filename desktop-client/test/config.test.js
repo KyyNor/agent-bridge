@@ -9,7 +9,6 @@ const test = require('node:test');
 const {
   DEFAULT_PLACEHOLDER_URL,
   ConfigValidationError,
-  isTestMode,
   loadConfig,
   loadConfigFromText,
   resolveConfigPath,
@@ -105,8 +104,23 @@ test('validateServerUrl 拒绝十进制/十六进制/八进制/简写 IPv4、未
     'http://[::ffff:7f00:1]:8765',
     'http://[::2]:8765',
     'http://[0:0:0:0:0:0:0:1]:8765',
+    'http://[100::1]:8765',
+    'http://[3fff::1]:8765',
+    'http://[3fff:0fff::1]:8765',
     'http://[2001:db8::1]:8765',
     'http://[2001:DB8::1]:8765',
+    'http://[2001::1]:8765',
+    'http://[2001:2::1]:8765',
+    'http://[2001:10::1]:8765',
+    'http://[2001:20::1]:8765',
+    'http://[2002::1]:8765',
+    'http://[64:ff9b::1]:8765',
+    'http://[ff02::1]:8765',
+    'http://[fec0::1]:8765',
+    'http://[4000::1]:8765',
+    'http://[5f00::1]:8765',
+    'http://[::]:8765',
+    'http://[::2]:8765',
     'http://[fe80::1%25en0]:8765',
     'http://[::1]:08765',
     'http://127.0.0.1.:8765',
@@ -121,27 +135,12 @@ test('validateServerUrl 拒绝十进制/十六进制/八进制/简写 IPv4、未
   }
 });
 
-test('resolveConfigPath：环境变量覆盖仅限显式测试模式的未打包运行，打包态只读固定路径', () => {
-  const envPath = resolveConfigPath({
-    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json', AGENT_BRIDGE_CLIENT_TEST_MODE: '1' },
-    isPackaged: false,
-    moduleDir: '/repo/desktop-client/src',
-    execPath: '/x/electron',
-  });
-  assert.equal(envPath, path.resolve('/tmp/custom.json'));
-
-  // 普通启动（未显式测试模式）忽略环境变量覆盖
-  const devNoTestMode = resolveConfigPath({
-    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json' },
-    isPackaged: false,
-    moduleDir: '/repo/desktop-client/src',
-    execPath: '/x/electron',
-  });
-  assert.equal(devNoTestMode, path.join('/repo/desktop-client', 'config.json'));
-
-  // 打包态即使设置测试环境变量也不接受覆盖
+test('resolveConfigPath：只读固定路径，忽略任何环境变量覆盖（打包态与开发态）', () => {
   const packaged = resolveConfigPath({
-    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json', AGENT_BRIDGE_CLIENT_TEST_MODE: '1' },
+    env: {
+      AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json',
+      AGENT_BRIDGE_CLIENT_TEST_MODE: '1',
+    },
     isPackaged: true,
     moduleDir: '/app/resources/app/src',
     execPath: '/app/AgentBridgeClient.exe',
@@ -149,7 +148,7 @@ test('resolveConfigPath：环境变量覆盖仅限显式测试模式的未打包
   assert.equal(packaged, path.join('/app', 'config.json'));
 
   const dev = resolveConfigPath({
-    env: {},
+    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json' },
     isPackaged: false,
     moduleDir: '/repo/desktop-client/src',
     execPath: '/x/electron',
@@ -157,12 +156,82 @@ test('resolveConfigPath：环境变量覆盖仅限显式测试模式的未打包
   assert.equal(dev, path.join('/repo/desktop-client', 'config.json'));
 });
 
-test('isTestMode 仅未打包且显式设置 AGENT_BRIDGE_CLIENT_TEST_MODE=1 时启用', () => {
-  assert.equal(isTestMode({ env: {}, isPackaged: false }), false);
-  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: '1' }, isPackaged: false }), true);
-  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: '1' }, isPackaged: true }), false);
-  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: '0' }, isPackaged: false }), false);
-  assert.equal(isTestMode({ env: { AGENT_BRIDGE_CLIENT_TEST_MODE: 'true' }, isPackaged: false }), false);
+test('边界：私有/回环/全局单播 IPv4 与 IPv6 可用，保留/文档/丢弃专用段拒绝', () => {
+  const allowed = [
+    'http://127.0.0.1:8765',
+    'http://10.0.0.1:8765',
+    'http://172.16.0.1:8765',
+    'http://192.168.1.1:8765',
+    'http://8.8.8.8:8765',
+    'http://[::1]:8765',
+    'http://[fd00::1]:8765',
+    'http://[fc00::1]:8765',
+    'http://[2606:4700::1111]:8765',
+    'http://[2a00:1450:4001::1]:8765',
+  ];
+  for (const input of allowed) {
+    assert.doesNotThrow(() => validateServerUrl(input), `应接受：${input}`);
+  }
+  const denied = [
+    'http://0.0.0.0:8765',
+    'http://0.1.2.3:8765',
+    'http://100.64.0.1:8765',
+    'http://169.254.1.1:8765',
+    'http://192.0.0.1:8765',
+    'http://192.0.2.1:8765',
+    'http://192.88.99.1:8765',
+    'http://198.18.0.1:8765',
+    'http://198.51.100.1:8765',
+    'http://203.0.113.1:8765',
+    'http://224.0.0.1:8765',
+    'http://240.0.0.1:8765',
+    'http://255.255.255.255:8765',
+    'http://[::]:8765',
+    'http://[::1:0:0:1]:8765',
+    'http://[100::1]:8765',
+    'http://[100::ffff:1]:8765',
+    'http://[3fff::1]:8765',
+    'http://[3fff:fff::1]:8765',
+    'http://[2001:db8::1]:8765',
+    'http://[2001::1]:8765',
+    'http://[2002::1]:8765',
+    'http://[fe80::1]:8765',
+    'http://[fec0::1]:8765',
+    'http://[ff00::1]:8765',
+    'http://[::ffff:127.0.0.1]:8765',
+    'http://[64:ff9b::7f00:1]:8765',
+  ];
+  for (const input of denied) {
+    assert.throws(() => validateServerUrl(input), ConfigValidationError, `应拒绝：${input}`);
+  }
+});
+
+test('源码护栏：生产 src 不含 E2E 环境变量测试入口，测试入口独立在 test/ 目录', () => {
+  const srcRoot = path.join(__dirname, '..', 'src');
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && /\.(js|mjs|cjs)$/.test(entry.name)) files.push(full);
+    }
+  };
+  walk(srcRoot);
+  const forbidden = [
+    'AGENT_BRIDGE_CLIENT_E2E_SCRIPT',
+    'AGENT_BRIDGE_CLIENT_CONFIG',
+    'AGENT_BRIDGE_CLIENT_USER_DATA',
+    'AGENT_BRIDGE_CLIENT_TEST_MODE',
+    'e2e-driver',
+    'e2e-main',
+  ];
+  for (const file of files) {
+    const content = fs.readFileSync(file, 'utf8');
+    for (const token of forbidden) {
+      assert.equal(content.includes(token), false, `生产源码禁止包含测试入口：${path.relative(srcRoot, file)} -> ${token}`);
+    }
+  }
+  assert.equal(fs.existsSync(path.join(__dirname, 'e2e-main.js')), true);
 });
 
 test('loadConfig / loadConfigFromText：缺失、非法 JSON、UTF-8 BOM、占位符与合法配置', () => {

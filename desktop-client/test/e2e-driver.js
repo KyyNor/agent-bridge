@@ -33,44 +33,66 @@ async function waitFor(label, timeoutMs, probe) {
   throw new Error(`等待超时：${label}${lastError ? `（${lastError.message}）` : ''}`);
 }
 
-function collectDescendantPids(rootPid) {
+function electronAppBundlePrefix() {
+  const exe = String(process.execPath || '');
+  const appMarker = exe.indexOf('.app/');
+  if (appMarker >= 0) return exe.slice(0, appMarker + 4);
+  return path.dirname(exe);
+}
+
+function collectMonitoredPids(rootPid) {
   let output = '';
   try {
-    output = execFileSync('ps', ['-ax', '-o', 'pid=,ppid='], { encoding: 'utf8' });
+    output = execFileSync('ps', ['-ax', '-o', 'pid=,ppid=,command='], { encoding: 'utf8' });
   } catch {
     return [rootPid];
   }
   const childrenByParent = new Map();
+  const commands = new Map();
   for (const line of output.split(/\r?\n/)) {
-    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
     if (!match) continue;
     const pid = Number(match[1]);
     const ppid = Number(match[2]);
+    commands.set(pid, match[3]);
     if (!childrenByParent.has(ppid)) childrenByParent.set(ppid, []);
     childrenByParent.get(ppid).push(pid);
   }
-  const result = [];
+  const result = new Set([rootPid]);
   const queue = [rootPid];
-  const seen = new Set();
   while (queue.length) {
     const pid = queue.shift();
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    result.push(pid);
-    for (const child of childrenByParent.get(pid) || []) queue.push(child);
+    for (const child of childrenByParent.get(pid) || []) {
+      if (!result.has(child)) {
+        result.add(child);
+        queue.push(child);
+      }
+    }
   }
-  return result;
+  const bundlePrefix = electronAppBundlePrefix();
+  for (const [pid, command] of commands.entries()) {
+    if (!command) continue;
+    if (/^(?:.*\/)?ps\s/.test(command)) continue;
+    if (command.includes(bundlePrefix)) result.add(pid);
+  }
+  return [...result];
 }
 
 function parseLsofFields(stdout) {
   const entries = [];
+  let pid = 0;
   let current = null;
   for (const rawLine of String(stdout || '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     if (line.startsWith('p')) {
-      current = { pid: Number(line.slice(1)) || 0, name: '' };
+      pid = Number(line.slice(1)) || 0;
+      current = null;
+    } else if (line.startsWith('f')) {
+      current = { pid, fd: line.slice(1), type: '', name: '' };
       entries.push(current);
+    } else if (line.startsWith('t') && current) {
+      current.type = line.slice(1);
     } else if (line.startsWith('n') && current) {
       current.name = line.slice(1);
     }
@@ -104,27 +126,6 @@ function runLsof(args) {
   };
 }
 
-function snapshotListeningSockets() {
-  const pids = collectDescendantPids(process.pid);
-  const result = runLsof(['-nP', '-a', '-p', pids.join(','), '-iTCP', '-sTCP:LISTEN', '-Fpn']);
-  return {
-    available: result.available,
-    error: result.error || '',
-    pids,
-    sockets: result.available ? parseLsofFields(result.stdout) : [],
-  };
-}
-
-function snapshotAllSockets() {
-  const pids = collectDescendantPids(process.pid);
-  const result = runLsof(['-nP', '-a', '-p', pids.join(','), '-i', '-Fpn']);
-  return {
-    available: result.available,
-    error: result.error || '',
-    entries: result.available ? parseLsofFields(result.stdout) : [],
-  };
-}
-
 function remoteTargetOfSocket(name) {
   const text = String(name || '');
   const idx = text.indexOf('->');
@@ -135,6 +136,80 @@ function remoteTargetOfSocket(name) {
   const idx2 = remote.lastIndexOf(':');
   if (idx2 < 0) return { host: remote, port: NaN };
   return { host: remote.slice(0, idx2), port: Number(remote.slice(idx2 + 1)) };
+}
+
+class SocketMonitor {
+  constructor(targetHost, targetPort) {
+    this.targetHost = String(targetHost || '').toLowerCase();
+    this.targetPort = Number(targetPort);
+    this.entries = new Map();
+    this.pids = new Set();
+    this.errors = [];
+    this.snapshots = 0;
+    this.timer = null;
+    this.started = false;
+  }
+
+  snapshot() {
+    const pids = collectMonitoredPids(process.pid);
+    for (const pid of pids) this.pids.add(pid);
+    const result = runLsof(['-nP', '-a', '-p', pids.join(','), '-i', '-Fpftn']);
+    this.snapshots += 1;
+    if (!result.available) {
+      this.errors.push(result.error || 'lsof 失败');
+      return;
+    }
+    for (const entry of parseLsofFields(result.stdout)) {
+      const key = `${entry.pid}:${entry.fd}:${entry.type}:${entry.name}`;
+      if (!this.entries.has(key)) this.entries.set(key, entry);
+    }
+  }
+
+  start(intervalMs = 150) {
+    if (this.started) return;
+    this.started = true;
+    this.snapshot();
+    this.timer = setInterval(() => this.snapshot(), intervalMs);
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    if (this.started) this.snapshot();
+    this.started = false;
+    return this.analyze();
+  }
+
+  analyze() {
+    const allEntries = [...this.entries.values()];
+    const boundSockets = [];
+    const connections = [];
+    for (const entry of allEntries) {
+      const remote = remoteTargetOfSocket(entry.name);
+      if (remote) {
+        connections.push({ ...entry, remote });
+      } else {
+        boundSockets.push(entry);
+      }
+    }
+    const nonTargetConnections = connections.filter(
+      (entry) =>
+        entry.remote.host.toLowerCase() !== this.targetHost ||
+        entry.remote.port !== this.targetPort,
+    );
+    return {
+      available: this.errors.length === 0,
+      errors: [...new Set(this.errors)],
+      snapshots: this.snapshots,
+      pidsMonitored: [...this.pids].sort((a, b) => a - b),
+      entriesCount: allEntries.length,
+      boundSockets,
+      connections,
+      nonTargetConnections,
+      listeningSocketsClean: this.errors.length === 0 && boundSockets.length === 0,
+      nonTargetConnectionsClean: this.errors.length === 0 && nonTargetConnections.length === 0,
+    };
+  }
 }
 
 async function run({ app, electron, controller }) {
@@ -168,6 +243,11 @@ async function run({ app, electron, controller }) {
     if (controller.config.origin !== origin) {
       throw new Error(`客户端配置 origin 与期望不一致：${controller.config.origin} != ${origin}`);
     }
+    const originUrl = new URL(origin);
+    const targetHost = originUrl.hostname;
+    const targetPort = Number(originUrl.port) || 80;
+    const socketMonitor = new SocketMonitor(targetHost, targetPort);
+    socketMonitor.start(150);
 
     // 1) 启动不自动打开 Agent Bridge 页面；剪贴板自动识别 / 顶栏手动粘贴兜底
     const scriptUa = await controller.shellWindow.webContents.executeJavaScript('navigator.userAgent');
@@ -453,28 +533,49 @@ async function run({ app, electron, controller }) {
     );
     report.checks.allowedFetch = allowedFetch;
 
-    // 记录主进程实际生效的内核级网络策略开关。
+    // 记录主进程实际生效的内核级网络策略开关与运行时自检结果。
     const commandLineSwitches = {
       hostResolverRules: app.commandLine.getSwitchValue('host-resolver-rules'),
-      webRtcIpHandling: app.commandLine.getSwitchValue('force-webrtc-ip-handling-policy'),
-      dnsOverHttpsMode: app.commandLine.getSwitchValue('dns-over-https-mode'),
-      disabledFeatures: app.commandLine.getSwitchValue('disable-features'),
-      disablePreconnect: app.commandLine.hasSwitch('disable-preconnect'),
-      dnsPrefetchDisabled: app.commandLine.hasSwitch('dns-prefetch-disable'),
       disableQuic: app.commandLine.hasSwitch('disable-quic'),
+      unsafeSecureOrigin: app.commandLine.getSwitchValue(
+        'unsafely-treat-insecure-origin-as-secure',
+      ),
     };
     report.checks.commandLineSwitches = commandLineSwitches;
     const expectedHost = new URL(origin).hostname;
     report.checks.commandLineSwitchesOk =
       commandLineSwitches.hostResolverRules.startsWith('MAP * ~NOTFOUND') &&
       commandLineSwitches.hostResolverRules.includes(`EXCLUDE ${expectedHost}`) &&
-      commandLineSwitches.webRtcIpHandling === 'disable_non_proxied_udp' &&
-      commandLineSwitches.dnsOverHttpsMode === 'off' &&
-      commandLineSwitches.disabledFeatures.includes('DnsOverHttps') &&
-      commandLineSwitches.disabledFeatures.includes('WebRtcHideLocalIpsWithMdns') &&
-      commandLineSwitches.disablePreconnect &&
-      commandLineSwitches.dnsPrefetchDisabled &&
-      commandLineSwitches.disableQuic;
+      commandLineSwitches.disableQuic === true &&
+      commandLineSwitches.unsafeSecureOrigin === origin;
+
+    const targetResolve = String(
+      await controller.workspaceSession.resolveProxy(`${origin}/`),
+    ).trim();
+    const otherHostPort = `${targetHost}:${targetPort + 1}`;
+    const otherPortResolve = String(
+      await controller.workspaceSession.resolveProxy(`http://${otherHostPort}/`),
+    ).trim();
+    const mockResolve = String(
+      await controller.workspaceSession.resolveProxy(mockUrl),
+    ).trim();
+    report.checks.proxyResolve = {
+      target: targetResolve,
+      otherPort: otherPortResolve,
+      mock: mockResolve,
+      ok:
+        targetResolve === 'DIRECT' &&
+        !otherPortResolve.includes('DIRECT') &&
+        otherPortResolve.includes('PROXY 0.0.0.0:0') &&
+        !mockResolve.includes('DIRECT') &&
+        mockResolve.includes('PROXY 0.0.0.0:0'),
+    };
+    report.checks.webRtcNativePolicy =
+      typeof opened.tab.view.webContents.getWebRTCIPHandlingPolicy === 'function'
+        ? opened.tab.view.webContents.getWebRTCIPHandlingPolicy()
+        : '';
+    report.checks.webRtcNativePolicyOk =
+      report.checks.webRtcNativePolicy === 'disable_non_proxied_udp';
 
     const blocksBefore = controller.getBlockCount();
     const observedDownloads = [];
@@ -576,6 +677,7 @@ async function run({ app, electron, controller }) {
         webkitPeerConnectionType: typeof window.webkitRTCPeerConnection,
         dataChannelType: typeof window.RTCDataChannel,
         mediaDevicesType: typeof navigator.mediaDevices,
+        guardMarker: window.__agentBridgeClientGuard,
         constructorBlocked: false,
       };
       try {
@@ -601,10 +703,67 @@ async function run({ app, electron, controller }) {
           peerConnectionType: typeof frame.contentWindow.RTCPeerConnection,
           dataChannelType: typeof frame.contentWindow.RTCDataChannel,
           mediaDevicesType: typeof frame.contentWindow.navigator.mediaDevices,
+          guardMarker: frame.contentWindow.__agentBridgeClientGuard,
         };
         frame.remove();
       } catch (e) {
         iframeWebRtc = { error: String(e && e.message || e) };
+      }
+
+      // data: 子帧内联脚本同步检查守卫是否先于页面脚本注入
+      let dataFrameGuard = { received: false };
+      try {
+        const frame = document.createElement('iframe');
+        frame.src =
+          'data:text/html,' +
+          encodeURIComponent(
+            '<script>parent.postMessage({ type: "data-frame-guard", guard: window.__agentBridgeClientGuard, rtc: typeof RTCPeerConnection }, "*");</script>',
+          );
+        const message = await new Promise((resolve) => {
+          const handler = (event) => {
+            if (event.data && event.data.type === 'data-frame-guard') {
+              window.removeEventListener('message', handler);
+              resolve(event.data);
+            }
+          };
+          window.addEventListener('message', handler);
+          document.body.appendChild(frame);
+          setTimeout(() => {
+            window.removeEventListener('message', handler);
+            resolve(null);
+          }, 1500);
+        });
+        dataFrameGuard = {
+          received: Boolean(message),
+          guard: message ? message.guard : null,
+          rtc: message ? message.rtc : null,
+        };
+        frame.remove();
+      } catch (e) {
+        dataFrameGuard = { received: false, error: String(e && e.message || e) };
+      }
+
+      // Blob Worker 是独立 CDP target：waitForDebuggerOnStart 下守卫必须先于 worker 脚本执行
+      let workerGuard = { received: false };
+      try {
+        const workerCode =
+          'postMessage({ type: "worker-guard", guard: globalThis.__agentBridgeClientGuard, rtc: typeof RTCPeerConnection });';
+        const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' }));
+        const worker = new Worker(blobUrl);
+        const message = await new Promise((resolve) => {
+          worker.onmessage = (event) => resolve(event.data || null);
+          worker.onerror = () => resolve(null);
+          setTimeout(() => resolve(null), 2000);
+        });
+        workerGuard = {
+          received: Boolean(message),
+          guard: message ? message.guard : null,
+          rtc: message ? message.rtc : null,
+        };
+        worker.terminate();
+        URL.revokeObjectURL(blobUrl);
+      } catch (e) {
+        workerGuard = { received: false, error: String(e && e.message || e) };
       }
 
       // 预取/预连接提示不应对非目标主机产生任何解析或连接
@@ -628,6 +787,8 @@ async function run({ app, electron, controller }) {
         downloadProbe,
         webRtc,
         iframeWebRtc,
+        dataFrameGuard,
+        workerGuard,
       };
     })()`);
     await sleep(400);
@@ -720,34 +881,25 @@ async function run({ app, electron, controller }) {
       attackResults.webRtc.webkitPeerConnectionType === 'undefined' &&
       attackResults.webRtc.dataChannelType === 'undefined' &&
       attackResults.webRtc.mediaDevicesType === 'undefined' &&
+      attackResults.webRtc.guardMarker === 1 &&
       attackResults.webRtc.constructorBlocked === true;
     report.checks.iframeWebRtcDisabled =
       attackResults.iframeWebRtc.peerConnectionType === 'undefined' &&
       attackResults.iframeWebRtc.dataChannelType === 'undefined' &&
-      attackResults.iframeWebRtc.mediaDevicesType === 'undefined';
+      attackResults.iframeWebRtc.mediaDevicesType === 'undefined' &&
+      attackResults.iframeWebRtc.guardMarker === 1;
+    report.checks.dataFrameGuardInjected =
+      attackResults.dataFrameGuard.received === true &&
+      attackResults.dataFrameGuard.guard === 1 &&
+      attackResults.dataFrameGuard.rtc === 'undefined';
+    report.checks.workerGuardInjected =
+      attackResults.workerGuard.received === true &&
+      attackResults.workerGuard.guard === 1 &&
+      attackResults.workerGuard.rtc === 'undefined';
 
     const targets = blockLog.map((entry) => entry.target || '');
     report.checks.blockLogHasDshfind = targets.some((target) => target.includes('dshfind.com'));
     report.checks.blockLogHasOtherPort = targets.some((target) => target.includes(mockTarget));
-
-    // 应用运行期间不得额外监听任何本地端口；所有互联网连接远端只能是目标 IP:端口。
-    const listening = snapshotListeningSockets();
-    const sockets = snapshotAllSockets();
-    const originUrl = new URL(origin);
-    const targetHost = originUrl.hostname;
-    const targetPort = Number(originUrl.port) || 80;
-    const nonTargetConnections = sockets.entries.filter((entry) => {
-      const remote = remoteTargetOfSocket(entry.name);
-      if (!remote) return false;
-      return remote.host !== targetHost || remote.port !== targetPort;
-    });
-    report.checks.listeningSockets = listening;
-    report.checks.socketsSnapshot = sockets;
-    report.checks.nonTargetConnections = nonTargetConnections;
-    report.checks.listeningSocketsClean =
-      listening.available === true && listening.sockets.length === 0;
-    report.checks.nonTargetConnectionsClean =
-      sockets.available === true && nonTargetConnections.length === 0;
 
     // 2.5) 同源 window.open 应在同一窗口新开顶部标签页（不拉起外部浏览器）
     const tabCountBeforeSameOriginOpen = controller.tabs.length;
@@ -757,8 +909,16 @@ async function run({ app, electron, controller }) {
     );
     report.checks.sameOriginWindowOpenCreatedTab =
       controller.tabs.length === tabCountBeforeSameOriginOpen + 1;
-    // 切回原工作台标签并关闭测试新建标签
+    // 新 target（同源新标签）同样必须先安装守卫再加载页面
     const extraTab = controller.tabs[controller.tabs.length - 1];
+    const newTargetGuard = await waitFor('同源新标签守卫生效', 5000, () => {
+      if (!extraTab || extraTab.id === opened.tab.id) return null;
+      if (!extraTab.webRtcGuardInstalled || !extraTab.guard || !extraTab.guard.isAttached()) return null;
+      return { guarded: true, id: extraTab.id };
+    });
+    report.checks.newTargetGuarded =
+      newTargetGuard.guarded === true && controller.tabs.some((tab) => tab.id === extraTab.id);
+    // 切回原工作台标签并关闭测试新建标签
     if (extraTab && extraTab.id !== opened.tab.id) controller.closeTab(extraTab.id);
 
     // 3) 壳层 UI：已拦截计数胶囊与展开弹层（WebContentsView 随之下移）
@@ -793,13 +953,36 @@ async function run({ app, electron, controller }) {
     report.checks.shellBlocksPanelOpened = shellCheck.blocksVisible && shellCheck.blocksText.includes('dshfind.com');
     report.checks.shellPanelMovedContentView = boundsWhilePanelOpen.y > boundsAfterPanelClose.y;
 
-    // 4) 仅代理锁探针（不叠加 webRequest）：验证 <-loopback>;allowedIp:port 与死胡同代理
+    // 3.5) debugger 被 detach 后必须 fail-closed 关闭标签，不能继续以无守卫页面运行
+    const detachTab = controller.createTab(`${origin}/health`, { activate: false });
+    await waitFor('detach 测试标签守卫生效', 5000, () =>
+      detachTab && detachTab.webRtcGuardInstalled ? true : null,
+    );
+    detachTab.view.webContents.debugger.detach();
+    const detachResult = await waitFor('detach 后标签 fail-closed 关闭', 5000, () => {
+      const closed =
+        detachTab.destroyed === true ||
+        !controller.tabs.some((tab) => tab.id === detachTab.id);
+      if (!closed) return null;
+      const guardEntry = controller
+        .getBlockLog()
+        .some(
+          (entry) =>
+            entry.layer === 'webrtc-guard' && String(entry.target || '').includes('detach'),
+        );
+      return { closed, guardEntry };
+    });
+    report.checks.detachFailClosed = detachResult.closed === true && detachResult.guardEntry === true;
+
+    // 4) 仅代理锁探针（不叠加 webRequest）：验证精确旁路 + 死胡同代理 0.0.0.0:0
     if (probeConfig && probeAllowedUrl && probeBlockedUrl) {
       const probeSession = electron.session.fromPartition(`e2e-proxy-probe-${Date.now()}`);
       await configureProxyLock(probeSession, probeConfig);
       const probe = {
         blocksBefore: controller.getBlockCount(),
         proxyRules: proxySettingsFor(probeConfig).proxyRules,
+        resolveProxyAllowed: String(await probeSession.resolveProxy(probeAllowedUrl)).trim(),
+        resolveProxyBlocked: String(await probeSession.resolveProxy(probeBlockedUrl)).trim(),
       };
       try {
         const allowedResponse = await probeSession.fetch(probeAllowedUrl);
@@ -814,14 +997,15 @@ async function run({ app, electron, controller }) {
         probe.blockedOk = blockedResponse.ok;
       } catch (error) {
         probe.blockedError = String(error && error.message || error);
-        probe.blockedRejected = true;
+        probe.blockedRejected = probe.blockedError.includes('ERR_PROXY_CONNECTION_FAILED');
       }
       await sleep(150);
       probe.blocksAfter = controller.getBlockCount();
-      // 探针分区只做死胡同代理验证，不应产生任何本地监听端口（本应用从未启动代理服务）。
-      probe.listeningSockets = snapshotListeningSockets();
       report.checks.proxyProbe = probe;
     }
+
+    const socketAnalysis = socketMonitor.stop();
+    report.checks.socketMonitor = socketAnalysis;
 
     report.ok = Boolean(
       (report.checks.osClipboardAvailable ? report.checks.clipboardCleared : true) &&
@@ -866,6 +1050,13 @@ async function run({ app, electron, controller }) {
       report.checks.downloadBlocked &&
       report.checks.webRtcDisabled &&
       report.checks.iframeWebRtcDisabled &&
+      report.checks.dataFrameGuardInjected &&
+      report.checks.workerGuardInjected &&
+      report.checks.newTargetGuarded &&
+      report.checks.detachFailClosed &&
+      report.checks.webRtcNativePolicyOk &&
+      report.checks.proxyResolve &&
+      report.checks.proxyResolve.ok === true &&
       blockedEvidence.dshfindFetch &&
       blockedEvidence.httpsExample &&
       blockedEvidence.otherPortFetch &&
@@ -874,17 +1065,20 @@ async function run({ app, electron, controller }) {
       blockedEvidence.navigation &&
       blockedEvidence.subframe &&
       blockedEvidence.download &&
-      report.checks.listeningSocketsClean &&
-      report.checks.nonTargetConnectionsClean,
+      socketAnalysis.available === true &&
+      socketAnalysis.listeningSocketsClean === true &&
+      socketAnalysis.nonTargetConnectionsClean === true,
     );
     if (report.checks.proxyProbe) {
       const probe = report.checks.proxyProbe;
       const probeOk =
         probe.proxyRules === DEAD_PROXY_URL &&
+        probe.resolveProxyAllowed === 'DIRECT' &&
+        probe.resolveProxyBlocked.includes('PROXY 0.0.0.0:0') &&
+        !probe.resolveProxyBlocked.includes('DIRECT') &&
         probe.allowedStatus === 200 &&
         probe.blockedRejected === true &&
-        probe.listeningSockets.available === true &&
-        probe.listeningSockets.sockets.length === 0;
+        probe.blockedStatus === undefined;
       report.checks.proxyProbe.ok = probeOk;
       report.ok = Boolean(report.ok && probeOk);
     }

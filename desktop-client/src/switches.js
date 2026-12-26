@@ -1,12 +1,21 @@
 'use strict';
 
 /**
- * L1 内核参数：必须在 app.whenReady() 之前调用 applySwitches。
+ * L1 内核参数（must run before app.whenReady()）。
  *
- * host-resolver-rules 在 Chromium 内部把除唯一目标 IP 外的所有主机名/字面量直接判死
- * （MAP * ~NOTFOUND），不触发系统 DNS；目标 IP 通过 EXCLUDE 放行且同样不查询 DNS。
- * 其余开关关闭后台联网、组件/扩展更新、DNS 预取、预连接、QUIC、DoH、OCSP/CRL 更新、
- * mDNS 候选与 WebRTC 非代理 UDP 等所有可能绕过单端口目标的旁路。
+ * 经核对 Electron 45.8.2（Chromium 156）Windows 发行 exe 二进制，仅保留以下实际
+ * 嵌入可执行文件并生效的开关；其它 Electron/Chromium 版本不存在或未编译的 Chrome
+ * 专属开关（disable-background-networking、disable-component-update、force-webrtc-ip-handling-policy、
+ * dns-over-https-mode、dns-prefetch-disable、disable-preconnect 等）一律移除，不再依赖它们：
+ *   - host-resolver-rules：Chromium HostResolver 在所有系统 DNS/DoH 之前直接判死非目标主机；
+ *   - disable-quic：同时关闭 QUIC 以减少旁路；
+ *   - unsafely-treat-insecure-origin-as-secure：工作台纯 HTTP 来源保持安全上下文。
+ *
+ * 其余防护改由可运行时校验的 Electron 原生策略承担，且任一校验失败即 fail-closed：
+ *   - session.setProxy 固定代理 + resolveProxy 自检（非目标永远不建立连接）；
+ *   - webRequest.onBeforeRequest 白名单；
+ *   - webContents.setWebRTCIPHandlingPolicy + CDP 注入脚本封堵 WebRTC；
+ *   - host-resolver-rules 运行时自检（localhost 解析必须返回 ERR_NAME_NOT_RESOLVED）。
  */
 
 const net = require('node:net');
@@ -24,64 +33,14 @@ function hostResolverRulesFor(config) {
   return `${HOST_RESOLVER_RULE_PREFIX}, EXCLUDE ${host}`;
 }
 
-const WEBRTC_IP_HANDLING = 'disable_non_proxied_udp';
-const DNS_OVER_HTTPS_MODE = 'off';
-
-// 关闭所有可能触发后台/旁路网络或 DNS 的 Chromium 特性。
-const DISABLED_FEATURES = [
-  // 媒体路由 / 投屏 / 自动填充上传
-  'MediaRouter',
-  'CastMediaRouteProvider',
-  'DialMediaRouteProvider',
-  'AutofillServerCommunication',
-  // 翻译、优化提示、内容建议、隐私沙盒与 SafeBrowsing
-  'Translate',
-  'OptimizationHints',
-  'InterestFeedContentSuggestions',
-  'PrivacySandboxSettings4',
-  'SafeBrowsing',
-  'SafeBrowsingEnhancedProtection',
-  // 安全 DNS / DoH / SVCB 查询：强制系统解析器并由 host-resolver-rules 拦截
-  'DnsOverHttps',
-  'AsyncDns',
-  'UseDnsHttpsSvcb',
-  'UseDnsHttpsSvcbAlpn',
-  'UseDnsHttpsSvcbHttp3',
-  // 预连接 / 预渲染 / 预取 / 导航预测
-  'NetworkPrediction',
-  'PreconnectToSearch',
-  'Prerender2',
-  'SpeculationRulesPrefetch',
-  'LoadingPredictorUseOptimizationGuide',
-  // 证书透明度/OCSP/CRL 与网络时间
-  'CertificateTransparencyComponentUpdater',
-  'NetworkTimeServiceQuerying',
-  // WebRTC 本地候选 mDNS 解析（避免 .local 查询）
-  'WebRtcHideLocalIpsWithMdns',
-].join(',');
-
-const DISABLE_BOOLEAN_SWITCHES = [
-  'disable-background-networking',
-  'disable-component-update',
-  'disable-component-extensions-with-background-pages',
-  'disable-domain-reliability',
-  'disable-sync',
-  'no-pings',
-  'disable-client-side-phishing-detection',
-  'disable-default-apps',
-  'disable-extensions',
-  'dns-prefetch-disable',
-  'disable-preconnect',
-  'disable-quic',
-];
+// Windows Electron 45.8.2 exe 中可检出的开关字符串常量（打包脚本会再次核对）。
+const VERIFIED_BOOLEAN_SWITCHES = ['disable-quic'];
+const VERIFIED_STRING_SWITCHES = ['host-resolver-rules'];
 
 function buildSwitches(config) {
   const switches = [
     ['host-resolver-rules', hostResolverRulesFor(config)],
-    ['force-webrtc-ip-handling-policy', WEBRTC_IP_HANDLING],
-    ['dns-over-https-mode', DNS_OVER_HTTPS_MODE],
-    ...DISABLE_BOOLEAN_SWITCHES.map((name) => [name, null]),
-    ['disable-features', DISABLED_FEATURES],
+    ...VERIFIED_BOOLEAN_SWITCHES.map((name) => [name, null]),
   ];
   if (config && config.origin) {
     switches.push(['unsafely-treat-insecure-origin-as-secure', config.origin]);
@@ -96,14 +55,32 @@ function applySwitches(app, config) {
   }
 }
 
+/** 运行时确认关键开关已写入当前进程；不满足即抛错，由入口 fail-closed 退出。 */
+function verifyRuntimeSwitches(app, config) {
+  const expectedRules = hostResolverRulesFor(config);
+  const rules = app.commandLine.getSwitchValue('host-resolver-rules');
+  if (rules !== expectedRules) {
+    throw new Error(`host-resolver-rules 未生效（期望 ${expectedRules}，实际 ${rules || '(空)'}）`);
+  }
+  for (const name of VERIFIED_STRING_SWITCHES) {
+    if (!app.commandLine.getSwitchValue(name)) {
+      throw new Error(`必要启动开关未生效：${name}`);
+    }
+  }
+  for (const name of VERIFIED_BOOLEAN_SWITCHES) {
+    if (!app.commandLine.hasSwitch(name)) {
+      throw new Error(`必要启动开关未生效：${name}`);
+    }
+  }
+}
+
 module.exports = {
   HOST_RESOLVER_RULE_PREFIX,
   HOST_RESOLVER_RULES: HOST_RESOLVER_RULE_PREFIX,
   hostResolverRulesFor,
-  WEBRTC_IP_HANDLING,
-  DNS_OVER_HTTPS_MODE,
-  DISABLED_FEATURES,
-  DISABLE_BOOLEAN_SWITCHES,
+  VERIFIED_BOOLEAN_SWITCHES,
+  VERIFIED_STRING_SWITCHES,
   buildSwitches,
   applySwitches,
+  verifyRuntimeSwitches,
 };

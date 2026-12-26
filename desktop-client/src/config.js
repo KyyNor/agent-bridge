@@ -55,29 +55,69 @@ function isUsableUnicastIPv4(host) {
   if (a === 0) return false; // 0.0.0.0/8 未指定/本网络
   if (a === 127) return true; // 回环（本地测试）
   if (a >= 224) return false; // 224/4 组播 + 240/4 保留 + 255.255.255.255 广播
-  if (a === 169 && b === 254) return false; // 链路本地保留段，不作为服务器目标
+  if (a === 100 && b >= 64 && b <= 127) return false; // 100.64.0.0/10 共享地址空间（非全局单播）
+  if (a === 169 && b === 254) return false; // 169.254.0.0/16 链路本地保留段
   if (a === 192 && b === 0 && c === 0) return false; // 192.0.0.0/24 IETF 协议保留
   if (a === 192 && b === 0 && c === 2) return false; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return false; // 192.88.99.0/24 已弃用 6to4 中继保留
   if (a === 198 && (b === 18 || b === 19)) return false; // 198.18.0.0/15 基准测试保留
   if (a === 198 && b === 51 && c === 100) return false; // 198.51.100.0/24 TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return false; // 203.0.113.0/24 TEST-NET-3
   return true;
 }
 
-/** 拒绝未指定、组播与 IPv4 映射/兼容等特殊 IPv6 字面量；要求规范小写压缩表示。 */
+function parseIPv6ToBytes(host) {
+  if (typeof host !== 'string' || !host) return null;
+  if (host.includes('%') || host.includes('.')) return null;
+  const halves = host.split('::');
+  if (halves.length > 2) return null;
+  const parseGroups = (text) => (text ? text.split(':') : []);
+  const left = parseGroups(halves[0]);
+  const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+  const all = [...left, ...right];
+  if (all.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null;
+  let groups;
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+    groups = left;
+  } else {
+    if (left.length + right.length >= 8) return null;
+    const zeros = new Array(8 - left.length - right.length).fill('0');
+    groups = [...left, ...zeros, ...right];
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i += 1) {
+    const value = parseInt(groups[i], 16);
+    bytes[i * 2] = value >> 8;
+    bytes[i * 2 + 1] = value & 0xff;
+  }
+  return bytes;
+}
+
+/**
+ * 严格按 CIDR 校验 IPv6：仅允许回环 ::1、ULA fc00::/7 与 2000::/3 全局单播，
+ * 并排除其中保留/文档/专用段（2001::/23、2001:db8::/32、2002::/16、3fff::/20）。
+ * 100::/64（丢弃专用）、::/128、::/96、IPv4 映射/兼容、组播、链路本地、站点本地等一律拒绝。
+ */
 function isUsableUnicastIPv6(host) {
   if (typeof host !== 'string' || !host) return false;
-  if (host.includes('%')) return false; // 禁止 zone id
+  if (host.includes('%')) return false;
   if (net.isIP(host) !== 6) return false;
   if (host !== host.toLowerCase()) return false;
-  if (host === '::') return false; // 未指定
-  if (host === '::1') return true; // 回环
-  if (host.startsWith('::')) return false; // IPv4 兼容/映射及其它保留前缀
-  if (host.startsWith('ff')) return false; // 组播 ff00::/8
-  if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
-    return false; // 链路本地 fe80::/10 需要 scope id，裸字面量不可用
-  }
-  if (host === '2001:db8' || host.startsWith('2001:db8:')) return false; // 2001:db8::/32 文档保留
+  const bytes = parseIPv6ToBytes(host);
+  if (!bytes) return false;
+  if (host === '::1') return true;
+  if (host === '::') return false;
+  if ((bytes[0] & 0xfe) === 0xfc) return true; // ULA fc00::/7
+  if ((bytes[0] & 0xe0) !== 0x20) return false; // 仅 2000::/3 为全球单播，其余保留/特殊
+  // 2001::/23 IETF 协议分配（Teredo、基准测试、ORCHID 等）
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && (bytes[2] & 0xfe) === 0) return false;
+  // 2001:db8::/32 文档保留
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return false;
+  // 2002::/16 6to4（已弃用过渡机制）
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return false;
+  // 3fff::/20 文档保留
+  if (bytes[0] === 0x3f && bytes[1] === 0xff && (bytes[2] & 0xf0) === 0) return false;
   return true;
 }
 
@@ -196,26 +236,11 @@ function validateServerUrl(raw) {
   return { origin: expectedOrigin, host, port, proxyBypassRule };
 }
 
-/** 显式测试模式：仅未打包开发运行且显式设置 AGENT_BRIDGE_CLIENT_TEST_MODE=1 时启用。 */
-function isTestMode(options = {}) {
-  const env = options.env || process.env;
-  const isPackaged = options.isPackaged === true;
-  return !isPackaged && String(env.AGENT_BRIDGE_CLIENT_TEST_MODE || '') === '1';
-}
-
 function resolveConfigPath(options = {}) {
-  const env = options.env || process.env;
   const isPackaged = options.isPackaged === true;
   const moduleDir = options.moduleDir || __dirname;
   const execPath = options.execPath || process.execPath;
-  const testMode = options.testMode === true || isTestMode({ env, isPackaged });
-  // 生产（已打包）与普通启动忽略环境变量覆盖，只读固定配置路径，避免任意本地文件注入。
-  if (testMode && !isPackaged) {
-    const override = env.AGENT_BRIDGE_CLIENT_CONFIG;
-    if (override && String(override).trim()) {
-      return path.resolve(String(override).trim());
-    }
-  }
+  // 生产/开发均只读固定路径，不接受任何环境变量覆盖，避免任意本地文件注入。
   if (isPackaged) {
     return path.join(path.dirname(execPath), CONFIG_FILENAME);
   }
@@ -299,10 +324,10 @@ module.exports = {
   isCanonicalIPv4,
   isUsableUnicastIPv4,
   isUsableUnicastIPv6,
+  parseIPv6ToBytes,
   unwrapHostname,
   formatHostForUrl,
   validateServerUrl,
-  isTestMode,
   resolveConfigPath,
   loadConfigFromText,
   loadConfig,

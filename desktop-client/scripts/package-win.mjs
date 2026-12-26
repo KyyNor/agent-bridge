@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { downloadArtifact } from '@electron/get';
 import extract from 'extract-zip';
 
+import { verifyProductionPackage } from './package-verify.mjs';
+
 const require = createRequire(import.meta.url);
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(desktopRoot, 'package.json'), 'utf8'));
@@ -28,7 +30,7 @@ const APP_DIR_NAME = 'AgentBridgeClient-win32-x64';
 const EXE_NAME = 'AgentBridgeClient.exe';
 
 function parseArgs(argv) {
-  const result = { serverUrl: null, fromServerToml: undefined, help: false };
+  const result = { serverUrl: null, fromServerToml: undefined, outputDir: null, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
@@ -50,6 +52,13 @@ function parseArgs(argv) {
       }
     } else if (arg.startsWith('--from-server-toml=')) {
       result.fromServerToml = arg.slice('--from-server-toml='.length);
+    } else if (arg === '--output-dir') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) throw new Error('--output-dir 需要一个目录参数');
+      result.outputDir = value;
+      i += 1;
+    } else if (arg.startsWith('--output-dir=')) {
+      result.outputDir = arg.slice('--output-dir='.length);
     } else {
       throw new Error(`未知参数：${arg}`);
     }
@@ -63,6 +72,7 @@ function printHelp() {
 选项：
   --server-url <http://IP:PORT>   指定打包进 config.json 的服务器地址
   --from-server-toml [路径]       从 server.toml 读取 host/port（默认 ../config/server.toml）
+  --output-dir <目录>             输出目录（默认 release；新包请用独立目录，避免覆盖旧包）
   --help                          显示帮助
 
 环境变量：
@@ -136,7 +146,9 @@ async function main() {
   const resolved = resolveServerUrl(cli, process.env);
   const electronVersion = String(pkg.devDependencies && pkg.devDependencies.electron || '').trim();
   if (!electronVersion) throw new Error('package.json 缺少 devDependencies.electron 版本');
-  const releaseRoot = path.join(desktopRoot, 'release');
+  const releaseRoot = cli.outputDir
+    ? path.resolve(process.cwd(), cli.outputDir)
+    : path.join(desktopRoot, 'release');
   const outputDir = path.join(releaseRoot, APP_DIR_NAME);
   console.log(`[pack:win] Electron ${electronVersion}（win32-x64）`);
   console.log(`[pack:win] serverUrl 来源：${resolved.source}`);
@@ -166,13 +178,39 @@ async function main() {
 
   const appDir = path.join(outputDir, 'resources', 'app');
   fs.mkdirSync(appDir, { recursive: true });
-  fs.copyFileSync(path.join(desktopRoot, 'package.json'), path.join(appDir, 'package.json'));
+  // 生产 package.json 仅保留运行所需字段，不携带 scripts/devDependencies 中的测试入口。
+  const productionPackage = {
+    name: pkg.name,
+    version: pkg.version,
+    private: true,
+    description: pkg.description,
+    main: pkg.main,
+    author: pkg.author,
+    license: pkg.license,
+    engines: pkg.engines,
+  };
+  fs.writeFileSync(
+    path.join(appDir, 'package.json'),
+    `${JSON.stringify(productionPackage, null, 2)}\n`,
+    'utf8',
+  );
   fs.cpSync(path.join(desktopRoot, 'src'), path.join(appDir, 'src'), { recursive: true });
 
   const configResult = writePortableConfig(outputDir, resolved.serverUrl);
   const readmeResult = writePortableReadme(outputDir);
+
+  const verification = verifyProductionPackage(outputDir, {
+    exeName: EXE_NAME,
+    sourceSrcDir: path.join(desktopRoot, 'src'),
+  });
+  if (!verification.ok) {
+    throw new Error(
+      `生产包内容校验失败：\n${verification.errors.map((item) => `  - ${item}`).join('\n')}`,
+    );
+  }
   const totalBytes = directorySize(outputDir);
 
+  console.log('[pack:win] 生产包内容校验通过（源码一致、无测试入口、关键开关字符串存在）');
   console.log('[pack:win] 完成');
   console.log(`  输出目录：${outputDir}`);
   console.log(`  可执行文件：${newExe}`);
