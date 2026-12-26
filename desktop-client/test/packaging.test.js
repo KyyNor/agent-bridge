@@ -192,8 +192,18 @@ test('verifyProductionPackage：校验源码一致、无测试入口且 exe 含�
     const appDir = path.join(outputDir, 'resources', 'app');
     const srcDir = path.join(appDir, 'src');
     const sourceDir = path.join(tmp, 'source-src');
-    fs.mkdirSync(srcDir, { recursive: true });
-    fs.mkdirSync(sourceDir, { recursive: true });
+    fs.mkdirSync(path.join(srcDir, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(sourceDir, 'assets'), { recursive: true });
+    for (const iconName of ['icon-light.png', 'icon-dark.png']) {
+      fs.copyFileSync(
+        path.join(__dirname, '..', 'src', 'assets', iconName),
+        path.join(srcDir, 'assets', iconName),
+      );
+      fs.copyFileSync(
+        path.join(__dirname, '..', 'src', 'assets', iconName),
+        path.join(sourceDir, 'assets', iconName),
+      );
+    }
     const mainText = "'use strict';\nconsole.log('production main');\n";
     fs.writeFileSync(path.join(srcDir, 'main.js'), mainText, 'utf8');
     fs.writeFileSync(path.join(sourceDir, 'main.js'), mainText, 'utf8');
@@ -268,6 +278,20 @@ test('verifyProductionPackage：校验源码一致、无测试入口且 exe 含�
     });
     assert.equal(badExe.ok, false);
     assert.ok(badExe.errors.some((line) => line.includes('host-resolver-rules')));
+
+    // 缺少图标资源 -> 失败
+    fs.writeFileSync(
+      path.join(outputDir, 'AgentBridgeClient.exe'),
+      'binary host-resolver-rules disable-quic unsafely-treat-insecure-origin-as-secure',
+    );
+    fs.rmSync(path.join(srcDir, 'assets', 'icon-dark.png'));
+    fs.rmSync(path.join(sourceDir, 'assets', 'icon-dark.png'));
+    const badIcon = verifyProductionPackage(outputDir, {
+      exeName: 'AgentBridgeClient.exe',
+      sourceSrcDir: sourceDir,
+    });
+    assert.equal(badIcon.ok, false);
+    assert.ok(badIcon.errors.some((line) => line.includes('icon-dark.png')));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

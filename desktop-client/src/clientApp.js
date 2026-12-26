@@ -22,6 +22,11 @@ const {
 const { createClipboardWatcher } = require('./clipboardWatch');
 const { createTabManager } = require('./tabManager');
 
+const ASSETS_DIR = path.join(__dirname, 'assets');
+const APP_ICON_PATHS = {
+  light: path.join(ASSETS_DIR, 'icon-light.png'),
+  dark: path.join(ASSETS_DIR, 'icon-dark.png'),
+};
 const SHELL_PARTITION = 'agent-bridge-shell';
 const WORKSPACE_PARTITION = 'persist:agent-bridge-workspace';
 const TOP_BAR_HEIGHT = 40;
@@ -29,6 +34,28 @@ const BLOCK_LOG_LIMIT = 500;
 // 剪贴板轮询间隔：不依赖窗口 focus 事件（WebContentsView 获得焦点或同一窗口内复制时
 // focus 不会再次触发），同时覆盖从其它应用复制后切回本窗口、以及在客户端内复制两种路径。
 const CLIPBOARD_POLL_INTERVAL_MS = 500;
+function iconPathForTheme(theme) {
+  return theme === 'dark' ? APP_ICON_PATHS.dark : APP_ICON_PATHS.light;
+}
+
+function applyThemeIcon(options = {}) {
+  const { theme, app, shellWindow, platform = process.platform } = options;
+  const iconPath = iconPathForTheme(theme);
+  if (platform === 'darwin') {
+    if (app && app.dock && typeof app.dock.setIcon === 'function') {
+      app.dock.setIcon(iconPath);
+    }
+    return iconPath;
+  }
+  if (shellWindow && typeof shellWindow.isDestroyed === 'function' && shellWindow.isDestroyed()) {
+    return iconPath;
+  }
+  if (shellWindow && typeof shellWindow.setIcon === 'function') {
+    shellWindow.setIcon(iconPath);
+  }
+  return iconPath;
+}
+
 const ALLOWED_CLIPBOARD_PERMISSIONS = new Set([
   'clipboard-read',
   'clipboard-sanitized-write',
@@ -128,6 +155,7 @@ async function startClient(electron, loaded, options = {}) {
   let workspaceSession = null;
   let userAgent = '';
   let tabManager = null;
+  let currentTheme = 'light';
 
   configureApplicationMenu(Menu);
 
@@ -399,7 +427,9 @@ async function startClient(electron, loaded, options = {}) {
           return await openAgentTab(data.agent);
         case 'set-theme': {
           const theme = data.theme === 'dark' ? 'dark' : 'light';
+          currentTheme = theme;
           if (nativeTheme) nativeTheme.themeSource = theme;
+          applyThemeIcon({ theme, app, shellWindow, platform: process.platform });
           return { ok: true, theme };
         }
         case 'close-tab':
@@ -496,6 +526,7 @@ async function startClient(electron, loaded, options = {}) {
     autoHideMenuBar: true,
     show: false,
     title: '智能中枢 Agent 客户端',
+    icon: iconPathForTheme(currentTheme),
     webPreferences: {
       partition: SHELL_PARTITION,
       preload: path.join(shellDir, 'preload.js'),
@@ -507,6 +538,7 @@ async function startClient(electron, loaded, options = {}) {
     },
   });
   shellSession = shellWindow.webContents.session;
+  applyThemeIcon({ theme: currentTheme, app, shellWindow, platform: process.platform });
 
   // 壳层 Session：仅允许加载本地壳层文件，禁止任何网络访问。
   await configureSessionNetworkLock({
@@ -642,6 +674,8 @@ async function startClient(electron, loaded, options = {}) {
     getBlockLog: () => blockLog.slice(),
     getBlockCount: () => blockCount,
     getState: buildState,
+    getCurrentTheme: () => currentTheme,
+    getThemeIconPath: () => iconPathForTheme(currentTheme),
     checkClipboard: () => (watcher ? watcher.check() : Promise.resolve(null)),
     submitManual: (text) =>
       watcher
@@ -661,4 +695,12 @@ async function startClient(electron, loaded, options = {}) {
   };
 }
 
-module.exports = { startClient, TOP_BAR_HEIGHT, SHELL_PARTITION, WORKSPACE_PARTITION };
+module.exports = {
+  startClient,
+  TOP_BAR_HEIGHT,
+  SHELL_PARTITION,
+  WORKSPACE_PARTITION,
+  APP_ICON_PATHS,
+  iconPathForTheme,
+  applyThemeIcon,
+};

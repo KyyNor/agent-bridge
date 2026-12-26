@@ -266,6 +266,7 @@ async function run({ app, electron, controller }) {
       `document.documentElement.getAttribute('data-theme')`,
     );
     const nativeThemeDefault = electron.nativeTheme ? electron.nativeTheme.themeSource : '';
+    const initialIconPath = controller.getThemeIconPath ? controller.getThemeIconPath() : '';
     const themeDark = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
       document.getElementById('btn-theme').click();
       await new Promise((r) => setTimeout(r, 30));
@@ -273,6 +274,7 @@ async function run({ app, electron, controller }) {
     })()`);
     await sleep(90);
     const nativeThemeDark = electron.nativeTheme ? electron.nativeTheme.themeSource : '';
+    const darkIconPath = controller.getThemeIconPath ? controller.getThemeIconPath() : '';
     const themeLight = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
       document.getElementById('btn-theme').click();
       await new Promise((r) => setTimeout(r, 30));
@@ -283,6 +285,7 @@ async function run({ app, electron, controller }) {
     })()`);
     await sleep(90);
     const nativeThemeLight = electron.nativeTheme ? electron.nativeTheme.themeSource : '';
+    const lightIconPath = controller.getThemeIconPath ? controller.getThemeIconPath() : '';
     report.checks.themeDefaultLight =
       themeDefault === 'light' && nativeThemeDefault === 'light';
     report.checks.themeToggleWorks =
@@ -291,6 +294,20 @@ async function run({ app, electron, controller }) {
       themeLight.stored === 'light' &&
       nativeThemeDark === 'dark' &&
       nativeThemeLight === 'light';
+    report.checks.themeIcons = {
+      initial: initialIconPath,
+      dark: darkIconPath,
+      light: lightIconPath,
+      currentTheme: controller.getCurrentTheme ? controller.getCurrentTheme() : '',
+    };
+    report.checks.themeIconSwitches =
+      path.basename(initialIconPath) === 'icon-light.png' &&
+      fs.existsSync(initialIconPath) &&
+      path.basename(darkIconPath) === 'icon-dark.png' &&
+      fs.existsSync(darkIconPath) &&
+      path.basename(lightIconPath) === 'icon-light.png' &&
+      fs.existsSync(lightIconPath) &&
+      report.checks.themeIcons.currentTheme === 'light';
 
     // 先验证顶栏「粘贴直达」对非法链接的提示，并验证再次点击可收起面板
     const manualInvalidCheck = await controller.shellWindow.webContents.executeJavaScript(`(async () => {
@@ -1012,6 +1029,7 @@ async function run({ app, electron, controller }) {
       report.checks.startsWithoutServerTabs &&
       report.checks.themeDefaultLight &&
       report.checks.themeToggleWorks &&
+      report.checks.themeIconSwitches &&
       report.checks.pasteButtonTogglesPanel &&
       report.checks.headerMergedIntoTopbar &&
       report.checks.plusOpensAgentMenu &&

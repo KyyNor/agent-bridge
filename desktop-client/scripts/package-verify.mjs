@@ -13,6 +13,7 @@ const REQUIRED_EXE_STRINGS = [
   'disable-quic',
   'unsafely-treat-insecure-origin-as-secure',
 ];
+const REQUIRED_ASSET_FILES = ['icon-light.png', 'icon-dark.png'];
 const PRODUCTION_SRC_FORBIDDEN_PATTERNS = [
   'AGENT_BRIDGE_CLIENT_E2E_SCRIPT',
   'AGENT_BRIDGE_CLIENT_E2E_OUTPUT',
@@ -78,6 +79,23 @@ export function verifyProductionPackage(outputDir, options = {}) {
       for (const pattern of PRODUCTION_SRC_FORBIDDEN_PATTERNS) {
         if (text.includes(pattern)) errors.push(`生产源码 ${rel} 包含禁止的测试环境变量/入口：${pattern}`);
       }
+    }
+  }
+
+  const packagedAssets = path.join(packagedSrc, 'assets');
+  for (const assetName of REQUIRED_ASSET_FILES) {
+    const assetPath = path.join(packagedAssets, assetName);
+    if (!fs.existsSync(assetPath)) {
+      errors.push(`生产包缺少应用图标资源：src/assets/${assetName}`);
+      continue;
+    }
+    const header = fs.readFileSync(assetPath).subarray(0, 26);
+    const signature = header.subarray(0, 8).toString('hex');
+    const width = header.length >= 24 ? header.readUInt32BE(16) : 0;
+    const height = header.length >= 24 ? header.readUInt32BE(20) : 0;
+    const colorType = header.length >= 26 ? header[25] : -1;
+    if (signature !== '89504e470d0a1a0a' || width !== 512 || height !== 512 || colorType !== 6) {
+      errors.push(`应用图标资源无效（需 512x512 RGBA PNG）：src/assets/${assetName}`);
     }
   }
 

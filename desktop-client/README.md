@@ -17,6 +17,7 @@ desktop-client/
 │   ├── tabManager.js        # WebContentsView 多标签页生命周期、主/子帧导航守卫、WebRTC 封堵与持久化
 │   ├── clientApp.js         # 顶栏壳层窗口、菜单清理、权限/下载链锁与 IPC
 │   ├── packaging.js         # server.toml 读取与绿色版 config.json / 使用说明.txt 生成
+│   ├── assets/              # 主题应用图标（sol-06 三向折片 light/dark PNG，512/256 RGBA）
 │   └── shell/               # 40px 深色极简顶栏壳层（独立本地无网 Session）
 ├── scripts/
 │   ├── package-win.mjs      # macOS/Linux/Windows 通用：交叉装配 Windows x64 绿色版
@@ -89,7 +90,7 @@ npm start          # 启动隔离客户端
 - 仅恢复上次保存的 `/agent-bridge/workspace/live` 工作台标签页（退出时不覆盖 tabs.json），不恢复 Agent Bridge 后台页面；恢复前校验 SSO Cookie，失效时清空保存的标签并在顶栏提示「登录已失效，请重新复制隔离客户端链接」。
 - 「粘贴直达」按钮/快捷键可再次点击收起面板；面板展开时按钮高亮并带 `aria-expanded`。
 - 顶栏默认亮色模式，右侧月亮/太阳小按钮切换白天/黑夜模式（保存在 localStorage）；页面底色与 Electron 窗口初始背景同步为浅色。
-  切换同时写入 Electron `nativeTheme.themeSource`，工作台页面选「外观：跟随系统」时会跟随切换（页面自身显式选浅色/深色时以页面设置为准）。
+  切换同时写入 Electron `nativeTheme.themeSource`，并切换应用图标（亮色 `src/assets/icon-light.png` / 暗色 `src/assets/icon-dark.png`：Windows/Linux 用 `shellWindow.setIcon`，macOS 用 `app.dock.setIcon`），工作台页面选「外观：跟随系统」时会跟随切换（页面自身显式选浅色/深色时以页面设置为准）。
 - Web 工作台页自带的白色顶栏在隔离客户端内隐藏并合并进标签栏：标签标题同步为「DSH/Pi/DSH Bots 工作台」等，刷新与关闭改用顶栏刷新按钮和标签关闭按钮；原页内顶栏的能力平面提示（`未注入能力平面` / `能力平面：xxx`）以紧凑徽标显示在顶栏右侧；远程浏览器内仍保留页内顶栏。
 - 顶栏状态区只显示「已拦截 N」小胶囊；点击打开面板显示当前放行的 IP:端口（`http://host:port`）与最近 20 条拦截记录（含目标 IP:端口）。
 - 顶栏右侧控件（能力平面徽标、粘贴直达、主题切换、已拦截计数）统一为同高同圆角样式；窗口标题为「智能中枢 Agent 客户端」。
