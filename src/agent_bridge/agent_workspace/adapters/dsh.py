@@ -107,6 +107,7 @@ class DshWorkspaceAdapter:
         mcp_url: str,
         memory=None,
         paths=None,
+        workspace_merge=None,
     ) -> None:
         self._configs = configs
         self._launcher = launcher
@@ -114,12 +115,17 @@ class DshWorkspaceAdapter:
         self.mcp_url = mcp_url
         self._memory = memory
         self._paths = paths
+        self._workspace_merge = workspace_merge
 
     def supports_scope(self, scope: str) -> bool:
         return True
 
     def config_dir(self, identity: LinuxIdentity, runtime_owner: str) -> Path:
         """``<linux home>/.config/dsh/<business-user>/``（共享时 owner 即 Linux 用户）。"""
+        if self._workspace_merge is not None:
+            migrated = self._workspace_merge.profile_override(identity, runtime_owner)
+            if migrated is not None:
+                return migrated
         return ensure_user_config_dir(
             identity, ".config", "dsh", owner_name=runtime_owner
         )
@@ -154,13 +160,21 @@ class DshWorkspaceAdapter:
         dsh_binary = dsh_binary_from_command(str(runtime_config.get("web_command") or ""))
         # 插件必须先于 web 进程安装完毕：运行中的 DSH 不会热加载 profile 变更，
         # 后装插件只会在下次重启后出现（首访竞态）。
-        self._install_plugins(
+        merge = self._workspace_merge
+        unified = merge is not None and merge.use_union(identity, runtime_owner, scope)
+        specs = self.plugin_specs()
+        if unified:
+            specs = list(dict.fromkeys(specs + plugins.read_bot_plugin_list()))
+        failures = self._install_plugins(
             runtime_owner,
             identity=identity,
             config_dir=config_dir,
             dsh_binary=dsh_binary,
-            specs=self.plugin_specs(),
+            specs=specs,
         )
+        if unified and failures:
+            raise ValidationError("DSH 插件并集未安装成功，请检查 npm 源后重试")
+        relocation_overlay = merge.prepare_projection(config_dir, identity) if unified else None
         # 模型覆盖必须在插件安装之后读取生效配置：首装会初始化 web profile。
         model_overlay_path = self._write_model_overlay(
             config_dir,
@@ -185,7 +199,7 @@ class DshWorkspaceAdapter:
             str(runtime_config.get("web_command") or ""),
             port,
             patch_paths=[
-                path for path in (model_overlay_path, overlay_path, memory_overlay) if path is not None
+                path for path in (model_overlay_path, overlay_path, memory_overlay, relocation_overlay) if path is not None
             ],
         )
         return WorkspaceLaunchPlan(

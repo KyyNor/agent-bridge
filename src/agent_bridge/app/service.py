@@ -397,8 +397,11 @@ class AgentBridgeService:
             keyword_extractor=OpenAIChatProbeKeywordExtractor(store=store, history=retrieval_probe_history),
         )
         from agent_bridge.dsh.service import DshRuntimeService
+        from agent_bridge.dsh.workspace_merge import DshWorkspaceMerge, PersonalDshRuntime
 
+        self.dsh_workspace_merge = DshWorkspaceMerge(paths, self.access, self.dsh_configs)
         self.dsh = DshRuntimeService(
+            workspace_merge=self.dsh_workspace_merge,
             memory=self.memory.native,
             paths=paths,
             configs=self.dsh_configs,
@@ -424,6 +427,11 @@ class AgentBridgeService:
             access=self.access,
             admins=admins,
         )
+        self.dsh_workspace_merge.attach(self.dsh, self.dshbot)
+        self._workspace_web_aliases = {
+            runtime.adapter.slug: PersonalDshRuntime(self.dsh_workspace_merge, runtime.adapter.slug, runtime)
+            for runtime in (self.dsh, self.dshbot)
+        }
         from agent_bridge.agent_workspace.orca_service import OrcaRuntimeService
 
         self.orca = OrcaRuntimeService(
@@ -2229,7 +2237,14 @@ class AgentBridgeService:
                 display = self.workspace_agents[slug].adapter.display_name
                 raise ValidationError(f"{display} 暂不支持网页终端")
             raise NotFound(f"未知的工作台 Agent：{agent}")
+        if mode == "web":
+            return self._workspace_web_aliases.get(slug, runtime)
         return runtime
+
+    def workspace_runtime_for_user(self, agent: str, user: str, *, mode: str, scope: str) -> Any:
+        if mode == "terminal" and agent == "dshbot":
+            agent = self.dsh_workspace_merge.resolve(agent, user, scope).adapter.slug
+        return self.workspace_runtime(agent, mode=mode)
 
     def require_workspace_capability(self, token: str, *, profile_key: str | None = None) -> Any:
         """校验工作台 capability（DSH 与 Pi 各自签发，未命中即拒绝）。"""

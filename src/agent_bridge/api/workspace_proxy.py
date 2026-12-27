@@ -545,6 +545,26 @@ class AgentWorkspaceProxyMiddleware:
             await _send_client_required_html(send)
             return
 
+        merge = getattr(self.service, "dsh_workspace_merge", None)
+        if merge is not None and agent == WORKSPACE_AGENT_DSHBOT and workspace_scope == WORKSPACE_SCOPE_PERSONAL:
+            user_id = self._current_user_id(scope)
+            if user_id and merge.resolve(agent, user_id, workspace_scope).adapter.slug == WORKSPACE_AGENT_DSH:
+                if scope["type"] == "websocket":
+                    if (await receive()).get("type") == "websocket.connect":
+                        await send({"type": "websocket.close", "code": 1008})
+                    return
+                if scope["type"] == "http" and route is not None:
+                    from starlette.responses import RedirectResponse
+
+                    query = scope.get("query_string", b"").decode("latin-1")
+                    target_path = _scope_prefix(workspace_scope, WORKSPACE_AGENT_DSH) + upstream_path
+                    await RedirectResponse(target_path + ("?" + query if query else ""), status_code=307)(
+                        scope, receive, send,
+                    )
+                    return
+                agent = WORKSPACE_AGENT_DSH
+                prefix = _scope_prefix(workspace_scope, agent)
+
         # 由 adapter 声明必须硬拦的上游资源（例如以 scope "/" 注册、会接管
         # 整个源站的 service worker）。代理只执行拦截，不含后端知识。
         adapter = self._adapter_for(agent)

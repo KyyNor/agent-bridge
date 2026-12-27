@@ -183,6 +183,7 @@ def create_browser_routes(service, identity_resolver: RequestIdentityResolver) -
             profile_key=payload.profile_key,
             scope=scope,
         )
+        agent = normalize_workspace_agent(authorized.get("agent") or agent)
         target_path = str(authorized.get("workspace_url") or "")
         session = browser.ensure_session(
             current_identity.user_id,

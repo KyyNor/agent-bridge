@@ -174,8 +174,7 @@ SSO Cookie，再 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`ne
 可用。后端总开关仍为 `agent_bridge/agent_workspace/web_mode.py` 的
 `WEB_WORKSPACE_ENABLED`（默认 `True`，显式设为 `False` 可一键全局关闭）；前端对应
 `WEB_WORKSPACE_ENABLED` 在 `frontend/capabilities/src/lib/workspaceBrowser.ts`。
-DSH Bots 与 Orca 不提供网页终端，只能使用远程浏览器或隔离客户端 Web 工作台
-（不可用时按钮禁用并说明原因）。
+独立的旧 DSH Bots 与 Orca 只提供 Web 工作台。统一的个人 DSH Bots 入口可使用 DSH 的网页终端。
 
 ### 专用隔离客户端（`desktop-client/`）
 
@@ -753,18 +752,21 @@ EEXIST 诊断及手工清理 `node_modules`、`pnpm-lock.yaml`、`.plugin-manage
 
 ### DSH Bots
 
-「DSH Bots」入口与 DSH、Pi 并列，使用 `@kadaliao/dsh-bots@0.26.1` 作为 DSH Web
-的 Bot 功能层（创建 bot、bot 对话、看板、记忆等）。它复用 DSH 的全部基础设施
-（启动命令、模型 `--patch`、能力平面 `--patch`、首访 token 鉴权与进程回收），
-但使用独立 DSH_HOME（`<linux home>/.config/dshbot/<runtime-owner>/`，个人/小组
-共享语义与 DSH 一致）、独立状态目录 `dshbot-runtimes`、端口段 `48800-48849` 和
-进程标记 `AGENT_BRIDGE_DSHBOT_RUNTIME`，停止/回收与普通 DSH 工作台互不影响。
-Bots 作为 DSH `web` profile 插件安装（依赖 web profile 的 `sessionController`），
-安装前同样在 web 进程启动前以目标 Linux 用户执行；其插件集为通用 Web 插件名单
-（排除 `@vectorize-io/hindsight-coding-agents`）+ `src/agent_bridge/dsh/dshbot-plugins.txt`。
-按 #55 约定，dshbot 暂不安装 Hindsight 原生记忆插件；平台记忆工具仍可经所选
-Profile 的 MCP 能力平面使用。Bots 的团队、会话与看板数据落在其独立 DSH_HOME 下。
-dshbot 仅提供 Web 工作台（需在专用隔离客户端中打开，或经远程浏览器使用），不注册网页终端。
+「DSH」与「DSH Bots」保留为两个入口，个人 Web 工作台统一运行
+DSH Web、通用插件和 `@kadaliao/dsh-bots@0.26.1`。从未使用过旧 DSH Bots
+的用户直接进入统一工作台。已有旧个人 profile 的用户可以在 Agent 工作台
+点击「合并 DSH 和 DSH Bots」并确认。确认后会停止两个个人实例，合并其数据副本，
+检查新工作台就绪，再持久化该用户的切换状态。两个入口之后路由到同一实例。
+个人网页终端仍使用原 DSH 终端服务。
+
+合并后的个人 Web 数据位于 `~/.config/agent-bridge/dsh-merged/<business-user>/` 下；
+原来的 `~/.config/dsh/<business-user>/` 和
+`~/.config/dshbot/<business-user>/` 保留作为回滚数据。遇到同键异内容、无法合并
+的自定义配置、运行中仍有写入或安装失败时，界面报错，原路由继续可用。旧渠道消息
+缺少可定位的附件记录时保留其文字。平台会重建可定位的历史附件说明。
+
+小组共享仍分别运行 DSH 和 DSH Bots，个人确认不会改小组共享数据。若业务用户名
+和 Linux 用户名相同，个人与共享路径相同，平台提示该用户不能单独合并。
 
 ### Orca
 

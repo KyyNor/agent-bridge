@@ -404,3 +404,15 @@ def test_web_workspace_mode_requires_isolated_client_ua(client, monkeypatch) -> 
         json={"profile_key": None, "scope": "personal"},
     )
     assert terminal.status_code == 200, terminal.text
+
+
+def test_dsh_merge_requires_explicit_confirmation(client) -> None:
+    url = "/api/v1/agent-workspace/dsh-merge"
+    assert client.get(url).status_code == 401
+    headers = {"X-Agent-Bridge-User": "user1"}
+    assert client.get(url, headers=headers).json() == {"state": "unavailable"}
+    assert client.post(url, json={}, headers=headers).status_code == 422
+    assert client.post(url, json={"confirm": False}, headers=headers).status_code == 422
+    assert client.post(
+        url, json={"confirm": True}, headers={**headers, "Origin": "https://other.example"},
+    ).status_code == 403

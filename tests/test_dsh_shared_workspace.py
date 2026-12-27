@@ -715,8 +715,9 @@ def test_plugin_fingerprint_state_isolated_per_dsh_home(
     # 各自独立的状态文件，内容互不影响
     personal_payload = json.loads(personal_state.read_text(encoding="utf-8"))
     shared_payload = json.loads(shared_state.read_text(encoding="utf-8"))
-    assert personal_payload["fingerprint"] == shared_payload["fingerprint"]
-    assert personal_payload["plugins"] == ["dsh-context"]
+    assert personal_payload["fingerprint"] != shared_payload["fingerprint"]
+    assert personal_payload["plugins"] == ["dsh-context", *plugins.read_bot_plugin_list()]
+    assert shared_payload["plugins"] == ["dsh-context"]
 
     # 删除个人状态：只有个人 DSH_HOME 触发重新校验，共享不受影响
     personal_state.unlink()

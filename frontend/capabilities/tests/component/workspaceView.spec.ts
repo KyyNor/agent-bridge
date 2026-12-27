@@ -99,6 +99,7 @@ describe('WorkspaceView 组件渲染', () => {
       value: { supports: () => true },
     })
     vi.spyOn(api, 'listWorkspaceAgents').mockResolvedValue(defaultAgents())
+    vi.spyOn(api, 'getDshMergeStatus').mockResolvedValue({ state: 'unified' })
     vi.spyOn(api, 'listProfiles').mockResolvedValue([])
     vi.spyOn(api, 'getBrowserPreferences').mockResolvedValue({
       resolution: '1600x900',
