@@ -1721,6 +1721,7 @@ def test_plugin_fingerprint_hit_skips_all_install_commands(
     list_path = tmp_path / "dsh-plugins.txt"
     list_path.write_text("dsh-context\ndeepseek-idesign\n", encoding="utf-8")
     monkeypatch.setattr(plugins, "plugin_list_path", lambda: list_path)
+    monkeypatch.setattr(plugins, "read_bot_plugin_list", lambda: [])
     launcher = install_fake_launcher(service, home, passwd_lookup)
     patch_lifecycle(service, monkeypatch, launcher=launcher)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"
@@ -1755,6 +1756,7 @@ def test_plugin_fingerprint_change_triggers_reinstall(
     list_path = tmp_path / "dsh-plugins.txt"
     list_path.write_text("dsh-context\n", encoding="utf-8")
     monkeypatch.setattr(plugins, "plugin_list_path", lambda: list_path)
+    monkeypatch.setattr(plugins, "read_bot_plugin_list", lambda: [])
     launcher = install_fake_launcher(service, home, passwd_lookup)
     patch_lifecycle(service, monkeypatch, launcher=launcher)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"
@@ -1775,12 +1777,14 @@ def test_plugin_fingerprint_change_triggers_reinstall(
 def test_plugin_failure_does_not_write_success_fingerprint_and_retries(
     service, home, passwd_lookup, monkeypatch, tmp_path
 ) -> None:
+    from agent_bridge.core.domain import ValidationError
     from agent_bridge.dsh import plugins
 
     configure_runtime(service)
     list_path = tmp_path / "dsh-plugins.txt"
     list_path.write_text("dsh-context\ndsh-broken\n", encoding="utf-8")
     monkeypatch.setattr(plugins, "plugin_list_path", lambda: list_path)
+    monkeypatch.setattr(plugins, "read_bot_plugin_list", lambda: [])
     launcher = install_fake_launcher(service, home, passwd_lookup)
     patch_lifecycle(service, monkeypatch, launcher=launcher)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"
@@ -1791,7 +1795,9 @@ def test_plugin_failure_does_not_write_success_fingerprint_and_retries(
         return _result(1, "install failed") if "dsh-broken" in command else _result(0, "installed")
 
     launcher.once_handler = handler
-    service.dsh.ensure_running("user1")
+    with pytest.raises(ValidationError, match="插件并集未安装成功"):
+        service.dsh.ensure_running("user1")
+    assert not launcher.starts
     state_path = plugins.plugin_state_path(config_dir)
     # 安装失败：不写成功指纹
     assert not state_path.exists()
@@ -1799,7 +1805,6 @@ def test_plugin_failure_does_not_write_success_fingerprint_and_retries(
 
     # 下次启动重试失败条目（成功条目不重装），全部就位后才写指纹。
     launcher.once_handler = None
-    service.dsh._stop_state(service.dsh._read_state("personal", "user1"), "personal", "user1")
     service.dsh.ensure_running("user1")
     retried_specs = [
         call["command"][-1] for call in launcher.once_calls[commands_after_first_start:]
@@ -1818,6 +1823,7 @@ def test_plugin_corrupted_state_rechecks_and_rewrites(
     list_path = tmp_path / "dsh-plugins.txt"
     list_path.write_text("dsh-context\n", encoding="utf-8")
     monkeypatch.setattr(plugins, "plugin_list_path", lambda: list_path)
+    monkeypatch.setattr(plugins, "read_bot_plugin_list", lambda: [])
     launcher = install_fake_launcher(service, home, passwd_lookup)
     patch_lifecycle(service, monkeypatch, launcher=launcher)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"
@@ -1858,6 +1864,7 @@ def test_plugins_install_before_web_start_and_only_once(
     list_path = tmp_path / "dsh-plugins.txt"
     list_path.write_text("dsh-context\ndeepseek-idesign\n", encoding="utf-8")
     monkeypatch.setattr(plugins, "plugin_list_path", lambda: list_path)
+    monkeypatch.setattr(plugins, "read_bot_plugin_list", lambda: [])
     launcher = install_fake_launcher(service, home, passwd_lookup)
     patch_lifecycle(service, monkeypatch, launcher=launcher)
     config_dir = home / "groupa" / ".config" / "dsh" / "user1"

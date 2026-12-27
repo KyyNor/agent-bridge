@@ -1015,6 +1015,7 @@ def test_workspace_and_terminal_launch_plans_request_ai_vision(
 
     # DSH Web / 终端：关闭第三方插件安装与真实 dsh --dump-config 调用。
     monkeypatch.setattr(plugins, "read_plugin_list", lambda: [])
+    monkeypatch.setattr(plugins, "read_bot_plugin_list", lambda: [])
     monkeypatch.setattr(injection, "read_profile_entries", lambda **kwargs: [])
     empty_tui = tmp_path / "dsh-tui-plugins.txt"
     empty_tui.write_text("", encoding="utf-8")
