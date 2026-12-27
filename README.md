@@ -586,7 +586,7 @@ linux-x64/arm64 预编译二进制，无需在服务器上准备编译工具链�
 用户，不进入 `AGENT_BRIDGE_ROOT/data`；停止或回收实例不会删除其中的 DSH 配置
 与 session 数据。
 
-工作台进入页的界面模式按钮统一为胶囊分段样式，顺序为「远程浏览器 → Web 工作台 → 网页终端」；Web 工作台右侧提供下载按钮，指向 `GET /api/v1/agent-workspace/client/download`，文件固定放在 `<AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient.exe`（默认 `/root/agent-bridge/downloads/AgentBridgeClient.exe`），未放文件时返回 404 提示。
+Web 工作台右侧的下载按钮通过 `GET /api/v1/agent-workspace/client/download` 提供 Windows x64 绿色版。将 `npm run pack:win` 生成的完整 ZIP 放到 `<AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient-win32-x64.zip`。接口需要登录，文件缺失时返回 404。下载后完整解压，再运行目录内的 `AgentBridgeClient.exe`。
 
 管理员在「系统设置 › Agent 工作台」维护两层配置：
 

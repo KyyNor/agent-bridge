@@ -128,4 +128,6 @@ npm run pack:win -- --from-server-toml /path/to/server.toml
 npm run pack:win -- --output-dir release-fixed --from-server-toml
 ```
 
-输出目录包含 `AgentBridgeClient.exe`、`config.json`、`使用说明.txt` 与 `resources/app/`，解压即用，不写注册表。
+默认生成 `release/AgentBridgeClient-win32-x64.zip`，并保留同名装配目录。ZIP 包含整个绿色版目录，包括 `AgentBridgeClient.exe`、运行时 DLL、`resources/app/`、`config.json` 和 `使用说明.txt`。将 ZIP 完整解压后，双击解压目录内的 `AgentBridgeClient.exe`，无需安装或写注册表。
+
+要启用工作台下载，将生成的 ZIP 原样放到 `<AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient-win32-x64.zip`。下载需要平台登录。

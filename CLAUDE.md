@@ -280,8 +280,8 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 注入失败、脚本校验失败或 debugger detach 立即关闭标签；壳层运行在独立无网 `agent-bridge-shell` 分区，通过 `ResizeObserver`
 同步顶栏/提示条/弹层高度；生产入口 `src/main.js` 不包含/不读取任何 E2E 测试环境变量与测试脚本，测试入口独立在
 `test/e2e-main.js`（不进入生产包）；`clipboardWatch.js` 识别 `/agent-client/bootstrap?ticket=...`（SHA-256 摘要去重，命中后清空原剪贴板），
-顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过 `@electron/get` 与 `extract-zip` 无 Wine 交叉装配 Windows x64 绿色版，
-支持 `--output-dir` 输出到独立目录（避免覆盖旧包），打包后由 `scripts/package-verify.mjs` 校验源码一致、无测试入口与关键开关字符串。
+顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过 `@electron/get` 与 `@electron-internal/extract-zip` 无 Wine 交叉装配 Windows x64 绿色版，
+支持 `--output-dir` 输出到独立目录（避免覆盖旧包）。`scripts/package-verify.mjs` 校验源码一致、无测试入口与关键开关字符串后，打包器输出完整的 `AgentBridgeClient-win32-x64.zip`，部署到 `<AGENT_BRIDGE_ROOT>/downloads/` 供登录用户下载。
 
 架构分两层：
 

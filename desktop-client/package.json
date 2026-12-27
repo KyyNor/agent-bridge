@@ -18,6 +18,7 @@
   "devDependencies": {
     "@electron-internal/extract-zip": "1.0.11",
     "@electron/get": "^5.1.1",
-    "electron": "45.8.2"
+    "electron": "45.8.2",
+    "yazl": "3.3.1"
   }
 }

@@ -7,10 +7,12 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 import { downloadArtifact } from '@electron/get';
 import { extract } from '@electron-internal/extract-zip';
+import yazl from 'yazl';
 
 import { verifyProductionPackage } from './package-verify.mjs';
 
@@ -27,6 +29,7 @@ const {
 const { validateServerUrl } = require(path.join(desktopRoot, 'src', 'config.js'));
 
 const APP_DIR_NAME = 'AgentBridgeClient-win32-x64';
+const ARCHIVE_NAME = `${APP_DIR_NAME}.zip`;
 const EXE_NAME = 'AgentBridgeClient.exe';
 
 function parseArgs(argv) {
@@ -137,6 +140,28 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+async function writePortableArchive(outputDir, archivePath) {
+  const staging = fs.mkdtempSync(path.join(path.dirname(archivePath), '.portable-zip-'));
+  const stagedArchive = path.join(staging, ARCHIVE_NAME);
+  try {
+    const archive = new yazl.ZipFile();
+    const entries = fs.readdirSync(outputDir, { recursive: true, withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const file = path.join(entry.parentPath, entry.name);
+      const member = path.relative(outputDir, file).split(path.sep).join('/');
+      archive.addFile(file, `${APP_DIR_NAME}/${member}`);
+    }
+    const output = pipeline(archive.outputStream, fs.createWriteStream(stagedArchive));
+    archive.on('error', (error) => archive.outputStream.destroy(error));
+    archive.end();
+    await output;
+    fs.renameSync(stagedArchive, archivePath);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const cli = parseArgs(process.argv.slice(2));
   if (cli.help) {
@@ -150,6 +175,7 @@ async function main() {
     ? path.resolve(process.cwd(), cli.outputDir)
     : path.join(desktopRoot, 'release');
   const outputDir = path.join(releaseRoot, APP_DIR_NAME);
+  const archivePath = path.join(releaseRoot, ARCHIVE_NAME);
   console.log(`[pack:win] Electron ${electronVersion}（win32-x64）`);
   console.log(`[pack:win] serverUrl 来源：${resolved.source}`);
   if (resolved.warning) console.warn(`[pack:win] 提示：${resolved.warning}`);
@@ -211,7 +237,9 @@ async function main() {
   const totalBytes = directorySize(outputDir);
 
   console.log('[pack:win] 生产包内容校验通过（源码一致、无测试入口、关键开关字符串存在）');
+  await writePortableArchive(outputDir, archivePath);
   console.log('[pack:win] 完成');
+  console.log(`  下载归档：${archivePath}（${formatBytes(fs.statSync(archivePath).size)}）`);
   console.log(`  输出目录：${outputDir}`);
   console.log(`  可执行文件：${newExe}`);
   console.log(`  配置文件：${configResult.path}`);
