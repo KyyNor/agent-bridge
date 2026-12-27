@@ -30,6 +30,24 @@ def test_agents_catalog_requires_login(client) -> None:
     assert client.get("/api/v1/agent-workspace/agents").status_code == 401
 
 
+def test_isolated_client_download_requires_login_and_serves_installed_file(client, wm_paths) -> None:
+    url = "/api/v1/agent-workspace/client/download"
+    headers = {"X-Agent-Bridge-User": "user1"}
+    assert client.get(url, headers=headers).status_code == 404
+
+    installer = wm_paths.root / "downloads" / "AgentBridgeClient.exe"
+    installer.parent.mkdir()
+    content = b"MZ test installer"
+    installer.write_bytes(content)
+
+    assert client.get(url).status_code == 401
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/vnd.microsoft.portable-executable"
+    assert response.headers["content-disposition"] == 'attachment; filename="AgentBridgeClient.exe"'
+    assert response.content == content
+
+
 def test_agents_catalog_lists_all(client) -> None:
     response = client.get(
         "/api/v1/agent-workspace/agents", headers={"X-Agent-Bridge-User": "user1"}

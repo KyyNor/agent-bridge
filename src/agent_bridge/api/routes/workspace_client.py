@@ -12,7 +12,7 @@ import jwt
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
-from agent_bridge.access_control.identity import RequestIdentityResolver
+from agent_bridge.access_control.identity import ActorIdentity, RequestIdentityResolver
 from agent_bridge.agent_workspace.client_handoff import (
     CLIENT_HANDOFF_BOOTSTRAP_PATH,
     CLIENT_HANDOFF_SESSION_TTL_MINUTES,
@@ -160,18 +160,20 @@ def create_client_routes(service, identity_resolver: RequestIdentityResolver) ->
         return response
 
     @router.get("/api/v1/agent-workspace/client/download")
-    def download_client(current_actor: str = Depends(identity)) -> FileResponse:
+    def download_client(current_identity: ActorIdentity = Depends(identity)) -> FileResponse:
         """下载隔离客户端 Windows 绿色版（固定路径 <AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient.exe）。"""
         path = service.paths.root / CLIENT_DOWNLOAD_RELPATH
         if not path.is_file():
             logger.warning(
-                "隔离客户端安装包不存在 path=%s user=%s", path, current_actor
+                "隔离客户端安装包不存在 path=%s user=%s", path, current_identity.user_id
             )
             raise NotFound(
                 f"隔离客户端安装包尚未上传，请将文件放到 {CLIENT_DOWNLOAD_RELPATH.as_posix()}"
             )
         logger.info(
-            "隔离客户端安装包下载 user=%s size=%s", current_actor, path.stat().st_size
+            "隔离客户端安装包下载 user=%s size=%s",
+            current_identity.user_id,
+            path.stat().st_size,
         )
         return FileResponse(
             path,

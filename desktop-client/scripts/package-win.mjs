@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { downloadArtifact } from '@electron/get';
-import extract from 'extract-zip';
+import { extract } from '@electron-internal/extract-zip';
 
 import { verifyProductionPackage } from './package-verify.mjs';
 

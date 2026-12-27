@@ -145,4 +145,3 @@ export function verifyProductionPackage(outputDir, options = {}) {
     exePath,
   };
 }
-
