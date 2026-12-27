@@ -148,8 +148,9 @@ async function startClient(electron, loaded, options = {}) {
   let watcher = null;
   let clipboardTimer = null;
   let agentsMenuWindow = null;
-  let sessionExpiredOnStartup = false;
+  let startupNotice = '';
   const LOGIN_EXPIRED_MESSAGE = '登录已失效，请回到 Agent Bridge 的 Agent 工作台重新复制隔离客户端链接。';
+  const LOGIN_UNAVAILABLE_MESSAGE = '暂时无法确认登录状态，请确认 Agent Bridge 服务可用后重试。';
   let shellWindow = null;
   let shellSession = null;
   let workspaceSession = null;
@@ -205,19 +206,21 @@ async function startClient(electron, loaded, options = {}) {
     });
   }
 
-  async function hasValidSession() {
-    if (!config || !workspaceSession) return false;
+  async function checkSession() {
+    if (!config || !workspaceSession) return 'unavailable';
     try {
-      const cookies = await workspaceSession.cookies.get({ url: `${config.origin}/` });
-      const sso = cookies.find((cookie) => cookie.name === 'agent_bridge_sso');
-      if (!sso) return false;
-      if (typeof sso.expirationDate === 'number' && sso.expirationDate * 1000 <= Date.now()) {
-        return false;
-      }
-      return true;
+      const response = await workspaceSession.fetch(`${config.origin}/api/v1/access/me`, {
+        credentials: 'include',
+        cache: 'no-store',
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (response.ok) return 'valid';
+      if (response.status === 401 || response.status === 403) return 'expired';
     } catch {
-      return false;
+      // Keep saved tabs when the server cannot confirm the session.
     }
+    return 'unavailable';
   }
 
   async function openAgentTab(agent) {
@@ -225,8 +228,9 @@ async function startClient(electron, loaded, options = {}) {
     const slug = String(agent || '').toLowerCase();
     if (!allowed.includes(slug)) return { ok: false, error: '不支持的 Coding Agent' };
     if (!config || !tabManager) return { ok: false, error: '配置无效，无法打开工作台' };
-    if (!(await hasValidSession())) {
-      return { ok: false, error: LOGIN_EXPIRED_MESSAGE };
+    const sessionStatus = await checkSession();
+    if (sessionStatus !== 'valid') {
+      return { ok: false, error: sessionStatus === 'expired' ? LOGIN_EXPIRED_MESSAGE : LOGIN_UNAVAILABLE_MESSAGE };
     }
     const query = new URLSearchParams({ agent: slug, scope: 'personal', mode: 'web' }).toString();
     tabManager.createTab(`${config.origin}/agent-bridge/workspace/live?${query}`, { activate: true });
@@ -638,18 +642,19 @@ async function startClient(electron, loaded, options = {}) {
   if (config) {
     const saved = tabManager.loadSavedTabs();
     if (saved.length) {
-      if (await hasValidSession()) {
+      const sessionStatus = await checkSession();
+      if (sessionStatus === 'valid') {
         for (const url of saved) tabManager.createTab(url, { activate: false });
         tabManager.activateTab(tabManager.tabs[0].id);
       } else {
-        tabManager.clearSavedTabs();
-        sessionExpiredOnStartup = true;
+        if (sessionStatus === 'expired') tabManager.clearSavedTabs();
+        startupNotice = sessionStatus === 'expired' ? LOGIN_EXPIRED_MESSAGE : LOGIN_UNAVAILABLE_MESSAGE;
       }
     }
   }
   sendState();
-  if (sessionExpiredOnStartup) {
-    sendNotice(LOGIN_EXPIRED_MESSAGE, { kind: 'error', duration: 12000 });
+  if (startupNotice) {
+    sendNotice(startupNotice, { kind: 'error', duration: 12000 });
   }
 
   if (watcher) {

@@ -87,7 +87,7 @@ npm start          # 启动隔离客户端
   或在顶栏「粘贴直达」/ `Ctrl+Alt+V` 提交链接后才会打开工作台标签页。
 - 剪贴板每 500ms 轮询一次（同时监听窗口 `focus`）：兼容 Electron 45 的 Promise 剪贴板 API，
   复制链接后即使不切换窗口也能自动识别并打开；已消费票据按摘要去重。
-- 仅恢复上次保存的 `/agent-bridge/workspace/live` 工作台标签页（退出时不覆盖 tabs.json），不恢复 Agent Bridge 后台页面；恢复前校验 SSO Cookie，失效时清空保存的标签并在顶栏提示「登录已失效，请重新复制隔离客户端链接」。
+- 仅恢复上次保存的 `/agent-bridge/workspace/live` 工作台标签页。恢复前通过 `/api/v1/access/me` 确认登录状态。服务端确认登录失效时清空保存的标签并提示重新复制隔离客户端链接。服务暂时不可用时保留标签，供下次启动恢复。
 - 「粘贴直达」按钮/快捷键可再次点击收起面板；面板展开时按钮高亮并带 `aria-expanded`。
 - 顶栏默认亮色模式，右侧月亮/太阳小按钮切换白天/黑夜模式（保存在 localStorage）；页面底色与 Electron 窗口初始背景同步为浅色。
   切换同时写入 Electron `nativeTheme.themeSource`，并切换应用图标（亮色 `src/assets/icon-light.png` / 暗色 `src/assets/icon-dark.png`：Windows/Linux 用 `shellWindow.setIcon`，macOS 用 `app.dock.setIcon`），工作台页面选「外观：跟随系统」时会跟随切换（页面自身显式选浅色/深色时以页面设置为准）。
