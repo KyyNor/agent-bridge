@@ -82,3 +82,25 @@ def test_merge_refuses_conflict_and_can_retry_from_originals(tmp_path):
     stage_profiles(normal, bot, stage, root / "new-scratch")
     assert (stage / "custom.json").exists()
     assert (stage / "other.json").exists()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="DSH journal framing uses Node")
+def test_channel_attachment_requires_durable_anchor(tmp_path):
+    root = tmp_path.resolve()
+    bot = root / "old"
+    sample(bot, "channel")
+    original = str(bot / "bots/workspace/channel.txt")
+    cache = bot / "cache/bots"
+    save(cache / "discussions.json", {"anchors": {"msg:with-anchor": {"sessionId": "session-channel", "seq": 0}}})
+    with (cache / "messages.jsonl").open("w") as handle:
+        for key in ("with-anchor", "no-anchor"):
+            handle.write(json.dumps({
+                "id": key, "kind": "user", "via": "fixture", "text": original, "files": [{"path": original}],
+            }) + "\n")
+    stage = root / "stage"
+    stage_profiles(root / "empty", bot, stage, root / "scratch")
+    notes = json.loads((stage / ".agent-bridge-relocated-attachments.json").read_text())
+    assert len(notes["session-channel"]) == 1
+    assert notes["session-channel"][0]["seq"] == 0
+    for line in (stage / "cache/bots/messages.jsonl").read_text().splitlines():
+        assert json.loads(line)["text"] == original

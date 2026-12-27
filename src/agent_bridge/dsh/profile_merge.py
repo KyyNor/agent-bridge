@@ -211,6 +211,8 @@ def _relocate_records(
     stream = cache / "messages.jsonl"
     if not stream.exists():
         return
+    discussion = cache / "discussions.json"
+    anchors = _load(discussion).get("anchors", {}) if discussion.is_file() else {}
     rows = [json.loads(line) for line in stream.read_text(encoding="utf-8").splitlines()]
     for row in rows:
         files = row.get("files", [])
@@ -218,12 +220,21 @@ def _relocate_records(
         relocate_files(files)
         relocate_files(row.get("delivered", []))
         after = [file["path"] for file in files]
-        if before != after and row.get("sid") and re.fullmatch(r"p[a-z0-9]{8}", row.get("id", "")):
-            manifest.setdefault(row["sid"], []).append({
-                "messageId": "bots:panel:" + row["id"],
-                "body": row["text"],
-                "oldNote": _file_note(before),
-                "newNote": _file_note(after),
+        if before == after:
+            continue
+        provenance = {}
+        session_id = row.get("sid")
+        if session_id and re.fullmatch(r"p[a-z0-9]{8}", row.get("id", "")):
+            provenance["messageId"] = "bots:panel:" + row["id"]
+        elif row.get("via") and row.get("kind") == "user":
+            anchor = anchors.get("msg:" + row["id"], {})
+            session_id, seq = anchor.get("sessionId"), anchor.get("seq")
+            if isinstance(session_id, str) and type(seq) is int and seq >= 0:
+                provenance["seq"] = seq
+        if provenance:
+            manifest.setdefault(session_id, []).append({
+                **provenance, "body": row["text"],
+                "oldNote": _file_note(before), "newNote": _file_note(after),
             })
     stream.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
 

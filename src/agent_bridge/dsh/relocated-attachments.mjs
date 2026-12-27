@@ -32,12 +32,14 @@ function matchChanges(session, records) {
     const event = session.eventAt(seq)
     if (event?.type !== 'user/message') continue
     const message = session.deriveEventMessage(event)
-    const entry = records.get(message.id)
+    const entry = message.id.startsWith('bots:chat:') ? records.anchors.get(seq) : records.panel.get(message.id)
     if (!entry) continue
-    const candidates = message.content.flatMap((block, index) =>
-      block.type === 'text' && (block.text === entry.oldNote || block.text === entry.oldNote + '\n')
-        && (!entry.body || message.content[index - 1]?.text === entry.body + '\n')
-        ? [index] : [])
+    const candidates = message.content.flatMap((block, index) => {
+      if (block.type !== 'text' || ![entry.oldNote, entry.oldNote + '\n'].includes(block.text)) return []
+      const preceding = entry.messageId ? message.content.slice(Math.max(0, index - 1), index)
+        : message.content.slice(0, index)
+      return !entry.body || preceding.some(item => item.text === entry.body + '\n') ? [index] : []
+    })
     if (candidates.length !== 1) continue
     const [index] = candidates
     const before = message.content[index].text
@@ -52,7 +54,14 @@ export function apply(ctx, config) {
   const sessions = new Map()
   if (config?.manifest) {
     for (const [id, records] of Object.entries(JSON.parse(readFileSync(config.manifest, 'utf8')))) {
-      sessions.set(id, new Map(records.map(record => [record.messageId, record])))
+      const panel = new Map()
+      const anchors = new Map()
+      for (const record of records) {
+        const index = record.messageId ? panel : anchors
+        const key = record.messageId ?? record.seq
+        index.set(key, index.has(key) ? null : record)
+      }
+      sessions.set(id, { panel, anchors })
     }
   }
   ctx.on('agent/request', ({ agent }, next) => {
