@@ -61,6 +61,8 @@ const mode = ref<WorkspaceMode>(
 const resolvedAvailability = ref<WorkspaceModeAvailability | null>(null)
 const noAvailableMode = ref(false)
 const scope = ref(normalizeWorkspaceScope(route.query.scope))
+const personalAgent = ref<WorkspaceAgent | null>(null)
+const effectiveAgent = computed(() => scope.value === 'personal' ? personalAgent.value || agent.value : agent.value)
 const agentLabel = computed(() => workspaceAgentLabel(agent.value))
 const title = computed(() => workspaceTitle(agent.value, scope.value))
 const displayTitle = computed(() => mode.value === 'browser' ? `远程浏览器 · ${title.value}` : title.value)
@@ -77,6 +79,8 @@ onMounted(async () => {
   if (!explicitMode) {
     await resolveDefaultMode()
     if (noAvailableMode.value) return
+  } else if (agent.value === 'dshbot' && mode.value === 'terminal') {
+    await loadWorkspaceDescriptor()
   }
   convergeScopeForMode(mode.value)
   if (mode.value === 'terminal') phase.value = 'choosing'
@@ -98,26 +102,34 @@ function convergeScopeForMode(nextMode: WorkspaceMode) {
   }
 }
 
-/** 缺省 mode 时读取 `/agents` 的实际可用性，避免远程浏览器不可用时直接进入报错页。 */
-async function resolveDefaultMode() {
-  let descriptor: WorkspaceAgentDescriptor | null = null
+async function loadWorkspaceDescriptor(): Promise<WorkspaceAgentDescriptor | null> {
   try {
     const list = await api.listWorkspaceAgents()
-    descriptor = list.find(item => item.agent === agent.value) || null
+    const descriptor = list.find(item => item.agent === agent.value) || null
+    personalAgent.value = descriptor?.personal_agent ?? null
+    return descriptor
   } catch {
-    descriptor = null
+    return null
   }
+}
+
+/** 缺省 mode 时读取 `/agents` 的实际可用性，避免远程浏览器不可用时直接进入报错页。 */
+async function resolveDefaultMode() {
+  const descriptor = await loadWorkspaceDescriptor()
   const options = {
     browserSecurityReason: currentRemoteBrowserUnavailableReason(),
     // 普通浏览器不能直开 Web 工作台：缺省模式解析时视为不可用，避免自动进入必然拒绝的页面。
     webUnavailableReason: currentWebWorkspaceDirectUnavailableReason(),
   }
-  const availability = workspaceAgentModeAvailability(agent.value, descriptor, options)
+  const effectiveDescriptor = descriptor && effectiveAgent.value !== agent.value
+    ? { ...descriptor, supports_terminal: workspaceAgentSupportsTerminal(effectiveAgent.value) }
+    : descriptor
+  const availability = workspaceAgentModeAvailability(effectiveAgent.value, effectiveDescriptor, options)
   resolvedAvailability.value = availability
   mode.value = normalizeWorkspaceMode(route.query.mode, availability)
   if (!hasAvailableWorkspaceMode(availability)) {
     noAvailableMode.value = true
-    errorMessage.value = workspaceNoAvailableModeReason(agent.value, descriptor, options)
+    errorMessage.value = workspaceNoAvailableModeReason(effectiveAgent.value, effectiveDescriptor, options)
     phase.value = 'error'
   }
 }
@@ -160,12 +172,12 @@ async function enterWorkspace(directory?: string) {
     }
     const webUnavailableReason = mode.value === 'web' ? currentWebWorkspaceUnavailableReason() : null
     if (webUnavailableReason) throw new Error(`${webUnavailableReason}请返回入口选择网页终端。`)
-    if (mode.value === 'terminal' && !workspaceAgentSupportsTerminal(agent.value)) {
+    if (mode.value === 'terminal' && !workspaceAgentSupportsTerminal(effectiveAgent.value)) {
       throw new Error(`${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口选择远程浏览器或可用的界面。`)
     }
     if (mode.value === 'terminal' && scope.value !== 'personal') throw new Error('网页终端目前仅支持个人范围。')
     const result = mode.value === 'terminal'
-      ? await api.startTerminal(agent.value, workingDirectory.value, requestedProfile || null)
+      ? await api.startTerminal(effectiveAgent.value, workingDirectory.value, requestedProfile || null)
       : await api.authorizeDshWorkspace(requestedProfile || null, scope.value, agent.value, mode.value)
     if (mode.value === 'terminal') workingDirectory.value = result.working_directory || workingDirectory.value
     activeProfile.value = result.profile_key

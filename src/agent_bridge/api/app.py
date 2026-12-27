@@ -443,7 +443,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     )
 
     app.include_router(
-        create_agent_workspace_routes(service, actor), prefix="/api/v1"
+        create_agent_workspace_routes(service, actor, personal_actor), prefix="/api/v1"
     )
     # 旧路径保留至少一个版本，语义等价于 agent=dsh。
     app.include_router(create_dsh_routes(service, actor), prefix="/api/v1")

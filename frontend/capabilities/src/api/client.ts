@@ -537,6 +537,8 @@ export const api = {
   listWorkspaceAgents: () =>
     get<{ agents: WorkspaceAgentDescriptor[] }>('/agent-workspace/agents')
       .then(payload => payload.agents),
+  getDshMergeStatus: () => get<{ state: string }>('/agent-workspace/dsh-merge'),
+  confirmDshMerge: () => post<{ state: string }>('/agent-workspace/dsh-merge', { confirm: true }),
   getPiVersions: () => get<PiVersions>('/agent-workspace/pi-versions'),
   getDshRuntimeConfig: () => get<DshRuntimeConfig>('/agent-workspace/runtime-config'),
   saveDshRuntimeConfig: (config: DshRuntimeConfigUpdate) =>

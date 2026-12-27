@@ -1610,6 +1610,7 @@ export type DshWorkspaceScope = WorkspaceScope
 /** 进入页渲染 Agent 选择卡片用的目录项（后端 `/agent-workspace/agents`）。 */
 export interface WorkspaceAgentDescriptor {
   agent: WorkspaceAgent
+  personal_agent?: WorkspaceAgent
   display_name: string
   /** 个人范围的浏览器入口前缀（含尾斜杠）。 */
   workspace_url: string

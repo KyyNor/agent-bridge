@@ -44,25 +44,31 @@ def create_terminal_routes(service, identity_resolver):
     def actor(request: Request):
         return identity_resolver.resolve(request).user_id
 
+    def runtime_for(agent: str, user_id: str):
+        resolve = getattr(service, "workspace_runtime_for_user", None)
+        if resolve is not None:
+            return resolve(agent, user_id, mode="terminal", scope="personal")
+        return service.workspace_runtime(agent, mode="terminal")
+
     @router.get('/terminal/{agent}/directories')
     def directories(agent: str, path: str | None = Query(default=None, max_length=4096),
                     user_id: str = Depends(actor)):
-        return service.workspace_runtime(agent, mode='terminal').browse_directories(user_id, path)
+        return runtime_for(agent, user_id).browse_directories(user_id, path)
 
     @router.post('/terminal/{agent}/start')
     def start(agent: str, payload: TerminalStartRequest, request: Request, user_id: str = Depends(actor)):
         require_same_origin(request)
-        return service.workspace_runtime(agent, mode='terminal').start_in_directory(
+        return runtime_for(agent, user_id).start_in_directory(
             user_id, directory=payload.directory, profile_key=payload.profile_key,
         )
 
     @router.get('/terminal/{agent}/files')
     def files(agent: str, path: str = Query(default='', max_length=4096), user_id: str = Depends(actor)):
-        return service.workspace_runtime(agent, mode='terminal').files(user_id, 'list', path=path)
+        return runtime_for(agent, user_id).files(user_id, 'list', path=path)
 
     @router.get('/terminal/{agent}/download')
     def download(agent: str, path: str = Query(max_length=4096), user_id: str = Depends(actor)):
-        data = service.workspace_runtime(agent, mode='terminal').files(user_id, 'download', path=path)
+        data = runtime_for(agent, user_id).files(user_id, 'download', path=path)
         filename = quote(path.rsplit('/', 1)[-1], safe='')
         return Response(data, media_type='application/octet-stream', headers={
             'Content-Disposition': "attachment; filename*=UTF-8''" + filename,
@@ -79,7 +85,7 @@ def create_terminal_routes(service, identity_resolver):
             valid_filename(name)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
-        runtime = service.workspace_runtime(agent, mode='terminal')
+        runtime = runtime_for(agent, user_id)
         await asyncio.to_thread(runtime.terminal_target, user_id, touch=False)
         data = bytearray()
         async for chunk in request.stream():
@@ -103,7 +109,7 @@ def create_terminal_routes(service, identity_resolver):
             await socket.close(code=1008)
             return
         try:
-            runtime = service.workspace_runtime(agent, mode="terminal")
+            runtime = runtime_for(agent, user_id)
             target, secret = await asyncio.to_thread(runtime.terminal_target, user_id)
         except AgentBridgeError as exc:
             # 终端已结束/已被回收/归属或能力平面变化：与登录失效区分开，

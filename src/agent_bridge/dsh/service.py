@@ -101,6 +101,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
         passwd_lookup=None,
         mcp_url: str | None = None,
         memory=None,
+        workspace_merge=None,
     ) -> None:
         resolved_mcp_url = mcp_url or local_mcp_url(paths)
         adapter = self.adapter_class(
@@ -110,6 +111,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
             mcp_url=resolved_mcp_url,
             memory=memory,
             paths=paths,
+            workspace_merge=workspace_merge,
         )
         super().__init__(
             adapter=adapter,
@@ -127,6 +129,7 @@ class DshRuntimeService(WorkspaceRuntimeService):
         from agent_bridge.dsh import process_tree as dsh_process_tree
 
         self._process_tree = dsh_process_tree
+        self._workspace_merge = workspace_merge
 
     # -- DSH 专属：首访 token→Cookie 换取入口 --
 
@@ -209,11 +212,15 @@ class DshRuntimeService(WorkspaceRuntimeService):
                 state.get("user_id"),
                 state.get("log_path"),
             )
-        else:
-            scope = str(state.get("scope") or WORKSPACE_SCOPE_PERSONAL)
-            runtime_key = str(state.get("user_id") or "")
+        scope = str(state.get("scope") or WORKSPACE_SCOPE_PERSONAL)
+        runtime_key = str(state.get("user_id") or "")
+        if captured is not None:
             state.update(captured)
-            self._write_state(scope, runtime_key, state)
+        if self._workspace_merge is not None and scope == "personal":
+            identity = resolve_linux_identity(state["linux_user"], self._passwd_lookup)
+            if self._workspace_merge.use_union(identity, runtime_key, scope):
+                state["unified_dsh_web"] = True
+        self._write_state(scope, runtime_key, state)
         return state
 
     # -- 兼容旧测试/调用方使用的辅助方法 --

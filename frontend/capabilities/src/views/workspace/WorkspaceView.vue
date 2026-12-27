@@ -77,12 +77,16 @@ const profileLocked = computed(() => scope.value === 'shared' && (running.value 
 
 /** 后端目录不可用时的兜底目录：两种 Agent 的能力平面入口固定存在。 */
 const agents = ref<WorkspaceAgentDescriptor[]>([])
+const dshMergeState = ref('')
+const dshMergePending = ref(false)
 const descriptor = computed(() => agents.value.find(item => item.agent === agent.value) || null)
 // 展示名优先取后端目录，取不到时用前端兜底文案。
 const agentLabel = computed(() => descriptor.value?.display_name || workspaceAgentLabel(agent.value))
 const sharedSupported = computed(() => descriptor.value ? descriptor.value.supports_shared : true)
 const terminalSupported = computed(() =>
-  descriptor.value ? descriptor.value.supports_terminal !== false : workspaceAgentSupportsTerminal(agent.value))
+  (scope.value === 'personal' && descriptor.value?.personal_agent)
+    ? workspaceAgentSupportsTerminal(descriptor.value.personal_agent)
+    : descriptor.value ? descriptor.value.supports_terminal !== false : workspaceAgentSupportsTerminal(agent.value))
 const browserSupported = computed(() =>
   descriptor.value ? descriptor.value.supports_browser !== false : false)
 const browserAvailable = computed(() =>
@@ -221,7 +225,7 @@ onMounted(async () => {
   mode.value = resolvedMode
   const preferredScope = resolvedMode === 'terminal' ? 'personal' : preferred.scope
   scope.value = preferredScope === 'shared' && !sharedSupported.value ? 'personal' : preferredScope
-  await Promise.all([loadProfiles(), loadRuntime()])
+  await Promise.all([loadProfiles(), loadRuntime(), loadDshMergeStatus()])
   loading.value = false
   ready.value = true
 })
@@ -333,6 +337,30 @@ function handlePrimaryAction() {
   openWorkspace()
 }
 
+async function loadDshMergeStatus() {
+  try {
+    dshMergeState.value = (await api.getDshMergeStatus()).state
+  } catch {
+    dshMergeState.value = ''
+  }
+}
+
+async function mergeDshWorkspaces() {
+  if (!window.confirm('确定合并个人 DSH 和 DSH Bots 工作台吗？迁移期间会停止这两个个人实例，旧目录会保留。')) return
+  dshMergePending.value = true
+  actionError.value = ''
+  try {
+    dshMergeState.value = (await api.confirmDshMerge()).state
+    await loadAgents()
+    await loadRuntime()
+  } catch (error) {
+    actionError.value = error instanceof Error ? error.message : '合并失败，可重试'
+    await loadDshMergeStatus()
+  } finally {
+    dshMergePending.value = false
+  }
+}
+
 async function stopRuntime() {
   if (scope.value === 'shared'
     && !window.confirm(`停止小组共享 ${agentLabel.value} 会影响同组的其他成员，确定停止吗？`)) {
@@ -374,6 +402,10 @@ async function stopRuntime() {
             </div>
           </div>
           <div class="flex flex-wrap gap-2">
+            <Button v-if="dshMergeState === 'confirmation_required'" variant="outline" size="sm"
+              :disabled="dshMergePending" @click="mergeDshWorkspaces()">
+              {{ dshMergePending ? '正在合并…' : '合并 DSH 和 DSH Bots' }}
+            </Button>
             <Button variant="outline" size="sm" @click="loadRuntime()">刷新</Button>
             <Button v-if="running" variant="outline" size="sm" :disabled="stopping" @click="stopRuntime()">
               {{ stopping ? '停止中...' : `停止 ${agentLabel} 工作台` }}
@@ -381,6 +413,9 @@ async function stopRuntime() {
           </div>
         </div>
         <p v-if="scope === 'shared' && running" class="mt-2 text-xs text-muted-foreground">停止共享工作台会影响同组其他成员</p>
+        <p v-if="dshMergeState === 'shared_profile_conflict'" class="mt-2 text-xs text-muted-foreground">
+          个人与共享工作台共用底层目录，此账号无法单独合并。
+        </p>
         <p v-if="actionError" role="alert" class="mt-2 text-xs text-destructive">{{ actionError }}</p>
       </CardContent>
     </Card>

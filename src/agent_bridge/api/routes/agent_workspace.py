@@ -15,10 +15,12 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel
 
+from agent_bridge.api.routes.workspace_terminal import require_same_origin
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
     read_version_manifest,
@@ -30,6 +32,10 @@ from agent_bridge.api.schemas import (
     DshWorkspaceAuthorizeRequest,
     WorkspaceModelFetchRequest,
 )
+
+
+class DshMergeConfirmation(BaseModel):
+    confirm: Literal[True]
 
 
 def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
@@ -46,10 +52,12 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             "available": False,
             "reason": "远程浏览器服务未装配",
         }
+        aliases = service.dsh_workspace_merge.status(current_actor)["state"] in {"merged", "unified"}
         return {
             "agents": [
                 {
                     "agent": runtime.adapter.slug,
+                    **({"personal_agent": "dsh"} if aliases and runtime.adapter.slug == "dshbot" else {}),
                     "display_name": runtime.adapter.display_name,
                     "workspace_url": runtime.workspace_url("personal"),
                     "shared_workspace_url": runtime.workspace_url("shared"),
@@ -72,7 +80,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         mode: str = "web",
         current_actor: str = Depends(actor),
     ) -> dict[str, Any]:
-        return service.workspace_runtime(agent, mode=mode).runtime_status(current_actor, scope=scope)
+        return service.workspace_runtime_for_user(agent, current_actor, mode=mode, scope=scope).runtime_status(current_actor, scope=scope)
 
     def authorize_workspace(
         payload: DshWorkspaceAuthorizeRequest,
@@ -84,7 +92,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         require_web_workspace_enabled(
             mode, user_agent=request.headers.get("user-agent")
         )
-        return service.workspace_runtime(agent, mode=mode).authorize_workspace(
+        return service.workspace_runtime_for_user(agent, current_actor, mode=mode, scope=payload.scope).authorize_workspace(
             current_actor, profile_key=payload.profile_key, scope=payload.scope
         )
 
@@ -98,7 +106,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         require_web_workspace_enabled(
             mode, user_agent=request.headers.get("user-agent")
         )
-        return service.workspace_runtime(agent, mode=mode).ensure_running(current_actor, scope=scope)
+        return service.workspace_runtime_for_user(agent, current_actor, mode=mode, scope=scope).ensure_running(current_actor, scope=scope)
 
     def stop_runtime(
         agent: str = "dsh",
@@ -106,7 +114,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         mode: str = "web",
         current_actor: str = Depends(actor),
     ) -> dict[str, Any]:
-        return service.workspace_runtime(agent, mode=mode).stop_runtime(current_actor, scope=scope)
+        return service.workspace_runtime_for_user(agent, current_actor, mode=mode, scope=scope).stop_runtime(current_actor, scope=scope)
 
     def list_runtimes(agent: str = "", current_actor: str = Depends(actor)) -> dict[str, Any]:
         """管理端实例列表；``agent`` 为空时返回全部 Agent。"""
@@ -259,7 +267,7 @@ def _dsh_only(handler, *, agent: str = "dsh"):
     return bound
 
 
-def create_agent_workspace_routes(service, actor) -> APIRouter:
+def create_agent_workspace_routes(service, actor, personal_actor=None) -> APIRouter:
     """统一路由 ``/api/v1/agent-workspace/*``（带 ``agent`` 参数）。"""
     handlers = create_agent_workspace_handlers(service, actor)
     router = APIRouter(prefix="/agent-workspace", tags=["agent-workspace"])
@@ -282,6 +290,19 @@ def create_agent_workspace_routes(service, actor) -> APIRouter:
         "/runtime-config/models/sync", handlers.sync_runtime_models, methods=["POST"]
     )
     router.add_api_route("/pi-versions", handlers.get_pi_versions, methods=["GET"])
+    migration_actor = personal_actor or actor
+
+    @router.get("/dsh-merge")
+    def get_dsh_merge(current_actor: str = Depends(migration_actor)):
+        return service.dsh_workspace_merge.status(current_actor)
+
+    @router.post("/dsh-merge")
+    def confirm_dsh_merge(
+        request: Request, payload: DshMergeConfirmation, current_actor: str = Depends(migration_actor),
+    ):
+        require_same_origin(request)
+        return service.dsh_workspace_merge.confirm(current_actor)
+
     return router
 
 
