@@ -104,3 +104,54 @@ def test_channel_attachment_requires_durable_anchor(tmp_path):
     assert notes["session-channel"][0]["seq"] == 0
     for line in (stage / "cache/bots/messages.jsonl").read_text().splitlines():
         assert json.loads(line)["text"] == original
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.skipif(shutil.which("node") is None, reason="DSH journal framing uses Node")
+def test_relocates_presented_files_with_external_cwd(tmp_path, compressed):
+    import subprocess
+
+    root = tmp_path.resolve()
+    bot = root / "old"
+    original, _ = sample(bot, "external")
+    project = root / "project"
+    project.mkdir()
+    inside = bot / "bots/workspace/external.txt"
+    outside = project / "keep.txt"
+    moved = root / "stage/bots/workspace/external.txt"
+    directory = bot / "sessions" / project_key(str(project)) / original.parent.name
+    directory.parent.mkdir()
+    original.parent.rename(directory)
+    log = directory / original.name
+    events = [
+        {"type": "session", "version": 4, "id": directory.name, "cwd": str(project)},
+        {"type": "user/message", "data": {"content": str(inside)}},
+        {"type": "deliverables/presented", "data": {"files": [
+            {"path": str(inside), "description": str(inside)}, {"path": str(outside)},
+        ]}},
+    ]
+    log.write_text("".join(json.dumps(row) + "\n" for row in events))
+    if compressed:
+        ends = subprocess.check_output([
+            "node", "-e",
+            "const fs=require('node:fs'), z=require('node:zlib'), p=process.argv[1];"
+            "const frames=fs.readFileSync(p,'utf8').trimEnd().split('\\n')"
+            ".map(line=>z.zstdCompressSync(line+'\\n'));"
+            "fs.writeFileSync(p+'.zstd', Buffer.concat(frames)); fs.unlinkSync(p);"
+            "console.log(frames[0].length,frames[0].length+frames[1].length);",
+            str(log),
+        ], text=True).split()
+    stage = root / "stage"
+    stage_profiles(root / "absent", bot, stage, root / "scratch")
+    result = stage / log.relative_to(bot)
+    data = subprocess.check_output([
+        "node", "-e",
+        "const b=require('node:fs').readFileSync(process.argv[1]), z=require('node:zlib');"
+        "const offsets=[0,...process.argv.slice(2).map(Number),b.length];"
+        "for(let i=1;i<offsets.length;i++) process.stdout.write(z.zstdDecompressSync(b.subarray(offsets[i-1],offsets[i])));",
+        str(result) + ".zstd", *ends,
+    ], text=True) if compressed else result.read_text()
+    found = [json.loads(line) for line in data.splitlines()]
+    events[-1]["data"]["files"][0]["path"] = str(moved)
+    assert found == events
+    assert moved.read_text() == inside.read_text()

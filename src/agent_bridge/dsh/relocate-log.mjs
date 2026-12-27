@@ -32,7 +32,7 @@ function frameEnds(bytes) {
   return ends
 }
 
-const [path, sessionId, source, destination] = process.argv.slice(2)
+const [path, sessionId, oldCwd, newCwd, source, destination] = process.argv.slice(2)
 const bytes = readFileSync(path)
 const compressed = path.endsWith('.zstd')
 const ends = compressed ? frameEnds(bytes) : [bytes.length]
@@ -53,38 +53,38 @@ if (header.type !== 'session' || header.version !== 4 || header.id !== sessionId
 if (process.argv.length === 4) {
   process.stdout.write(JSON.stringify({ cwd: header.cwd }))
 } else {
-  if (header.cwd !== source) throw new Error('session cwd does not match the inventory')
-  if (source !== destination) {
-    let offset = 0
-    const rewritten = ends.map((end, i) => {
-      const original = bytes.subarray(offset, end)
-      offset = end
-      const plaintext = compressed ? zstdDecompressSync(original) : original
-      const lines = plaintext.toString('utf8').split('\n')
-      let changed = i === 0
-      if (changed) lines[0] = JSON.stringify({ ...header, cwd: destination })
-      for (let lineIndex = i === 0 ? 1 : 0; lineIndex < lines.length; lineIndex++) {
-        const line = lines[lineIndex]
-        if (!line.includes('deliverables/presented')) continue
-        const event = JSON.parse(line)
-        if (event.type !== 'deliverables/presented' || !Array.isArray(event.data?.files)) continue
-        let moved = false
-        for (const file of event.data.files) {
-          if (typeof file.path === 'string' && file.path.startsWith(source + '/')) {
-            if (file.path.split('/').includes('..')) throw new Error('noncanonical presented file')
-            file.path = destination + file.path.slice(source.length)
-            moved = true
-          }
+  if (header.cwd !== oldCwd) throw new Error('session cwd does not match the inventory')
+  let offset = 0
+  let modified = false
+  const rewritten = ends.map((end, i) => {
+    const original = bytes.subarray(offset, end)
+    offset = end
+    const plaintext = compressed ? zstdDecompressSync(original) : original
+    const lines = plaintext.toString('utf8').split('\n')
+    let changed = i === 0 && oldCwd !== newCwd
+    if (changed) lines[0] = JSON.stringify({ ...header, cwd: newCwd })
+    for (let lineIndex = i === 0 ? 1 : 0; lineIndex < lines.length; lineIndex++) {
+      const line = lines[lineIndex]
+      if (!line.includes('deliverables/presented')) continue
+      const event = JSON.parse(line)
+      if (event.type !== 'deliverables/presented' || !Array.isArray(event.data?.files)) continue
+      let moved = false
+      for (const file of event.data.files) {
+        if (typeof file.path === 'string' && file.path.startsWith(source + '/')) {
+          if (file.path.split('/').includes('..')) throw new Error('noncanonical presented file')
+          file.path = destination + file.path.slice(source.length)
+          moved = true
         }
-        if (moved) lines[lineIndex] = JSON.stringify(event)
-        changed ||= moved
       }
-      if (!changed) return original
-      const payload = Buffer.from(lines.join('\n'))
-      return compressed
-        ? zstdCompressSync(payload, { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
-        : payload
-    })
-    writeFileSync(path, Buffer.concat(rewritten))
-  }
+      if (moved) lines[lineIndex] = JSON.stringify(event)
+      changed ||= moved
+    }
+    if (!changed) return original
+    modified = true
+    const payload = Buffer.from(lines.join('\n'))
+    return compressed
+      ? zstdCompressSync(payload, { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
+      : payload
+  })
+  if (modified) writeFileSync(path, Buffer.concat(rewritten))
 }

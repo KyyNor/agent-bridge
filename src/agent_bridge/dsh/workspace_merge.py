@@ -10,7 +10,6 @@ import http.cookiejar
 import json
 import os
 import secrets
-import sys
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
@@ -18,6 +17,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.agent_workspace.safe_files import write_managed_json_atomic
 from agent_bridge.core.domain import ValidationError
+from agent_bridge.dsh.profile_merge_runner import run_profile_merge
 
 
 class DshWorkspaceMerge:
@@ -142,7 +142,7 @@ class DshWorkspaceMerge:
         manifest = config_dir / ".agent-bridge-relocated-attachments.json"
         if not manifest.is_file() or manifest.is_symlink():
             return None
-        plugin = Path(__file__).with_name("relocated-attachments.mjs")
+        plugin = config_dir / "agent-bridge-relocated-attachments.mjs"
         overlay = config_dir / "agent-bridge-attachment-projection.yml"
         write_managed_json_atomic(
             overlay,
@@ -168,15 +168,9 @@ class DshWorkspaceMerge:
             suffix = secrets.token_hex(12)
             stage = stage_parent / ("profile-" + suffix)
             scratch = stage_parent / ("scratch-" + suffix)
-            from agent_bridge.dsh import profile_merge
-
-            result = self.dsh._launcher.run_once(
-                command=[sys.executable, profile_merge.__file__, str(self._profile(identity, "dsh", user)),
-                         str(source), str(stage), str(scratch)],
-                env={"HOME": str(identity.home), "PATH": os.environ.get("PATH", os.defpath)},
-                cwd=identity.home,
-                identity=identity,
-                timeout_seconds=180,
+            result = run_profile_merge(
+                self.dsh._launcher, identity, source=self._profile(identity, "dsh", user),
+                bots=source, stage=stage, scratch=scratch,
             )
             if result.returncode != 0:
                 code = result.stdout.strip()

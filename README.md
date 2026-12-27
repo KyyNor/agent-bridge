@@ -759,6 +759,8 @@ DSH Web、通用插件和 `@kadaliao/dsh-bots@0.26.1`。从未使用过旧 DSH B
 检查新工作台就绪，再持久化该用户的切换状态。两个入口之后路由到同一实例。
 个人网页终端仍使用原 DSH 终端服务。
 
+迁移在目标 Linux 用户身份下运行。该用户需要可执行 Python 3.10 或更新版本及 DSH 所用的 Node。Bridge 安装目录可以保持仅 root 可访问。
+
 合并后的个人 Web 数据位于 `~/.config/agent-bridge/dsh-merged/<business-user>/` 下；
 原来的 `~/.config/dsh/<business-user>/` 和
 `~/.config/dshbot/<business-user>/` 保留作为回滚数据。遇到同键异内容、无法合并

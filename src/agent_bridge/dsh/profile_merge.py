@@ -38,7 +38,7 @@ def project_key(path: str) -> str:
     chunks = []
     for segment in re.split(r"[/\\:]+", path):
         data = segment.encode("utf-16-be")
-        chars = [int.from_bytes(data[i:i + 2]) for i in range(0, len(data), 2)]
+        chars = [int.from_bytes(data[i:i + 2], "big") for i in range(0, len(data), 2)]
         chunks.append("".join(
             chr(code) if re.fullmatch(r"[a-zA-Z0-9._-]", chr(code)) else f"~{code:04X}"
             for code in chars
@@ -112,7 +112,7 @@ def _relocate_logs(tree: Path, source: Path, destination: Path, command: Path) -
                 raise MergeConflict("invalid_session_cwd")
             moved = relocate(cwd, source, destination)
             dirs.add(moved)
-            _log(command, log, directory.name, cwd, moved)
+            _log(command, log, directory.name, cwd, moved, str(source), str(destination))
         if len(dirs) != 1:
             raise MergeConflict("inconsistent_session_generations")
         parent = directory.parent.with_name(project_key(dirs.pop()))
@@ -428,6 +428,8 @@ def stage_profiles(dsh: Path, bots: Path, stage: Path, scratch: Path) -> None:
     _merge_tree(stage, scratch, scratch)
     shutil.rmtree(scratch)
     _write(stage / ".agent-bridge-relocated-attachments.json", manifest)
+    shutil.copyfile(Path(__file__).with_name("relocated-attachments.mjs"),
+                    stage / "agent-bridge-relocated-attachments.mjs")
     _sync_stage(stage)
 
 
