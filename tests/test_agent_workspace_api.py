@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -28,6 +29,26 @@ def client(wm_paths):
 def test_agents_catalog_requires_login(client) -> None:
     """Agent 目录必须鉴权：未识别调用者返回 401。"""
     assert client.get("/api/v1/agent-workspace/agents").status_code == 401
+
+
+def test_isolated_client_download_requires_login_and_serves_installed_file(client, wm_paths) -> None:
+    url = "/api/v1/agent-workspace/client/download"
+    headers = {"X-Agent-Bridge-User": "user1"}
+    assert client.get(url, headers=headers).status_code == 404
+
+    archive = wm_paths.root / "downloads" / "AgentBridgeClient-win32-x64.zip"
+    archive.parent.mkdir()
+    (archive.parent / "AgentBridgeClient.exe").write_bytes(b"MZ")
+    assert client.get(url, headers=headers).status_code == 404
+    with ZipFile(archive, "w") as portable:
+        portable.writestr("AgentBridgeClient-win32-x64/config.json", "{}")
+
+    assert client.get(url).status_code == 401
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    assert response.headers["content-disposition"] == 'attachment; filename="AgentBridgeClient-win32-x64.zip"'
+    assert response.content == archive.read_bytes()
 
 
 def test_agents_catalog_lists_all(client) -> None:

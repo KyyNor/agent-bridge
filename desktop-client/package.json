@@ -16,8 +16,9 @@
     "e2e": "node scripts/e2e-verify.mjs"
   },
   "devDependencies": {
+    "@electron-internal/extract-zip": "1.0.11",
     "@electron/get": "^5.1.1",
     "electron": "45.8.2",
-    "extract-zip": "^2.0.1"
+    "yazl": "3.3.1"
   }
 }

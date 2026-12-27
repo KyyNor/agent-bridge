@@ -32,14 +32,14 @@ function descriptor(agent: 'dsh' | 'pi' | 'dshbot' | 'orca', overrides: Record<s
   }
 }
 
-test('界面模式按钮顺序为远程浏览器 → 网页终端 → Web 工作台，Web 工作台禁用并展示原因', () => {
+test('界面模式按钮顺序为远程浏览器 → Web 工作台 → 网页终端，Web 工作台禁用并展示原因', () => {
   const view = readSrc('src/views/workspace/WorkspaceView.vue')
-  assert.deepEqual(WORKSPACE_MODE_ORDER, ['browser', 'terminal', 'web'])
+  assert.deepEqual(WORKSPACE_MODE_ORDER, ['browser', 'web', 'terminal'])
   // 按钮由共享顺序常量生成，模板统一渲染禁用状态与提示。
   assert.match(view, /WORKSPACE_MODE_ORDER\.map\(value => \(\{ value, \.\.\.byMode\[value\] \}\)\)/)
   assert.match(view, /v-for="option in modeButtons"/)
   assert.match(view, /v-for="option in modeHints"/)
-  // Web 工作台位于末尾且禁用原因来自 currentWebWorkspaceUnavailableReason。
+  // Web 工作台位于中间且禁用原因来自 currentWebWorkspaceUnavailableReason，下载按钮为独立链接。
   assert.match(view, /web: \{[\s\S]*?label: 'Web 工作台'[\s\S]*?disabled: !!webUnavailableReason[\s\S]*?workspace-web-unavailable[\s\S]*?text-warning-soft-fg/)
   // 远程浏览器与网页终端各自根据可用性和 Agent 能力禁用并说明原因。
   assert.match(view, /browser: \{[\s\S]*?disabled: !browserAvailable\.value[\s\S]*?workspace-browser-unavailable/)

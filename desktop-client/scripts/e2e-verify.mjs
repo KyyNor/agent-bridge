@@ -56,13 +56,9 @@ function runSync(command, args, options = {}) {
 function startMockServer() {
   let hits = 0;
   const requests = [];
+  // 仅记录被测客户端产生的真实外联；统计由父进程直接读内存，不通过 HTTP /__stats，
+  // 避免测试进程自身的统计请求混入或需要排除。
   const server = http.createServer((req, res) => {
-    if (req.url === '/__stats') {
-      const body = JSON.stringify({ hits, requests });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(body);
-      return;
-    }
     hits += 1;
     requests.push(`${req.method} ${req.url}`);
     const body = 'external-mock-response';
@@ -81,6 +77,114 @@ function startMockServer() {
       });
     });
   });
+}
+
+function startRedirectServer(mockUrl) {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redirect') {
+      res.writeHead(302, { Location: `${mockUrl}redirect-target` });
+      res.end();
+      return;
+    }
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body>ok</body></html>');
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('not found');
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      const address = server.address();
+      const port = address.port;
+      resolve({
+        port,
+        origin: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+
+function analyzeNetlog(netlogPath, targetHost, options = {}) {
+  if (!netlogPath || !fs.existsSync(netlogPath)) {
+    return { available: false, ok: false, error: '未生成 netlog' };
+  }
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(netlogPath, 'utf8'));
+  } catch (error) {
+    return { available: false, ok: false, error: `netlog 解析失败：${error.message}` };
+  }
+  const types = (data.constants && data.constants.logEventTypes) || {};
+  const namesById = new Map();
+  for (const [name, id] of Object.entries(types)) namesById.set(id, name);
+  const nameOf = (id) => namesById.get(id) || namesById.get(Number(id)) || `type:${id}`;
+  const dnsTransactions = [];
+  const resolverRequests = [];
+  const unexpectedResolverHosts = [];
+  const nonTargetSocketAddresses = [];
+  let socketEventCount = 0;
+  const target = String(targetHost || '').toLowerCase();
+  for (const event of data.events || []) {
+    const name = String(nameOf(event && event.type) || '');
+    const params = (event && event.params) || {};
+    if (/^DNS_TRANSACTION/.test(name)) {
+      dnsTransactions.push({ type: name, params });
+    }
+    if (name === 'HOST_RESOLVER_MANAGER_REQUEST' && typeof params.host === 'string') {
+      resolverRequests.push(params.host);
+      const normalized = params.host
+        .replace(/^https?:\/\//i, '')
+        .replace(/^\[/, '')
+        .replace(/\].*$/, '')
+        .replace(/:\d+.*$/, '')
+        .toLowerCase();
+      if (normalized !== '~notfound' && normalized !== target) {
+        unexpectedResolverHosts.push(params.host);
+      }
+    }
+    if (['TCP_CONNECT_ATTEMPT', 'UDP_CONNECT', 'SOCKET_CONNECT'].includes(name) && typeof params.address === 'string') {
+      socketEventCount += 1;
+      const address = params.address;
+      const match = /^\[?([^\]]+?)\]?:(\d+)$/.exec(address);
+      const host = (match ? match[1] : address).toLowerCase();
+      if (host !== target) {
+        nonTargetSocketAddresses.push(`${name}:${address}`);
+      }
+    }
+  }
+  const uniqueNonTarget = [...new Set(nonTargetSocketAddresses)];
+  const mappedToNotFound = resolverRequests.some((host) => host.includes('~notfound'));
+  // Chromium HostResolverManager 的 IPv6 可达性检查会创建 UDP connect 套接字到固定 DNS 地址，
+  // 不发送任何报文；单列记录，不计入已建立连接（lsof 另行验证真实连接/监听）。
+  const ipv6ReachabilityProbe = uniqueNonTarget.filter((entry) =>
+    entry.includes('2001:4860:4860::8888'),
+  );
+  const unexpectedSocketAddresses = uniqueNonTarget.filter(
+    (entry) => !entry.includes('2001:4860:4860::8888'),
+  );
+  return {
+    available: true,
+    dnsTransactions: dnsTransactions.length,
+    resolverRequests: [...new Set(resolverRequests)],
+    unexpectedResolverHosts,
+    socketEventCount,
+    nonTargetSocketAddresses: uniqueNonTarget,
+    ipv6ReachabilityProbe,
+    unexpectedSocketAddresses,
+    mappedToNotFound,
+    requireNotFound: options.requireNotFound === true,
+    ok:
+      dnsTransactions.length === 0 &&
+      unexpectedResolverHosts.length === 0 &&
+      unexpectedSocketAddresses.length === 0 &&
+      (options.requireNotFound !== true || mappedToNotFound),
+  };
 }
 
 function resolveAgentBridgeBin() {
@@ -124,6 +228,7 @@ async function main() {
   const reportPath = path.join(tempRoot, 'e2e-report.json');
   const electronLogPath = path.join(tempRoot, 'electron.log');
   let mock = null;
+  let redirectServer = null;
   let electronLog = '';
 
   const cleanup = async () => {
@@ -131,6 +236,13 @@ async function main() {
     if (mock) {
       try {
         await mock.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (redirectServer) {
+      try {
+        await redirectServer.close();
       } catch {
         /* ignore */
       }
@@ -145,6 +257,7 @@ async function main() {
       'utf8',
     );
     mock = await startMockServer();
+    redirectServer = await startRedirectServer(`http://127.0.0.1:${MOCK_PORT}/`);
 
     console.log(`[e2e] 启动真实 Agent Bridge：${origin}（测试根目录 ${serverRoot}）`);
     const bin = resolveAgentBridgeBin();
@@ -174,30 +287,36 @@ async function main() {
     fs.mkdirSync(clientUserData, { recursive: true });
 
     const probeConfig = {
-      origin: `http://127.0.0.1:${SERVER_PORT}`,
-      host: '127.0.0.1',
+      origin,
+      host: lanIp,
       port: SERVER_PORT,
-      proxyBypassRule: `127.0.0.1:${SERVER_PORT}`,
+      proxyBypassRule: `${lanIp}:${SERVER_PORT}`,
     };
 
+    const mainNetlogPath = path.join(tempRoot, 'main-netlog.json');
     const env = {
       ...process.env,
+      AGENT_BRIDGE_CLIENT_TEST_MODE: '1',
       AGENT_BRIDGE_CLIENT_CONFIG: clientConfigPath,
+      AGENT_BRIDGE_CLIENT_E2E_NETLOG: mainNetlogPath,
       AGENT_BRIDGE_CLIENT_USER_DATA: clientUserData,
       AGENT_BRIDGE_CLIENT_E2E_SCRIPT: path.join(desktopRoot, 'test', 'e2e-driver.js'),
       AGENT_BRIDGE_CLIENT_E2E_OUTPUT: reportPath,
       AGENT_BRIDGE_CLIENT_E2E_ORIGIN: origin,
       AGENT_BRIDGE_CLIENT_E2E_HANDOFF_URL: handoff.handoff_url,
       AGENT_BRIDGE_CLIENT_E2E_MOCK_URL: `http://127.0.0.1:${MOCK_PORT}/`,
-      AGENT_BRIDGE_CLIENT_E2E_MOCK_STATS_URL: `http://127.0.0.1:${MOCK_PORT}/__stats`,
       AGENT_BRIDGE_CLIENT_E2E_PROBE_CONFIG: JSON.stringify(probeConfig),
-      AGENT_BRIDGE_CLIENT_E2E_PROBE_ALLOWED_URL: `http://127.0.0.1:${SERVER_PORT}/health`,
+      AGENT_BRIDGE_CLIENT_E2E_PROBE_ALLOWED_URL: `${origin}/health`,
       AGENT_BRIDGE_CLIENT_E2E_PROBE_BLOCKED_URL: `http://127.0.0.1:${MOCK_PORT}/probe`,
     };
 
     console.log('[e2e] 启动真实 Electron 隔离客户端…');
+    let mockHitsPeak = 0;
+    const pollHits = setInterval(() => {
+      mockHitsPeak = Math.max(mockHitsPeak, mock.getHits());
+    }, 100);
     const exitCode = await new Promise((resolve, reject) => {
-      const child = spawn(electronPath, [desktopRoot], {
+      const child = spawn(electronPath, [path.join(desktopRoot, 'test', 'e2e-main.js')], {
         cwd: desktopRoot,
         env,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -225,19 +344,161 @@ async function main() {
         resolve({ code, signal });
       });
     });
+    clearInterval(pollHits);
+    mockHitsPeak = Math.max(mockHitsPeak, mock.getHits());
     fs.writeFileSync(electronLogPath, electronLog, 'utf8');
 
     if (!fs.existsSync(reportPath)) {
       throw new Error(`Electron 未写出报告（退出=${JSON.stringify(exitCode)}）\n${electronLog.slice(-2000)}`);
     }
     const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    report.checks.netlog = analyzeNetlog(mainNetlogPath, lanIp, { requireNotFound: true });
     report.checks.mockHitsAfterRun = mock.getHits();
     report.checks.mockRequestsAfterRun = mock.getRequests();
+    report.checks.mockHitsPeakDuringRun = mockHitsPeak;
+
+    // 生产（非测试模式）环境保护：即使外部环境变量设置了 E2E 脚本与配置文件路径，
+    // 未显式测试模式时也不得加载测试脚本或覆盖配置路径。
+    const prodMarker = path.join(tempRoot, 'prod-e2e-marker.txt');
+    const prodScript = path.join(tempRoot, 'prod-e2e-script.js');
+    fs.writeFileSync(
+      prodScript,
+      `const fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(prodMarker)}, 'loaded');\n`,
+      'utf8',
+    );
+    const prodEnv = { ...process.env, ...env };
+    delete prodEnv.AGENT_BRIDGE_CLIENT_TEST_MODE;
+    prodEnv.AGENT_BRIDGE_CLIENT_E2E_SCRIPT = prodScript;
+    prodEnv.AGENT_BRIDGE_CLIENT_CONFIG = clientConfigPath;
+    prodEnv.AGENT_BRIDGE_CLIENT_USER_DATA = path.join(tempRoot, 'prod-user-data');
+    console.log('[e2e] 验证非测试模式下环境变量测试入口被忽略…');
+    let prodLog = '';
+    const prodChild = spawn(electronPath, [desktopRoot], {
+      cwd: desktopRoot,
+      env: prodEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    prodChild.stdout.on('data', (chunk) => {
+      prodLog += chunk.toString();
+    });
+    prodChild.stderr.on('data', (chunk) => {
+      prodLog += chunk.toString();
+    });
+    const prodResult = await new Promise((resolve) => {
+      let finished = false;
+      const done = (value) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => {
+        try {
+          prodChild.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        done({ killedByHarness: true });
+      }, 4000);
+      prodChild.on('error', (error) => done({ error: String(error && error.message || error) }));
+      prodChild.on('exit', (code, signal) => done({ exitedEarly: true, code, signal }));
+    });
+    const prodMarkerCreated = fs.existsSync(prodMarker);
+    // 必须证明生产进程真实启动并保持存活到测试结束（不是启动即失败），且测试脚本未被执行。
+    const productionEnvGate = {
+      markerCreated: prodMarkerCreated,
+      result: prodResult,
+      stayedAlive: prodResult.killedByHarness === true,
+      logTail: prodLog.slice(-1000),
+      ok: prodResult.killedByHarness === true && !prodMarkerCreated,
+    };
+    if (!productionEnvGate.ok) {
+      console.error('[e2e] 生产门禁失败：', JSON.stringify(productionEnvGate));
+    }
+
+    // 真实重定向验证：目标服务器 302 指向白名单外地址，必须在 will-redirect 阻断。
+    const redirectConfigPath = path.join(tempRoot, 'redirect-config.json');
+    const redirectReportPath = path.join(tempRoot, 'redirect-report.json');
+    const redirectUserData = path.join(tempRoot, 'redirect-user-data');
+    fs.writeFileSync(
+      redirectConfigPath,
+      JSON.stringify({ serverUrl: redirectServer.origin }, null, 2),
+      'utf8',
+    );
+    fs.mkdirSync(redirectUserData, { recursive: true });
+    const redirectNetlogPath = path.join(tempRoot, 'redirect-netlog.json');
+    const redirectEnv = {
+      ...process.env,
+      AGENT_BRIDGE_CLIENT_TEST_MODE: '1',
+      AGENT_BRIDGE_CLIENT_CONFIG: redirectConfigPath,
+      AGENT_BRIDGE_CLIENT_E2E_NETLOG: redirectNetlogPath,
+      AGENT_BRIDGE_CLIENT_USER_DATA: redirectUserData,
+      AGENT_BRIDGE_CLIENT_E2E_SCRIPT: path.join(desktopRoot, 'test', 'e2e-redirect-driver.js'),
+      AGENT_BRIDGE_CLIENT_E2E_OUTPUT_REDIRECT: redirectReportPath,
+      AGENT_BRIDGE_CLIENT_E2E_REDIRECT_ORIGIN: redirectServer.origin,
+      AGENT_BRIDGE_CLIENT_E2E_REDIRECT_MOCK_TARGET: `127.0.0.1:${MOCK_PORT}`,
+    };
+    console.log('[e2e] 启动真实 Electron 验证重定向阻断…');
+    let redirectLog = '';
+    const redirectExit = await new Promise((resolve, reject) => {
+      const child = spawn(electronPath, [path.join(desktopRoot, 'test', 'e2e-main.js')], {
+        cwd: desktopRoot,
+        env: redirectEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        reject(new Error('Electron 重定向 E2E 超时（30 秒）'));
+      }, 30000);
+      child.stdout.on('data', (chunk) => {
+        redirectLog += chunk.toString();
+      });
+      child.stderr.on('data', (chunk) => {
+        redirectLog += chunk.toString();
+      });
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.on('exit', (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal });
+      });
+    });
+    if (!fs.existsSync(redirectReportPath)) {
+      throw new Error(`重定向 E2E 未写出报告（退出=${JSON.stringify(redirectExit)}）\n${redirectLog.slice(-2000)}`);
+    }
+    const redirectReport = JSON.parse(fs.readFileSync(redirectReportPath, 'utf8'));
+    const redirectNetlog = analyzeNetlog(redirectNetlogPath, '127.0.0.1');
+    const redirectE2E = {
+      exit: redirectExit,
+      ok: redirectReport.ok === true && redirectExit.code === 0 && redirectNetlog.ok === true,
+      checks: { ...redirectReport.checks, netlog: redirectNetlog },
+      errors: redirectReport.errors,
+    };
+    if (!redirectE2E.ok) {
+      console.error('[e2e] 重定向 E2E 日志尾部：\n' + redirectLog.slice(-2000));
+    }
 
     console.log('\n[e2e] 验证结果摘要：');
     const summary = {
-      ok: report.ok && exitCode.code === 0 && mock.getHits() === 0,
+      ok:
+        report.ok &&
+        exitCode.code === 0 &&
+        mock.getHits() === 0 &&
+        mockHitsPeak === 0 &&
+        productionEnvGate.ok &&
+        report.checks.netlog &&
+        report.checks.netlog.ok === true &&
+        redirectE2E.ok,
       electronExit: exitCode,
+      productionEnvGate,
+      redirectE2E,
+      netlog: report.checks.netlog,
       origin,
       osClipboardAvailable: report.checks.osClipboardAvailable,
       clipboardCleared: report.checks.clipboardCleared,
@@ -266,6 +527,15 @@ async function main() {
       blockCountAfter: report.checks.blockCountAfter,
       blockedTargets: report.checks.blockedTargets,
       mockHits: mock.getHits(),
+      mockHitsPeak,
+      listeningSockets: report.checks.listeningSockets,
+      nonTargetConnections: report.checks.nonTargetConnections,
+      commandLineSwitches: report.checks.commandLineSwitches,
+      subframeBlocked: report.checks.subframeBlocked,
+      webRtcDisabled: report.checks.webRtcDisabled,
+      iframeWebRtcDisabled: report.checks.iframeWebRtcDisabled,
+      downloadBlocked: report.checks.downloadBlocked,
+      blockedEvidence: report.checks.blockedEvidence,
       shell: {
         status: report.checks.shell && report.checks.shell.status,
         badgeText: report.checks.shell && report.checks.shell.badgeText,
@@ -285,7 +555,7 @@ async function main() {
       console.error('[e2e] 完整报告：', JSON.stringify(report, null, 2).slice(0, 4000));
     }
     if (!summary.ok) {
-      throw new Error(`E2E 断言未全部通过（electron code=${exitCode.code}, mockHits=${mock.getHits()}）`);
+      throw new Error(`E2E 断言未全部通过（electron code=${exitCode.code}, mockHits=${mock.getHits()}, prodEnvGate=${productionEnvGate.ok}, redirect=${redirectE2E.ok}）`);
     }
     console.log('\n[e2e] 全部通过');
   } finally {

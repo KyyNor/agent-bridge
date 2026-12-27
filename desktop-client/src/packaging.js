@@ -174,12 +174,13 @@ const PORTABLE_README = `Agent Bridge 隔离客户端（Windows x64 绿色版）
      "serverUrl": "http://192.168.0.118:8765"
    }
    只允许 http://<IPv4 或 IPv6>:<端口>，禁止填写域名 / localhost / https。
-2. 双击 AgentBridgeClient.exe 启动。
-3. 首次启动如未登录，请在普通浏览器打开 Agent Bridge「Agent 工作台」，选择「Web 工作台」
-   并点击「复制隔离客户端链接」，然后切回本窗口；客户端会自动识别剪贴板并打开工作台。
+2. 双击 AgentBridgeClient.exe 启动，客户端会停在「等待直达链接」页，不会自动打开 Agent Bridge 首页。
+3. 在普通浏览器打开 Agent Bridge「Agent 工作台」，选择「Web 工作台」并点击
+   「复制隔离客户端链接」，复制后客户端会自动识别剪贴板并打开工作台（无需切换窗口）。
    也可以点击顶栏「粘贴直达」或按 Ctrl+Alt+V（或 Ctrl+Shift+L）手动粘贴。
 4. 客户端只允许访问 config.json 中的单 IP 单端口，其它域名/IP/端口与协议一律拦截。
-   顶栏右侧显示拦截计数，点击可查看最近被拦截的外联记录。
+   顶栏右侧显示拦截计数，点击可查看最近被拦截的外联记录；月亮/太阳按钮切换白天/黑夜模式。
+   工作台自带顶栏已合并进标签栏，标签标题显示当前工作台名称，刷新与关闭使用顶栏按钮。
 5. 绿色版不写注册表；用户数据保存在系统用户目录下的 agent-bridge-desktop-client 文件夹，
    删除该目录即可完全重置登录态与标签记录。
 `;
@@ -192,6 +193,7 @@ function writePortableReadme(targetDir, options = {}) {
   fs.writeFileSync(targetPath, content, 'utf8');
   return { path: targetPath, content };
 }
+
 
 module.exports = {
   PLACEHOLDER_SERVER_URL,

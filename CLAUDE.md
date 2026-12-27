@@ -263,20 +263,25 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 不可用时展示错误与「返回工作台入口」。状态查询、停止与远程浏览器会话路由保持不变。
 
 **专用隔离客户端（`desktop-client/`）**：独立 Electron 工程，不参与根 Python 与前端构建。
-`config.js` 按 `AGENT_BRIDGE_CLIENT_CONFIG` > 打包态 `.exe` 同目录 > 开发态 `desktop-client/config.json`
-读取并校验单点 `http://<IP>:<端口>`（仅允许 `net.isIP !== 0` 裸 IP，拒绝域名/`localhost`/https/凭据/路径/查询，
-缺失或占位符时显示中文配置指引页并全拒网）。网络死锁分四层：L1 `switches.js` 在 `whenReady` 前注入
-`host-resolver-rules`（`MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` 及非回环目标 IP 排除，零 DNS 查询）、
-`disable_non_proxied_udp`、后台联网禁用与 `unsafely-treat-insecure-origin-as-secure`；L2 `networkLock.js`
-启动本机 `127.0.0.1:0` 403 阻断代理（HTTP/`CONNECT`/`UPGRADE` 均直接 403 关闭）并配合
-`proxyBypassRules: '<-loopback>;<IP>:<端口>'` 与 `webRequest.onBeforeRequest` 白名单（仅放行同源 `http:`/`ws:`/`blob:` 及
-`data:`/`about:blank`），同时去掉 `Electron/` 段并追加 `AgentBridgeClient/1.0` UA 到 session、`WebContentsView`
-与请求头；L3 `tabManager.js`/`clientApp.js` 拦截非同源导航/重定向/下载与外部弹窗（同源 `window.open` 转顶栏新标签，
-全项目禁止 `shell.openExternal` 并移除默认 Help 外链菜单），仅对允许源放行剪贴板读写权限；顶栏壳层运行在独立无网
-`agent-bridge-shell` 分区，通过 `ResizeObserver` 同步顶栏/提示条/弹层高度以防 `WebContentsView` 遮挡。
-`clipboardWatch.js` 在窗口 `focus` 时识别 `/agent-client/bootstrap?ticket=...`（SHA-256 摘要去重，最多 200 条），
-命中后清空原剪贴板并直达工作台，顶栏保留手动粘贴兜底。`scripts/package-win.mjs` 通过 `@electron/get` 与
-`extract-zip` 在 macOS/Linux 上无 Wine 直接交叉装配 `release/AgentBridgeClient-win32-x64/`（含同目录 `config.json` 与 `使用说明.txt`）。
+`config.js` 只读固定路径（打包态 `.exe` 同目录、开发态 `desktop-client/config.json`，忽略所有环境变量覆盖），
+校验单个 `http://<规范 IPv4/IPv6>:<端口>`：按 CIDR 拒绝域名/`localhost`/https/凭据/路径/查询、十进制/十六进制/八进制/简写 IPv4、
+非规范 IPv6 表示、未指定/广播/组播/保留/文档/丢弃专用地址（含 `100::/64`、`3fff::/20`、`2001:db8::/32`、`0.0.0.0/8`、
+`100.64.0.0/10`、`198.18.0.0/15`），保留 RFC1918 私有地址、回环与正常全局单播；配置缺失/占位符/无效时显示中文配置指引页并全拒网。
+网络与执行死锁：L1 `switches.js` 仅保留已在 Electron 45.8.2 Windows 发行 exe 核实的 `host-resolver-rules`
+（`MAP * ~NOTFOUND, EXCLUDE <目标IP>`，零 DNS）、`disable-quic` 与 `unsafely-treat-insecure-origin-as-secure`，并在启动时校验
+开关生效及 `localhost` 解析自检必须返回 `ERR_NAME_NOT_RESOLVED`（否则 fail-closed）；L2 `networkLock.js` **不启动任何本地监听端口**，
+使用固定死胡同代理 `http://0.0.0.0:0`（端口 0 不可连接，不依赖假定无监听）与仅含 `<-loopback>;<目标IP>:<端口>` 的精确旁路规则，
+经 `resolveProxy` 自检确认精确目标 `DIRECT`、同 IP 其它端口/域名均为 `PROXY 0.0.0.0:0` 且无 `DIRECT` 回退，叠加
+`webRequest.onBeforeRequest` 白名单（仅同源 `http:`/`ws:`、同源 `blob:` 与 `data:`/`about:blank`）、UA `AgentBridgeClient/1.0`
+（移除 `Electron/`）、无扩展与关闭拼写检查；L3 `tabManager.js`/`clientApp.js` 拦截主帧/子帧/重定向/外部弹窗（同源 `window.open`
+转顶栏新标签，全项目禁止 `shell.openExternal` 并移除默认外链菜单）、下载完整 `getURLChain()` fail-closed、剪贴板权限白名单，
+并通过 `webContents.setWebRTCIPHandlingPolicy` 与 CDP `Page.addScriptToEvaluateOnNewDocument` +
+`Target.setAutoAttach(waitForDebuggerOnStart)` 在主帧/子帧/OOPIF/worker 等全部 target 脚本执行前移除 WebRTC 入口，
+注入失败、脚本校验失败或 debugger detach 立即关闭标签；壳层运行在独立无网 `agent-bridge-shell` 分区，通过 `ResizeObserver`
+同步顶栏/提示条/弹层高度；生产入口 `src/main.js` 不包含/不读取任何 E2E 测试环境变量与测试脚本，测试入口独立在
+`test/e2e-main.js`（不进入生产包）；`clipboardWatch.js` 识别 `/agent-client/bootstrap?ticket=...`（SHA-256 摘要去重，命中后清空原剪贴板），
+顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过 `@electron/get` 与 `@electron-internal/extract-zip` 无 Wine 交叉装配 Windows x64 绿色版，
+支持 `--output-dir` 输出到独立目录（避免覆盖旧包）。`scripts/package-verify.mjs` 校验源码一致、无测试入口与关键开关字符串后，打包器输出完整的 `AgentBridgeClient-win32-x64.zip`，部署到 `<AGENT_BRIDGE_ROOT>/downloads/` 供登录用户下载。
 
 架构分两层：
 

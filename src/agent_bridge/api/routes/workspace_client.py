@@ -5,13 +5,14 @@ from __future__ import annotations
 import html
 import logging
 from datetime import timedelta
+from pathlib import Path
 from urllib.parse import urlencode
 
 import jwt
 from fastapi import APIRouter, Depends, Query, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
-from agent_bridge.access_control.identity import RequestIdentityResolver
+from agent_bridge.access_control.identity import ActorIdentity, RequestIdentityResolver
 from agent_bridge.agent_workspace.client_handoff import (
     CLIENT_HANDOFF_BOOTSTRAP_PATH,
     CLIENT_HANDOFF_SESSION_TTL_MINUTES,
@@ -28,10 +29,14 @@ from agent_bridge.agent_workspace.web_mode import (
 )
 from agent_bridge.api.routes.workspace_terminal import require_same_origin
 from agent_bridge.api.schemas import WorkspaceClientHandoffRequest
-from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable
+from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable, NotFound
 from agent_bridge.core.timeutil import utc_now
 
 logger = logging.getLogger(__name__)
+
+# 运维将完整的 Windows 绿色版 ZIP 放在此路径。
+CLIENT_DOWNLOAD_FILENAME = "AgentBridgeClient-win32-x64.zip"
+CLIENT_DOWNLOAD_RELPATH = Path("downloads") / CLIENT_DOWNLOAD_FILENAME
 
 
 def _client_error_html(message: str, *, status_code: int = 400) -> HTMLResponse:
@@ -153,5 +158,27 @@ def create_client_routes(service, identity_resolver: RequestIdentityResolver) ->
             entry.get("next_path"),
         )
         return response
+
+    @router.get("/api/v1/agent-workspace/client/download")
+    def download_client(current_identity: ActorIdentity = Depends(identity)) -> FileResponse:
+        """下载完整的隔离客户端 Windows 绿色版 ZIP。"""
+        path = service.paths.root / CLIENT_DOWNLOAD_RELPATH
+        if not path.is_file():
+            logger.warning(
+                "隔离客户端绿色版 ZIP 不存在 path=%s user=%s", path, current_identity.user_id
+            )
+            raise NotFound(
+                f"隔离客户端绿色版 ZIP 尚未上传，请将文件放到 {CLIENT_DOWNLOAD_RELPATH.as_posix()}"
+            )
+        logger.info(
+            "隔离客户端绿色版 ZIP 下载 user=%s size=%s",
+            current_identity.user_id,
+            path.stat().st_size,
+        )
+        return FileResponse(
+            path,
+            media_type="application/zip",
+            filename=CLIENT_DOWNLOAD_FILENAME,
+        )
 
     return router

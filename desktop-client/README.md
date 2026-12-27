@@ -11,12 +11,13 @@ desktop-client/
 ├── src/
 │   ├── main.js              # 主进程入口：加载配置、在 ready 前应用 L1 开关
 │   ├── config.js            # config.json 路径解析与严格单 IP 目标校验
-│   ├── switches.js          # L1 内核参数（host-resolver-rules / WebRTC / 安全上下文）
-│   ├── networkLock.js       # L2 403 阻断代理、Proxy 规则、webRequest 白名单与 UA 注入
+│   ├── switches.js          # L1 内核参数（零 DNS / WebRTC / 预取 / DoH / 后台联网关闭）
+│   ├── networkLock.js       # L2 无监听死胡同代理、webRequest 白名单、URL/下载链校验与 UA 注入
 │   ├── clipboardWatch.js    # 剪贴板自动识别 /agent-client/bootstrap?ticket=... 与手动粘贴兜底
-│   ├── tabManager.js        # WebContentsView 多标签页生命周期、导航/弹窗守卫与持久化
-│   ├── clientApp.js         # 顶栏壳层窗口、菜单清理、权限/下载锁与 IPC
+│   ├── tabManager.js        # WebContentsView 多标签页生命周期、主/子帧导航守卫、WebRTC 封堵与持久化
+│   ├── clientApp.js         # 顶栏壳层窗口、菜单清理、权限/下载链锁与 IPC
 │   ├── packaging.js         # server.toml 读取与绿色版 config.json / 使用说明.txt 生成
+│   ├── assets/              # 主题应用图标（sol-06 三向折片 light/dark PNG，512/256 RGBA）
 │   └── shell/               # 40px 深色极简顶栏壳层（独立本地无网 Session）
 ├── scripts/
 │   ├── package-win.mjs      # macOS/Linux/Windows 通用：交叉装配 Windows x64 绿色版
@@ -24,31 +25,37 @@ desktop-client/
 └── test/                    # Node 内置 node --test 单元测试与 E2E 驱动
 ```
 
-## 安全边界（四层单点死锁）
+## 安全边界（分层单点死锁）
 
-1. **L1 内核参数**（`app.whenReady()` 前注入）：
-   - `host-resolver-rules`：`MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`（非回环目标 IP 追加 `EXCLUDE <IP>`，所有域名在 OS DNS 之前判死，零 DNS 查询）；
-   - `force-webrtc-ip-handling-policy=disable_non_proxied_udp`，关闭后台联网、组件更新、同步、翻译与 ping；
-   - `unsafely-treat-insecure-origin-as-secure=<config.origin>`，保证纯 HTTP 内网 IP 下 `window.isSecureContext === true`（Orca `crypto.subtle` 与原生剪贴板可用）。
-2. **L2 403 阻断代理 + `webRequest` 双锁**：
-   - 本机 `127.0.0.1:0` 极简阻断代理，对任何 HTTP / `CONNECT` / `UPGRADE` 请求直接回 `403 Forbidden` 并断开，不发任何出站 socket 或 DNS；
-   - 工作台分区（`persist:agent-bridge-workspace`）与默认分区均设 `fixed_servers` 代理 + `proxyBypassRules: '<-loopback>;<IP>:<端口>'`，叠加 `onBeforeRequest` 仅放行同源 `http:`/`ws:`/`blob:` 及 `data:`/`about:blank`；
+1. **L1 已验证内核开关**（`app.whenReady()` 前注入，`src/switches.js`）：
+   - 经核对 Electron 45.8.2 / Chromium 156 Windows 发行 exe 二进制，仅保留实际嵌入并生效的开关：`host-resolver-rules`（`MAP * ~NOTFOUND`，仅追加 `EXCLUDE <目标IP>`；所有域名与其它 IP 字面量在 OS DNS/DoH 之前判死，零 DNS 查询）、`disable-quic` 与 `unsafely-treat-insecure-origin-as-secure=<config.origin>`；
+   - 运行时校验开关已写入当前进程，未生效即 fail-closed 退出；`localhost` 运行时自检必须返回 `ERR_NAME_NOT_RESOLVED`；
+   - 其它在 Electron 45.8.2 二进制中不存在/未生效的 Chrome 专属开关（`disable-background-networking`、`disable-component-update`、`force-webrtc-ip-handling-policy`、`dns-over-https-mode`、`dns-prefetch-disable`、`disable-preconnect` 等）已移除，不再依赖，改由下述运行时原生策略承担。
+2. **L2 无监听死胡同代理 + `webRequest` 双锁**（`src/networkLock.js`）：
+   - **不启动任何本地监听端口**：非目标请求经 Chromium `fixed_servers` 指向 `http://0.0.0.0:0`（端口 0 不可连接，不依赖某个本机端口空闲），代理旁路规则仅含 `<-loopback>` 与精确 `目标IP:端口`（绝不放宽到整个 IP 或所有端口）；
+   - 启动时经 `session.resolveProxy` 自检：精确目标（HTTP/WS）必须 `DIRECT`，同 IP 其它端口、其它地址与域名必须为 `PROXY 0.0.0.0:0` 且无 `DIRECT` 回退，否则 fail-closed 退出；
+   - 叠加 `webRequest.onBeforeRequest` 白名单（仅放行同源 `http:`/`ws:`、同源 `blob:` 及 `data:`/`about:blank`）与 `AgentBridgeClient/1.0` UA（移除 `Electron/`）；确认无已加载扩展并关闭拼写检查；
    - 顶栏壳层使用独立 `agent-bridge-shell` 分区，仅放行本地 `src/shell/` 文件，禁止一切网络请求。
-3. **L3 导航、弹窗、权限、下载与菜单锁**：
-   - 拦截非同源 `will-navigate`、`will-redirect` 与 `will-download`；
-   - 同源 `window.open` 在当前窗口新开顶部标签页，非同源直接拒绝并计入拦截记录；全项目禁止 `shell.openExternal`；
-   - 仅对允许源放行剪贴板读写权限，移除默认 Help 外链菜单。
-4. **专属 UA**：
-   - 从 Chromium 默认 UA 去掉 `Electron/...`，保留 `Chrome/...`，追加 `AgentBridgeClient/1.0`，覆盖 `session`、`WebContentsView` 与 `onBeforeSendHeaders`。
+3. **L3 导航、子帧、弹窗、权限、下载链与 WebRTC 锁**（`src/clientApp.js`、`src/tabManager.js`）：
+   - 同时监听 `will-frame-navigate`、`will-navigate`、`will-redirect`，覆盖主帧与所有子帧，任何非白名单导航/重定向一律阻断并记录；守卫未生效时任何非 `about:blank` 导航直接 fail-closed；
+   - 同源 `window.open` 在当前窗口新开顶部标签页（新标签同样先装守卫再加载），非同源直接拒绝并计入拦截记录；全项目禁止 `shell.openExternal`；
+   - 下载严格校验 `getURL()` 与完整 `getURLChain()`（含所有重定向）；任一读取失败、链为空或任一项不在白名单即取消下载（fail-closed）；
+   - WebRTC 双重封堵：每个 `WebContents` 调用原生 `setWebRTCIPHandlingPolicy('disable_non_proxied_udp')` 并读取校验，同时通过 CDP `Page.addScriptToEvaluateOnNewDocument` + `Target.setAutoAttach(waitForDebuggerOnStart)` 在主帧、子帧、OOPIF、worker 等全部 target 脚本执行前移除 `RTCPeerConnection`/`RTCDataChannel`/`getUserMedia`/`mediaDevices`；注入失败、脚本校验失败或 debugger 被 detach 均立即关闭标签（fail-closed）；
+   - 仅对允许源放行剪贴板读写权限，移除默认 Help 外链菜单；全局 `web-contents-created` 默认禁止新窗口并施加 WebRTC 策略。
+4. **测试构建与生产构建分离**：
+   - 生产入口 `src/main.js` 与生产包不包含、不读取任何 E2E 测试脚本/配置/userData/netlog 环境变量；测试专用入口在 `test/e2e-main.js`（不进入打包目录）；
+   - `scripts/package-win.mjs` 打包后执行 `scripts/package-verify.mjs` 校验：包内源码与当前 `src/` 逐字节一致、无 `test/`/`scripts/` 或测试环境变量、Windows exe 内含关键开关字符串。
 
 ## 配置与启动
 
-配置文件读取优先级：
+配置文件读取优先级固定为：
 
-1. 环境变量 `AGENT_BRIDGE_CLIENT_CONFIG`；
-2. 打包态：可执行文件同目录 `config.json`；开发态：`desktop-client/config.json`。
+1. 打包态：可执行文件同目录 `config.json`；
+2. 开发态：`desktop-client/config.json`。
 
-格式（仅允许 `http://<IPv4 或 IPv6>:<端口>`，严格拒绝一切域名、`localhost`、`https://`、凭据、路径与查询参数）：
+生产与开发都忽略任何环境变量覆盖（测试专用 `test/e2e-main.js` 才读取 `AGENT_BRIDGE_CLIENT_CONFIG` 等测试变量）。
+
+格式（仅允许 `http://<规范 IPv4 或规范 IPv6>:<端口>`，严格按 CIDR 校验：拒绝一切域名、`localhost`、`https://`、凭据、路径与查询参数，十进制/十六进制/八进制/简写 IPv4、未指定 `0.0.0.0`/`::`、广播/组播/保留/文档/丢弃专用地址（如 `100::/64`、`3fff::/20`、`2001:db8::/32`、`0.0.0.0/8`、`100.64.0.0/10`、`198.18.0.0/15`）以及非规范 IPv6 写法；保留 RFC1918 私有地址、回环 `127.0.0.1`/`::1` 与正常全局单播）：
 
 ```json
 {
@@ -65,12 +72,32 @@ cd desktop-client
 npm ci
 npm test           # 单元测试（node --test）
 npm run e2e        # 真实 Agent Bridge + 真实 Electron 端到端与拦截验证
+                   # 覆盖：全程 lsof 跟踪全部 Electron 进程 TCP/UDP 套接字（无额外监听/无非目标出站）、
+                   # netlog 零 DNS 事务与仅目标解析、子帧/导航/重定向/弹窗/下载/WebRTC/Worker/独立 target 封堵、
+                   # debugger detach fail-closed、127.0.0.1 同 IP 其它端口阻断、配置绕过与生产环境变量隔离
 npm start          # 启动隔离客户端
 ```
 
+> 测试入口（`AGENT_BRIDGE_CLIENT_E2E_*`、`AGENT_BRIDGE_CLIENT_CONFIG`、`AGENT_BRIDGE_CLIENT_USER_DATA`）仅由 `test/e2e-main.js` 读取；生产入口 `src/main.js` 与生产包不包含这些通道。
+
+### 启动与直达链接
+
+- 启动时不自动打开 Agent Bridge 页面：显示本地「等待直达链接」引导页，不发起任何服务端请求；
+  仅在普通浏览器打开 Agent Bridge「Agent 工作台 › Web 工作台」点击「复制隔离客户端链接」，
+  或在顶栏「粘贴直达」/ `Ctrl+Alt+V` 提交链接后才会打开工作台标签页。
+- 剪贴板每 500ms 轮询一次（同时监听窗口 `focus`）：兼容 Electron 45 的 Promise 剪贴板 API，
+  复制链接后即使不切换窗口也能自动识别并打开；已消费票据按摘要去重。
+- 仅恢复上次保存的 `/agent-bridge/workspace/live` 工作台标签页。恢复前通过 `/api/v1/access/me` 确认登录状态。服务端确认登录失效时清空保存的标签并提示重新复制隔离客户端链接。服务暂时不可用时保留标签，供下次启动恢复。
+- 「粘贴直达」按钮/快捷键可再次点击收起面板；面板展开时按钮高亮并带 `aria-expanded`。
+- 顶栏默认亮色模式，右侧月亮/太阳小按钮切换白天/黑夜模式（保存在 localStorage）；页面底色与 Electron 窗口初始背景同步为浅色。
+  切换同时写入 Electron `nativeTheme.themeSource`，并切换应用图标（亮色 `src/assets/icon-light.png` / 暗色 `src/assets/icon-dark.png`：Windows/Linux 用 `shellWindow.setIcon`，macOS 用 `app.dock.setIcon`），工作台页面选「外观：跟随系统」时会跟随切换（页面自身显式选浅色/深色时以页面设置为准）。
+- Web 工作台页自带的白色顶栏在隔离客户端内隐藏并合并进标签栏：标签标题同步为「DSH/Pi/DSH Bots 工作台」等，刷新与关闭改用顶栏刷新按钮和标签关闭按钮；原页内顶栏的能力平面提示（`未注入能力平面` / `能力平面：xxx`）以紧凑徽标显示在顶栏右侧；远程浏览器内仍保留页内顶栏。
+- 顶栏状态区只显示「已拦截 N」小胶囊；点击打开面板显示当前放行的 IP:端口（`http://host:port`）与最近 20 条拦截记录（含目标 IP:端口）。
+- 顶栏右侧控件（能力平面徽标、粘贴直达、主题切换、已拦截计数）统一为同高同圆角样式；窗口标题为「智能中枢 Agent 客户端」。
+
 ### 快捷键
 
-- `Ctrl+T` / `Cmd+T`：新建工作台标签页
+- `Ctrl+T` / `Cmd+T` / 顶栏 `+`：打开/收起独立浮层下拉菜单（不挤占下方工作台空间），纵向列出 DeepSeek Harness、Pi Agent、DSH Bots、Orca 四个名称；点击后新开对应个人 Web 工作台标签并由后台自动拉起运行时
 - `Ctrl+W` / `Cmd+W`：关闭当前标签页（也支持鼠标中键关闭）
 - `Ctrl+R` / `F5`：刷新当前标签页
 - `Ctrl+Tab` / `Ctrl+Shift+Tab`：切换标签页
@@ -96,6 +123,11 @@ AGENT_BRIDGE_SERVER_URL=http://192.168.0.118:8765 npm run pack:win
 # 从 ../config/server.toml 读取（mode = "https" 或 host 为 0.0.0.0 / :: 等通配地址时自动回落占位符并告警）
 npm run pack:win -- --from-server-toml
 npm run pack:win -- --from-server-toml /path/to/server.toml
+
+# 输出到独立目录，避免覆盖旧发布包
+npm run pack:win -- --output-dir release-fixed --from-server-toml
 ```
 
-输出目录包含 `AgentBridgeClient.exe`、`config.json`、`使用说明.txt` 与 `resources/app/`，解压即用，不写注册表。
+默认生成 `release/AgentBridgeClient-win32-x64.zip`，并保留同名装配目录。ZIP 包含整个绿色版目录，包括 `AgentBridgeClient.exe`、运行时 DLL、`resources/app/`、`config.json` 和 `使用说明.txt`。将 ZIP 完整解压后，双击解压目录内的 `AgentBridgeClient.exe`，无需安装或写注册表。
+
+要启用工作台下载，将生成的 ZIP 原样放到 `<AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient-win32-x64.zip`。下载需要平台登录。

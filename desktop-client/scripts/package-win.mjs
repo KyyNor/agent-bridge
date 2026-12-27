@@ -7,10 +7,14 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 import { downloadArtifact } from '@electron/get';
-import extract from 'extract-zip';
+import { extract } from '@electron-internal/extract-zip';
+import yazl from 'yazl';
+
+import { verifyProductionPackage } from './package-verify.mjs';
 
 const require = createRequire(import.meta.url);
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,10 +29,11 @@ const {
 const { validateServerUrl } = require(path.join(desktopRoot, 'src', 'config.js'));
 
 const APP_DIR_NAME = 'AgentBridgeClient-win32-x64';
+const ARCHIVE_NAME = `${APP_DIR_NAME}.zip`;
 const EXE_NAME = 'AgentBridgeClient.exe';
 
 function parseArgs(argv) {
-  const result = { serverUrl: null, fromServerToml: undefined, help: false };
+  const result = { serverUrl: null, fromServerToml: undefined, outputDir: null, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
@@ -50,6 +55,13 @@ function parseArgs(argv) {
       }
     } else if (arg.startsWith('--from-server-toml=')) {
       result.fromServerToml = arg.slice('--from-server-toml='.length);
+    } else if (arg === '--output-dir') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) throw new Error('--output-dir 需要一个目录参数');
+      result.outputDir = value;
+      i += 1;
+    } else if (arg.startsWith('--output-dir=')) {
+      result.outputDir = arg.slice('--output-dir='.length);
     } else {
       throw new Error(`未知参数：${arg}`);
     }
@@ -63,6 +75,7 @@ function printHelp() {
 选项：
   --server-url <http://IP:PORT>   指定打包进 config.json 的服务器地址
   --from-server-toml [路径]       从 server.toml 读取 host/port（默认 ../config/server.toml）
+  --output-dir <目录>             输出目录（默认 release；新包请用独立目录，避免覆盖旧包）
   --help                          显示帮助
 
 环境变量：
@@ -127,6 +140,28 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+async function writePortableArchive(outputDir, archivePath) {
+  const staging = fs.mkdtempSync(path.join(path.dirname(archivePath), '.portable-zip-'));
+  const stagedArchive = path.join(staging, ARCHIVE_NAME);
+  try {
+    const archive = new yazl.ZipFile();
+    const entries = fs.readdirSync(outputDir, { recursive: true, withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const file = path.join(entry.parentPath, entry.name);
+      const member = path.relative(outputDir, file).split(path.sep).join('/');
+      archive.addFile(file, `${APP_DIR_NAME}/${member}`);
+    }
+    const output = pipeline(archive.outputStream, fs.createWriteStream(stagedArchive));
+    archive.on('error', (error) => archive.outputStream.destroy(error));
+    archive.end();
+    await output;
+    fs.renameSync(stagedArchive, archivePath);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const cli = parseArgs(process.argv.slice(2));
   if (cli.help) {
@@ -136,8 +171,11 @@ async function main() {
   const resolved = resolveServerUrl(cli, process.env);
   const electronVersion = String(pkg.devDependencies && pkg.devDependencies.electron || '').trim();
   if (!electronVersion) throw new Error('package.json 缺少 devDependencies.electron 版本');
-  const releaseRoot = path.join(desktopRoot, 'release');
+  const releaseRoot = cli.outputDir
+    ? path.resolve(process.cwd(), cli.outputDir)
+    : path.join(desktopRoot, 'release');
   const outputDir = path.join(releaseRoot, APP_DIR_NAME);
+  const archivePath = path.join(releaseRoot, ARCHIVE_NAME);
   console.log(`[pack:win] Electron ${electronVersion}（win32-x64）`);
   console.log(`[pack:win] serverUrl 来源：${resolved.source}`);
   if (resolved.warning) console.warn(`[pack:win] 提示：${resolved.warning}`);
@@ -166,14 +204,42 @@ async function main() {
 
   const appDir = path.join(outputDir, 'resources', 'app');
   fs.mkdirSync(appDir, { recursive: true });
-  fs.copyFileSync(path.join(desktopRoot, 'package.json'), path.join(appDir, 'package.json'));
+  // 生产 package.json 仅保留运行所需字段，不携带 scripts/devDependencies 中的测试入口。
+  const productionPackage = {
+    name: pkg.name,
+    version: pkg.version,
+    private: true,
+    description: pkg.description,
+    main: pkg.main,
+    author: pkg.author,
+    license: pkg.license,
+    engines: pkg.engines,
+  };
+  fs.writeFileSync(
+    path.join(appDir, 'package.json'),
+    `${JSON.stringify(productionPackage, null, 2)}\n`,
+    'utf8',
+  );
   fs.cpSync(path.join(desktopRoot, 'src'), path.join(appDir, 'src'), { recursive: true });
 
   const configResult = writePortableConfig(outputDir, resolved.serverUrl);
   const readmeResult = writePortableReadme(outputDir);
+
+  const verification = verifyProductionPackage(outputDir, {
+    exeName: EXE_NAME,
+    sourceSrcDir: path.join(desktopRoot, 'src'),
+  });
+  if (!verification.ok) {
+    throw new Error(
+      `生产包内容校验失败：\n${verification.errors.map((item) => `  - ${item}`).join('\n')}`,
+    );
+  }
   const totalBytes = directorySize(outputDir);
 
+  console.log('[pack:win] 生产包内容校验通过（源码一致、无测试入口、关键开关字符串存在）');
+  await writePortableArchive(outputDir, archivePath);
   console.log('[pack:win] 完成');
+  console.log(`  下载归档：${archivePath}（${formatBytes(fs.statSync(archivePath).size)}）`);
   console.log(`  输出目录：${outputDir}`);
   console.log(`  可执行文件：${newExe}`);
   console.log(`  配置文件：${configResult.path}`);
