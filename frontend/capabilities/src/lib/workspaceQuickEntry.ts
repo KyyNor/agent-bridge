@@ -7,18 +7,12 @@
  */
 
 import type { Router } from 'vue-router'
-import type { WorkspaceAgent, WorkspaceAgentDescriptor, WorkspaceScope } from '../api/types'
+import type { WorkspaceAgent, WorkspaceScope } from '../api/types'
 import {
-  defaultWorkspaceMode,
-  defaultWorkspaceModeForAvailability,
-  workspaceAgentModeAvailability,
   workspaceScopeForMode,
   type WorkspaceMode,
-  type WorkspaceModeAvailabilityOptions,
-} from './workspaceBrowser'
+} from './workspaceModes'
 import { hasPreferredSelection, readPreferredSelection } from './dshWorkspacePreference'
-
-export { defaultWorkspaceMode }
 
 export interface WorkspaceEntrySelection {
   agent: WorkspaceAgent
@@ -30,17 +24,6 @@ export interface WorkspaceEntrySelection {
 
 /** 打开新标签页的注入点；默认使用浏览器 ``window.open``。 */
 export type WorkspaceTabOpener = (url: string, target: string, features: string) => Window | null
-
-/** 按 Agent 目录与运行环境计算默认界面：远程浏览器优先，不可用时回退网页终端。 */
-export function defaultWorkspaceModeForAgent(
-  agent: WorkspaceAgent,
-  descriptor?: Pick<WorkspaceAgentDescriptor, 'supports_terminal' | 'supports_browser' | 'browser_available'> | null,
-  options: WorkspaceModeAvailabilityOptions = {},
-): WorkspaceMode {
-  return defaultWorkspaceModeForAvailability(
-    workspaceAgentModeAvailability(agent, descriptor, options),
-  )
-}
 
 /** ``/workspace/live`` 的查询参数；进入页与侧栏快捷入口共用。
  *  已确定终端模式时范围收敛为 personal（网页终端仅支持个人范围）；未确定 mode
@@ -73,9 +56,8 @@ export interface OpenLastWorkspaceOptions {
 /**
  * 直接进入浏览器记住的上次工作台。
  *
- * 未显式指定界面时不写死 ``mode``：``/workspace/live`` 会读取 ``/agents`` 的
- * 远程浏览器可用性与终端能力后再落定默认/回落模式，避免快捷入口在容器运行时不可用时
- * 直接打开报错页，同时不阻塞新标签页的同步打开。
+ * 未显式指定界面时由直达页结合 Agent、范围和客户端决定界面，
+ * 因此快捷按钮仍可同步打开新标签页。
  *
  * 返回 ``false`` 表示没有历史选择，调用方应保持快捷按钮禁用；此函数不会跳选择页，
  * 也不会主动启动 Runtime。记忆中的 Agent 失效时交由 ``/workspace/live`` 按现有逻辑报错。

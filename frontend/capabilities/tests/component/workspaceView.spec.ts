@@ -7,7 +7,7 @@ import type { WorkspaceAgent, WorkspaceAgentDescriptor, WorkspaceScope } from '.
 import WorkspaceView from '../../src/views/workspace/WorkspaceView.vue'
 
 const SELECTION_KEY = 'agent-bridge:dsh-workspace:selection'
-const MODE_LABELS = ['远程浏览器', 'Web 工作台', '网页终端']
+const MODE_LABELS = ['Web 工作台', '网页终端']
 
 const NORMAL_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36'
 const ISOLATED_UA = `${NORMAL_UA} AgentBridgeClient/1.0`
@@ -41,9 +41,6 @@ function descriptor(agent: WorkspaceAgent, overrides: Partial<WorkspaceAgentDesc
     shared_workspace_url: `/agent-workspace-${agent}-shared/`,
     supports_shared: true,
     supports_terminal: agent === 'dsh' || agent === 'pi',
-    supports_browser: true,
-    browser_available: true,
-    browser_unavailable_reason: '',
     ...overrides,
   }
 }
@@ -101,16 +98,6 @@ describe('WorkspaceView 组件渲染', () => {
     vi.spyOn(api, 'listWorkspaceAgents').mockResolvedValue(defaultAgents())
     vi.spyOn(api, 'getDshMergeStatus').mockResolvedValue({ state: 'unified' })
     vi.spyOn(api, 'listProfiles').mockResolvedValue([])
-    vi.spyOn(api, 'getBrowserPreferences').mockResolvedValue({
-      resolution: '1600x900',
-      options: ['auto', '1280x720', '1600x900', '1920x1080'],
-      default_resolution: '1600x900',
-    })
-    vi.spyOn(api, 'saveBrowserPreferences').mockImplementation(async updates => ({
-      resolution: updates.resolution ?? '1600x900',
-      options: ['auto', '1280x720', '1600x900', '1920x1080'],
-      default_resolution: '1600x900',
-    }))
     vi.spyOn(api, 'getDshRuntimeStatus').mockResolvedValue({
       agent: 'dsh',
       user_id: 'user-1',
@@ -129,7 +116,7 @@ describe('WorkspaceView 组件渲染', () => {
     vi.restoreAllMocks()
   })
 
-  it('按远程浏览器 → Web 工作台 → 网页终端渲染，默认选中远程浏览器；普通浏览器选中 Web 改为复制直达链接', async () => {
+  it('普通浏览器默认使用个人终端，选中 Web 可复制直达链接', async () => {
     const writeText = mockClipboard()
     vi.spyOn(api, 'createWorkspaceClientHandoff').mockResolvedValue({
       handoff_path: '/agent-client/bootstrap?ticket=t1',
@@ -138,12 +125,10 @@ describe('WorkspaceView 组件渲染', () => {
     })
     const wrapper = await mountView()
 
-    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', 'Web 工作台', '网页终端'])
-    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('true')
-    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('false')
+    expect(modeButtonLabels(wrapper)).toEqual(MODE_LABELS)
+    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('true')
     expect(modeButton(wrapper, 'Web 工作台').attributes('aria-pressed')).toBe('false')
     expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeUndefined()
-    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('#workspace-web-unavailable').exists()).toBe(false)
     const downloadLink = wrapper.find('a[href="/api/v1/agent-workspace/client/download"]')
     expect(downloadLink.exists()).toBe(true)
@@ -173,7 +158,6 @@ describe('WorkspaceView 组件渲染', () => {
     const wrapper = await mountView()
 
     expect(modeButton(wrapper, 'Web 工作台').attributes('aria-pressed')).toBe('true')
-    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('false')
     expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('false')
     expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeUndefined()
     const enter = wrapper.findAll('button').find(item => item.text().includes('进入 DeepSeek Harness'))
@@ -182,91 +166,13 @@ describe('WorkspaceView 组件渲染', () => {
     expect(wrapper.text()).not.toContain('复制隔离客户端链接')
   })
 
-  it('远程浏览器按钮右侧设置段打开分辨率面板并按账号保存偏好', async () => {
+
+  it.each(['orca', 'dshbot'] as const)('%s 独立 Web 在普通浏览器引导至隔离客户端', async agent => {
+    rememberSelection(agent)
     const wrapper = await mountView()
-    const browserButton = modeButton(wrapper, '远程浏览器')
-    const settingsButton = wrapper.find('button[aria-label="远程浏览器设置"]')
-    expect(settingsButton.exists()).toBe(true)
-    expect(settingsButton.attributes('aria-haspopup')).toBe('dialog')
-    expect(browserButton.attributes('aria-pressed')).toBe('true')
-    // 设置段紧贴浏览器按钮，位于同一分段胶囊容器内。
-    expect(browserButton.element.parentElement?.contains(settingsButton.element)).toBe(true)
-
-    await settingsButton.trigger('click')
-    const dialog = wrapper.find('[role="dialog"][aria-label="远程浏览器设置"]')
-    expect(dialog.exists()).toBe(true)
-
-    expect(dialog.find('[role="radiogroup"][aria-label="运行位置"]').exists()).toBe(false)
-
-    const resolutionRadios = dialog.findAll('input[name="workspace-browser-resolution"]')
-    expect(resolutionRadios.map(item => item.attributes('value'))).toEqual(['auto', '1280x720', '1600x900', '1920x1080'])
-    expect((resolutionRadios[2].element as HTMLInputElement).checked).toBe(true)
-    expect(dialog.text()).toContain('自适应')
-
-    await resolutionRadios[0].setValue(true)
-    await flushPromises()
-    expect(api.saveBrowserPreferences).toHaveBeenCalledWith({ resolution: 'auto' })
-    expect(dialog.text()).toContain('已保存，下次启动远程浏览器时生效')
-    expect((resolutionRadios[0].element as HTMLInputElement).checked).toBe(true)
-  })
-
-  it('远程浏览器后端不可用时默认回退网页终端并展示远程浏览器原因', async () => {
-    vi.mocked(api.listWorkspaceAgents).mockResolvedValue(
-      defaultAgents().map(item => ({
-        ...item,
-        browser_available: false,
-        browser_unavailable_reason: 'Docker 不可用',
-      })),
-    )
-    const wrapper = await mountView()
-
-    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', 'Web 工作台', '网页终端'])
-    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('true')
-    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('false')
-    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
-    expect(wrapper.find('#workspace-browser-unavailable').text()).toContain('Docker 不可用')
-    // 普通浏览器下 Web 卡片仍可选中（复制直达链接）。
-    expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeUndefined()
-  })
-
-  it('HTTP 非本机访问不再因客户端安全上下文禁用远程浏览器，默认仍选中远程浏览器', async () => {
-    setBrowserContext('http://10.0.0.222/workspace', false)
-    const wrapper = await mountView()
-
-    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('true')
-    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeUndefined()
-  })
-
-  it('不支持终端的 Agent 在远程浏览器可用时默认选中远程浏览器并禁用网页终端', async () => {
-    rememberSelection('orca')
-    const wrapper = await mountView()
-
-    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('true')
     expect(modeButton(wrapper, '网页终端').attributes('disabled')).toBeDefined()
-    expect(wrapper.find('#workspace-terminal-unavailable').text()).toContain('Orca 暂不支持网页终端')
-  })
-
-  it('远程浏览器与终端均不可用时普通浏览器默认回落选中 Web 卡片并展示复制直达链接按钮', async () => {
-    rememberSelection('dshbot')
-    setBrowserContext('http://10.0.0.222/workspace', false)
-    vi.mocked(api.listWorkspaceAgents).mockResolvedValue(
-      defaultAgents().map(item => item.agent === 'dshbot'
-        ? { ...item, browser_available: false, browser_unavailable_reason: 'Docker 不可用' }
-        : item),
-    )
-    const wrapper = await mountView()
-
-    expect(modeButtonLabels(wrapper)).toEqual(['远程浏览器', 'Web 工作台', '网页终端'])
-    expect(modeButton(wrapper, '远程浏览器').attributes('disabled')).toBeDefined()
-    expect(modeButton(wrapper, '网页终端').attributes('disabled')).toBeDefined()
-    expect(modeButton(wrapper, 'Web 工作台').attributes('disabled')).toBeUndefined()
-    // 无远程浏览器且不支持终端时直接落到 Web 卡片，主按钮为「复制隔离客户端链接」。
-    expect(modeButton(wrapper, '远程浏览器').attributes('aria-pressed')).toBe('false')
-    expect(modeButton(wrapper, '网页终端').attributes('aria-pressed')).toBe('false')
     expect(modeButton(wrapper, 'Web 工作台').attributes('aria-pressed')).toBe('true')
-    const copyButton = wrapper.findAll('button').find(item => item.text().includes('复制隔离客户端链接'))
-    expect(copyButton).toBeDefined()
-    expect(copyButton!.attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('复制隔离客户端链接')
   })
 
   it('切换 Agent、范围或能力平面时清空已复制直达链接提示', async () => {

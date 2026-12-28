@@ -21,7 +21,6 @@ import {
   workspaceRuntimeDirtyKey,
   type WorkspaceRuntimeDraft,
 } from '../../../lib/workspaceRuntimeSave'
-import { browserResourcesError } from '../../../lib/workspaceBrowserResources'
 
 export interface WorkspaceModelRow {
   key: number
@@ -41,16 +40,6 @@ export interface WorkspaceRuntimeFormState {
   ai_vision_email: string
   ai_vision_space_id: string
   ai_vision_collection_mode: 'full' | 'privacy'
-  browser_enabled: boolean
-  browser_image: string
-  browser_idle_timeout_minutes: number
-  browser_max_containers: number
-  browser_memory_mb: number
-  browser_cpus: number
-  browser_internal_base_url: string
-  browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
-  browser_gpu_device: string
-  browser_gpu_method: 'auto' | 'gpus' | 'cdi'
   model_sync_enabled: boolean
   model_sync_interval_minutes: number
   rows: { key: number; id: string }[]
@@ -146,16 +135,6 @@ function createRuntimeForm(config?: DshRuntimeConfig): WorkspaceRuntimeFormState
     ai_vision_email: fields.ai_vision_email,
     ai_vision_space_id: fields.ai_vision_space_id,
     ai_vision_collection_mode: fields.ai_vision_collection_mode as 'full' | 'privacy',
-    browser_enabled: fields.browser_enabled,
-    browser_image: fields.browser_image,
-    browser_idle_timeout_minutes: fields.browser_idle_timeout_minutes,
-    browser_max_containers: fields.browser_max_containers,
-    browser_memory_mb: fields.browser_memory_mb,
-    browser_cpus: fields.browser_cpus,
-    browser_internal_base_url: fields.browser_internal_base_url,
-    browser_gpu_mode: fields.browser_gpu_mode,
-    browser_gpu_device: fields.browser_gpu_device,
-    browser_gpu_method: fields.browser_gpu_method,
     model_sync_enabled: fields.model_sync_enabled,
     model_sync_interval_minutes: fields.model_sync_interval_minutes,
     rows: uniqueModels.map(model => ({ key: nextRowKey++, id: model.id })),
@@ -237,12 +216,9 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       && state.form.model_sync_interval_minutes >= 1
       && state.form.model_sync_interval_minutes <= 1440,
   )
-  const browserResourcesValid = computed(
-    () => !browserResourcesError(state.form.browser_memory_mb, state.form.browser_cpus),
-  )
   const runtimeValid = computed(
     () => Boolean(state.runtimeConfig) && idleTimeoutValid.value && !modelListError.value
-      && aiVisionValid.value && modelSyncIntervalValid.value && browserResourcesValid.value,
+      && aiVisionValid.value && modelSyncIntervalValid.value,
   )
   const configuredGroupKeys = computed(() => new Set(state.groupConfigs.map(item => item.group_key)))
   const availableGroupOptions = computed(() =>
@@ -262,16 +238,6 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       ai_vision_email: state.form.ai_vision_email,
       ai_vision_space_id: state.form.ai_vision_space_id,
       ai_vision_collection_mode: state.form.ai_vision_collection_mode,
-      browser_enabled: state.form.browser_enabled,
-      browser_image: state.form.browser_image,
-      browser_idle_timeout_minutes: state.form.browser_idle_timeout_minutes,
-      browser_max_containers: state.form.browser_max_containers,
-      browser_memory_mb: state.form.browser_memory_mb,
-      browser_cpus: state.form.browser_cpus,
-      browser_internal_base_url: state.form.browser_internal_base_url,
-      browser_gpu_mode: state.form.browser_gpu_mode,
-      browser_gpu_device: state.form.browser_gpu_device,
-      browser_gpu_method: state.form.browser_gpu_method,
       model_sync_enabled: state.form.model_sync_enabled,
       model_sync_interval_minutes: state.form.model_sync_interval_minutes,
       models: modelRows.value.map(row => ({ ...row.config })).filter(model => model.id),

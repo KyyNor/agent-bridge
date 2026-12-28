@@ -13,32 +13,12 @@
 from __future__ import annotations
 
 import logging
-import math
 import re
 import threading
 from typing import Any
 from urllib.parse import urlparse
 
 from agent_bridge.agent_workspace.models import WorkspaceModel, workspace_model
-from agent_bridge.agent_workspace.browser_gpu import (
-    DEFAULT_BROWSER_GPU_METHOD,
-    DEFAULT_BROWSER_GPU_MODE,
-    is_valid_gpu_selector,
-    is_valid_vaapi_device,
-    normalize_gpu_method_input,
-    normalize_gpu_mode_input,
-)
-from agent_bridge.agent_workspace.browser_service import (
-    BROWSER_RESOLUTION_OPTIONS,
-    DEFAULT_BROWSER_CPUS,
-    DEFAULT_BROWSER_IMAGE,
-    DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES,
-    DEFAULT_BROWSER_MAX_CONTAINERS,
-    DEFAULT_BROWSER_MEMORY_MB,
-    DEFAULT_BROWSER_RESOLUTION,
-    MAX_BROWSER_CONTAINERS,
-    normalize_browser_resolution,
-)
 from agent_bridge.agent_workspace.orca_versions import (
     DEFAULT_ORCA_SERVE_COMMAND,
     normalize_orca_command,
@@ -178,176 +158,6 @@ def normalize_ai_vision_collection_mode(value: Any) -> str:
     if mode not in {"full", "privacy"}:
         raise ValidationError("AI Vision 采集模式必须是 full 或 privacy")
     return mode
-
-
-def normalize_browser_image(value: Any) -> str:
-    image = str(value or "").strip() or DEFAULT_BROWSER_IMAGE
-    if (
-        len(image) > 256
-        or image.startswith("-")
-        or any(ord(ch) < 32 or ch.isspace() for ch in image)
-    ):
-        raise ValidationError("远程浏览器镜像名称不合法")
-    return image
-
-
-def normalize_browser_idle_timeout_minutes(value: Any) -> int:
-    try:
-        timeout = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValidationError("远程浏览器空闲回收时长必须是整数分钟") from exc
-    if isinstance(value, bool) or not 1 <= timeout <= 24 * 60:
-        raise ValidationError("远程浏览器空闲回收时长必须在 1-1440 分钟之间")
-    return timeout
-
-
-def normalize_browser_max_containers(value: Any) -> int:
-    try:
-        limit = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValidationError("远程浏览器最大容器数必须是整数") from exc
-    if isinstance(value, bool) or not 1 <= limit <= MAX_BROWSER_CONTAINERS:
-        raise ValidationError(
-            f"远程浏览器最大容器数必须在 1-{MAX_BROWSER_CONTAINERS} 之间（与本地端口池一致）"
-        )
-    return limit
-
-
-BROWSER_MEMORY_MIN_MB = 256
-BROWSER_MEMORY_MAX_MB = 65536
-BROWSER_CPU_MIN = 1
-BROWSER_CPU_MAX = 64
-
-
-def normalize_browser_memory_mb(value: Any) -> int:
-    """校验远程浏览器内存上限（MB 整数，256–65536）。"""
-    if isinstance(value, bool):
-        raise ValidationError("远程浏览器内存上限必须是整数 MB")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValidationError("远程浏览器内存上限必须是整数 MB") from exc
-    if not math.isfinite(numeric) or not numeric.is_integer():
-        raise ValidationError("远程浏览器内存上限必须是整数 MB")
-    memory = int(numeric)
-    if not BROWSER_MEMORY_MIN_MB <= memory <= BROWSER_MEMORY_MAX_MB:
-        raise ValidationError(
-            f"远程浏览器内存上限必须在 {BROWSER_MEMORY_MIN_MB}-{BROWSER_MEMORY_MAX_MB} MB 之间"
-        )
-    return memory
-
-
-def normalize_browser_cpus(value: Any) -> int:
-    """校验远程浏览器 CPU 上限：只允许 1–64 的整数，拒绝小数。"""
-    if isinstance(value, bool):
-        raise ValidationError("远程浏览器 CPU 上限必须是整数")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValidationError("远程浏览器 CPU 上限必须是整数") from exc
-    if not math.isfinite(numeric) or not numeric.is_integer():
-        raise ValidationError("远程浏览器 CPU 上限必须是整数，不接受小数")
-    cpus = int(numeric)
-    if not BROWSER_CPU_MIN <= cpus <= BROWSER_CPU_MAX:
-        raise ValidationError(
-            f"远程浏览器 CPU 上限必须在 {BROWSER_CPU_MIN}-{BROWSER_CPU_MAX} 之间"
-        )
-    return cpus
-
-
-def _saved_browser_cpus(raw: Any) -> int:
-    """读取已保存 CPU 上限：旧版本小数或非法值回退默认，避免阻断已有部署。"""
-    try:
-        numeric = float(raw or 0)
-    except (TypeError, ValueError):
-        return DEFAULT_BROWSER_CPUS
-    if not math.isfinite(numeric) or not numeric.is_integer():
-        logger.warning("已保存的远程浏览器 CPU 上限不是整数，回退默认值 value=%s", raw)
-        return DEFAULT_BROWSER_CPUS
-    cpus = int(numeric)
-    if not BROWSER_CPU_MIN <= cpus <= BROWSER_CPU_MAX:
-        return DEFAULT_BROWSER_CPUS
-    return cpus
-
-
-def normalize_browser_internal_base_url(value: Any) -> str:
-    cleaned = str(value or "").strip().rstrip("/")
-    if not cleaned:
-        return ""
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValidationError("远程浏览器内部访问地址必须是 http 或 https 的完整地址")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValidationError("远程浏览器内部访问地址不能包含用户名或密码")
-    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
-        raise ValidationError("远程浏览器内部访问地址不能包含查询参数或片段")
-    return cleaned
-
-
-def normalize_browser_gpu_mode(value: Any) -> str:
-    """校验远程浏览器 GPU 模式：off / auto / nvidia / vaapi。"""
-    mode = str(value or "").strip().lower()
-    if not mode:
-        return DEFAULT_BROWSER_GPU_MODE
-    if mode not in {"off", "auto", "nvidia", "vaapi"}:
-        raise ValidationError("远程浏览器 GPU 模式必须是 off、auto、nvidia 或 vaapi")
-    return mode
-
-
-def normalize_browser_gpu_method(value: Any) -> str:
-    """校验 NVIDIA GPU 透传方式：auto / gpus / cdi。"""
-    method = str(value or "").strip().lower()
-    if not method:
-        return DEFAULT_BROWSER_GPU_METHOD
-    if method not in {"auto", "gpus", "cdi"}:
-        raise ValidationError("远程浏览器 GPU 透传方式必须是 auto、gpus 或 cdi")
-    return method
-
-
-def browser_gpu_device_compatible(value: Any, *, mode: str) -> bool:
-    """判断已保存的 GPU 设备值是否与目标模式兼容（模式切换时用于丢弃旧值）。"""
-    device = str(value or "").strip()
-    if not device:
-        return True
-    if mode == "vaapi":
-        return is_valid_vaapi_device(device)
-    if mode in {"auto", "nvidia"}:
-        return is_valid_gpu_selector(device)
-    return False
-
-
-def normalize_browser_gpu_device(value: Any, *, mode: str) -> str:
-    """按 GPU 模式校验设备值。
-
-    - ``off``：不接受设备（应留空）；
-    - ``vaapi``：``/dev/dri`` 或 ``/dev/dri/renderD<n>`` 渲染节点；
-    - ``nvidia``：``all`` 或 GPU 索引/UUID 列表；
-    - ``auto``：只接受 NVIDIA 选择器（自动模式仅启用 NVENC，VAAPI 需显式选择）。
-    """
-    device = str(value or "").strip()
-    if not device:
-        return ""
-    if len(device) > 256 or any(ord(ch) < 32 or ch.isspace() for ch in device):
-        raise ValidationError("远程浏览器 GPU 设备格式不合法")
-    if mode == "off":
-        raise ValidationError("关闭 GPU 模式时不能配置 GPU 设备，请留空")
-    if mode == "vaapi":
-        if not is_valid_vaapi_device(device):
-            raise ValidationError("VAAPI 模式 GPU 设备必须是 /dev/dri 或 /dev/dri/renderD<n> 渲染节点路径")
-        return device
-    if mode == "nvidia":
-        if not is_valid_gpu_selector(device):
-            raise ValidationError(
-                "NVIDIA 模式 GPU 设备必须是 all 或 GPU 索引/UUID 列表（VAAPI 路径请选择 vaapi 模式）"
-            )
-        return device
-    if is_valid_gpu_selector(device):
-        return device
-    if is_valid_vaapi_device(device):
-        raise ValidationError(
-            "auto 模式 GPU 设备只接受 NVIDIA 选择器（all 或 GPU 索引/UUID 列表）；VAAPI 请选择 vaapi 模式"
-        )
-    raise ValidationError("远程浏览器 GPU 设备格式不合法")
 
 
 def normalize_model_sync_interval_minutes(value: Any) -> int:
@@ -502,41 +312,6 @@ class DshConfigService:
     def set_runtime_config_saved_hook(self, callback) -> None:
         """注册运行配置保存后的回调，用于刷新模型同步等调度器。"""
         self._runtime_config_saved_hook = callback
-
-    # -- 远程浏览器用户级偏好 --
-
-    def browser_resolution_for_user(self, user_id: str) -> str:
-        """读取业务用户的远程浏览器分辨率偏好；未保存或非法旧值回落默认 1600x900。"""
-        raw = self._repo.get_browser_resolution(user_id)
-        if not raw:
-            return DEFAULT_BROWSER_RESOLUTION
-        try:
-            return normalize_browser_resolution(raw)
-        except ValidationError:
-            logger.warning(
-                "已保存的远程浏览器分辨率偏好非法，回退默认值 user=%s value=%s",
-                user_id,
-                raw,
-            )
-            return DEFAULT_BROWSER_RESOLUTION
-
-    def get_browser_preferences(self, actor: str) -> dict[str, Any]:
-        """返回当前用户的远程浏览器分辨率偏好。"""
-        return {
-            "resolution": self.browser_resolution_for_user(actor),
-            "options": list(BROWSER_RESOLUTION_OPTIONS),
-            "default_resolution": DEFAULT_BROWSER_RESOLUTION,
-        }
-
-    def save_browser_preferences(self, actor: str, resolution: str) -> dict[str, Any]:
-        """保存当前用户的远程浏览器分辨率。"""
-        resolution = normalize_browser_resolution(resolution)
-        saved = self._repo.save_browser_resolution(actor, resolution)
-        logger.info("远程浏览器偏好已保存 user=%s resolution=%s", actor, resolution)
-        return {
-            **self.get_browser_preferences(actor),
-            "updated_at": saved["updated_at"],
-        }
 
     # -- 组级配置 --
 
@@ -693,16 +468,6 @@ class DshConfigService:
         clear_ai_vision_password: bool = False,
         ai_vision_space_id: str | None = None,
         ai_vision_collection_mode: str | None = None,
-        browser_enabled: bool | None = None,
-        browser_image: str | None = None,
-        browser_idle_timeout_minutes: int | None = None,
-        browser_max_containers: int | None = None,
-        browser_memory_mb: int | None = None,
-        browser_cpus: int | None = None,
-        browser_internal_base_url: str | None = None,
-        browser_gpu_mode: str | None = None,
-        browser_gpu_device: str | None = None,
-        browser_gpu_method: str | None = None,
         model_sync_enabled: bool | None = None,
         model_sync_interval_minutes: int | None = None,
         model_sync_api_key: str | None = None,
@@ -785,58 +550,6 @@ class DshConfigService:
                 resolved_ai_password = normalize_ai_vision_password(ai_vision_password)
             if resolved_ai_enabled and not (resolved_ai_url and resolved_ai_email and resolved_ai_password):
                 raise ValidationError("启用 AI Vision 接入前必须填写 URL、登录邮箱和登录密码")
-            resolved_browser_enabled = (
-                bool(current["browser_enabled"]) if browser_enabled is None else bool(browser_enabled)
-            )
-            resolved_browser_image = normalize_browser_image(
-                current["browser_image"] if browser_image is None else browser_image
-            )
-            resolved_browser_idle = normalize_browser_idle_timeout_minutes(
-                current["browser_idle_timeout_minutes"]
-                if browser_idle_timeout_minutes is None else browser_idle_timeout_minutes
-            )
-            resolved_browser_max = normalize_browser_max_containers(
-                current["browser_max_containers"]
-                if browser_max_containers is None else browser_max_containers
-            )
-            resolved_browser_memory = normalize_browser_memory_mb(
-                current["browser_memory_mb"]
-                if browser_memory_mb is None else browser_memory_mb
-            )
-            resolved_browser_cpus = normalize_browser_cpus(
-                current["browser_cpus"] if browser_cpus is None else browser_cpus
-            )
-            resolved_browser_internal_url = normalize_browser_internal_base_url(
-                current["browser_internal_base_url"]
-                if browser_internal_base_url is None else browser_internal_base_url
-            )
-            resolved_browser_gpu_mode = normalize_browser_gpu_mode(
-                current["browser_gpu_mode"]
-                if browser_gpu_mode is None else browser_gpu_mode
-            )
-            resolved_browser_gpu_method = normalize_browser_gpu_method(
-                current["browser_gpu_method"]
-                if browser_gpu_method is None else browser_gpu_method
-            )
-            if browser_gpu_device is None:
-                # 旧客户端/模式切换未显式提交设备时保留兼容值；旧设备与当前模式
-                # 不兼容（例如 nvidia -> vaapi 或 auto）则自动清空，避免保存失败或
-                # 把 VAAPI 路径误当作 NVIDIA 选择器静默回退 CPU。
-                legacy_device = str(current["browser_gpu_device"] or "").strip()
-                if legacy_device and not browser_gpu_device_compatible(
-                    legacy_device, mode=resolved_browser_gpu_mode
-                ):
-                    logger.info(
-                        "远程浏览器 GPU 设备与当前模式不兼容，已自动清空 mode=%s",
-                        resolved_browser_gpu_mode,
-                    )
-                    legacy_device = ""
-                resolved_browser_gpu_device = legacy_device
-            else:
-                resolved_browser_gpu_device = normalize_browser_gpu_device(
-                    browser_gpu_device,
-                    mode=resolved_browser_gpu_mode,
-                )
             resolved_sync_enabled = (
                 bool(current.get("model_sync_enabled")) if model_sync_enabled is None
                 else bool(model_sync_enabled)
@@ -871,16 +584,6 @@ class DshConfigService:
                 ai_vision_password=resolved_ai_password,
                 ai_vision_space_id=resolved_ai_space,
                 ai_vision_collection_mode=resolved_ai_mode,
-                browser_enabled=resolved_browser_enabled,
-                browser_image=resolved_browser_image,
-                browser_idle_timeout_minutes=resolved_browser_idle,
-                browser_max_containers=resolved_browser_max,
-                browser_memory_mb=resolved_browser_memory,
-                browser_cpus=resolved_browser_cpus,
-                browser_internal_base_url=resolved_browser_internal_url,
-                browser_gpu_mode=resolved_browser_gpu_mode,
-                browser_gpu_device=resolved_browser_gpu_device,
-                browser_gpu_method=resolved_browser_gpu_method,
                 model_sync_enabled=resolved_sync_enabled,
                 model_sync_interval_minutes=resolved_sync_interval,
                 model_sync_api_key=resolved_sync_key,
@@ -1105,27 +808,6 @@ class DshConfigService:
                 else "full"
             ),
         }
-        browser_enabled = raw.get("browser_enabled")
-        browser_image = str(raw.get("browser_image") or "").strip() or DEFAULT_BROWSER_IMAGE
-        try:
-            browser_idle = int(raw.get("browser_idle_timeout_minutes") or 0)
-        except (TypeError, ValueError):
-            browser_idle = 0
-        if browser_idle <= 0:
-            browser_idle = DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES
-        try:
-            browser_max = int(raw.get("browser_max_containers") or 0)
-        except (TypeError, ValueError):
-            browser_max = 0
-        if browser_max <= 0:
-            browser_max = DEFAULT_BROWSER_MAX_CONTAINERS
-        try:
-            browser_memory = int(raw.get("browser_memory_mb") or 0)
-        except (TypeError, ValueError):
-            browser_memory = 0
-        if browser_memory <= 0:
-            browser_memory = DEFAULT_BROWSER_MEMORY_MB
-        browser_cpus_value = _saved_browser_cpus(raw.get("browser_cpus"))
         return {
             "web_command": command,
             "pi_web_command": pi_command,
@@ -1141,16 +823,6 @@ class DshConfigService:
             "model_configs": models,
             "default_model": str(raw.get("default_model") or ""),
             "ai_vision": ai_vision,
-            "browser_enabled": True if browser_enabled is None else bool(browser_enabled),
-            "browser_image": browser_image,
-            "browser_idle_timeout_minutes": browser_idle,
-            "browser_max_containers": browser_max,
-            "browser_memory_mb": browser_memory,
-            "browser_cpus": browser_cpus_value,
-            "browser_internal_base_url": str(raw.get("browser_internal_base_url") or "").strip().rstrip("/"),
-            "browser_gpu_mode": normalize_gpu_mode_input(raw.get("browser_gpu_mode")),
-            "browser_gpu_device": str(raw.get("browser_gpu_device") or "").strip()[:256],
-            "browser_gpu_method": normalize_gpu_method_input(raw.get("browser_gpu_method")),
             "model_sync_enabled": bool(raw.get("model_sync_enabled")),
             "model_sync_interval_minutes": _resolve_sync_interval(raw.get("model_sync_interval_minutes")),
             "model_sync_api_key": str(raw.get("model_sync_api_key") or ""),
@@ -1168,22 +840,6 @@ class DshConfigService:
     def ai_vision_config_for_runtime(self) -> dict[str, Any]:
         """runtime 启动准备入口：返回含密码原值的 AI Vision 配置（不进入公开响应）。"""
         return dict(self._resolve_runtime_config()["ai_vision"])
-
-    def browser_config_for_runtime(self) -> dict[str, Any]:
-        """远程浏览器容器启动入口：返回已校验的容器配置。"""
-        config = self._resolve_runtime_config()
-        return {
-            "enabled": bool(config["browser_enabled"]),
-            "image": str(config["browser_image"]),
-            "idle_timeout_minutes": int(config["browser_idle_timeout_minutes"]),
-            "max_containers": int(config["browser_max_containers"]),
-            "memory_mb": int(config["browser_memory_mb"]),
-            "cpus": int(config["browser_cpus"]),
-            "internal_base_url": str(config["browser_internal_base_url"]),
-            "gpu_mode": str(config["browser_gpu_mode"]),
-            "gpu_device": str(config["browser_gpu_device"]),
-            "gpu_method": str(config["browser_gpu_method"]),
-        }
 
     @staticmethod
     def _public_runtime_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -1207,16 +863,6 @@ class DshConfigService:
             "ai_vision_password_set": bool(config["ai_vision"]["password"]),
             "ai_vision_space_id": str(config["ai_vision"]["space_id"]),
             "ai_vision_collection_mode": str(config["ai_vision"]["collection_mode"]),
-            "browser_enabled": bool(config.get("browser_enabled", True)),
-            "browser_image": str(config.get("browser_image") or ""),
-            "browser_idle_timeout_minutes": int(config.get("browser_idle_timeout_minutes") or 0),
-            "browser_max_containers": int(config.get("browser_max_containers") or 0),
-            "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
-            "browser_cpus": int(config.get("browser_cpus") or 0),
-            "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
-            "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
-            "browser_gpu_device": str(config.get("browser_gpu_device") or ""),
-            "browser_gpu_method": str(config.get("browser_gpu_method") or DEFAULT_BROWSER_GPU_METHOD),
             "model_sync_enabled": bool(config.get("model_sync_enabled")),
             "model_sync_interval_minutes": int(
                 config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES
@@ -1251,16 +897,6 @@ class DshConfigService:
             "ai_vision_password": str(config["ai_vision"]["password"]),
             "ai_vision_space_id": str(config["ai_vision"]["space_id"]),
             "ai_vision_collection_mode": str(config["ai_vision"]["collection_mode"]),
-            "browser_enabled": bool(config.get("browser_enabled", True)),
-            "browser_image": str(config.get("browser_image") or ""),
-            "browser_idle_timeout_minutes": int(config.get("browser_idle_timeout_minutes") or 0),
-            "browser_max_containers": int(config.get("browser_max_containers") or 0),
-            "browser_memory_mb": int(config.get("browser_memory_mb") or 0),
-            "browser_cpus": int(config.get("browser_cpus") or 0),
-            "browser_internal_base_url": str(config.get("browser_internal_base_url") or ""),
-            "browser_gpu_mode": str(config.get("browser_gpu_mode") or DEFAULT_BROWSER_GPU_MODE),
-            "browser_gpu_device": str(config.get("browser_gpu_device") or ""),
-            "browser_gpu_method": str(config.get("browser_gpu_method") or DEFAULT_BROWSER_GPU_METHOD),
             "model_sync_enabled": bool(config.get("model_sync_enabled")),
             "model_sync_interval_minutes": int(
                 config.get("model_sync_interval_minutes") or DEFAULT_MODEL_SYNC_INTERVAL_MINUTES

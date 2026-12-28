@@ -2,19 +2,17 @@
 import {
   WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
   WORKSPACE_MODE_ORDER,
-  currentRemoteBrowserUnavailableReason,
   currentWebWorkspaceUnavailableReason,
-  defaultWorkspaceMode,
   defaultWorkspaceModeForAvailability,
   hasAvailableWorkspaceMode,
   isRunningInIsolatedClient,
   workspaceNoAvailableModeReason,
   type WorkspaceMode,
   type WorkspaceModeAvailability,
-} from '../../lib/workspaceBrowser'
+} from '../../lib/workspaceModes'
 import { copyTextToClipboard } from '../../lib/clipboard'
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ExternalLink } from '@lucide/vue'
 import { api } from '../../api/client'
 import type { DshRuntimeStatus, ProjectProfile, WorkspaceAgent, WorkspaceAgentDescriptor, WorkspaceScope } from '../../api/types'
@@ -30,6 +28,8 @@ import {
   WORKSPACE_AGENTS,
   WORKSPACE_STATUS_LABELS,
   isWorkspaceAlive,
+  normalizeWorkspaceAgent,
+  normalizeWorkspaceScope,
   workspaceAgentLabel,
   workspaceAgentSupportsTerminal,
   workspaceEntryUrl,
@@ -40,7 +40,6 @@ import { Card, CardContent } from '../../components/ui/card'
 import StatusBadge from '../../components/StatusBadge.vue'
 import ErrorState from '../../components/ui/feedback/ErrorState.vue'
 import WorkspaceOptionGrid from '../../components/dsh/WorkspaceOptionGrid.vue'
-import WorkspaceBrowserModeControl from '../../components/dsh/WorkspaceBrowserModeControl.vue'
 import WorkspaceWebModeControl from '../../components/dsh/WorkspaceWebModeControl.vue'
 
 /** 选择卡片的数据形状：与 WorkspaceOptionGrid 的泛型 props 对应。 */
@@ -52,6 +51,7 @@ type Option<T extends string> = {
 }
 
 const router = useRouter()
+const route = useRoute()
 const loading = ref(true)
 const profiles = ref<ProjectProfile[]>([])
 const profilesError = ref('')
@@ -61,9 +61,8 @@ const scope = ref<WorkspaceScope>('personal')
 const webUnavailableReason = currentWebWorkspaceUnavailableReason()
 const isolatedClient = isRunningInIsolatedClient()
 const webClientGuide = isolatedClient ? '' : WEB_WORKSPACE_CLIENT_REQUIRED_REASON
-const browserSecurityReason = computed(() => currentRemoteBrowserUnavailableReason())
-const mode = ref<WorkspaceMode>(defaultWorkspaceMode(browserSecurityReason.value))
-// 初始默认模式要等 Agent 目录返回远程浏览器可用性后再落定，期间用户不可操作。
+const mode = ref<WorkspaceMode>(isolatedClient ? 'web' : 'terminal')
+// 等 Agent 目录返回后再确定默认模式。
 const ready = ref(false)
 const runtime = ref<DshRuntimeStatus | null>(null)
 const actionError = ref('')
@@ -88,19 +87,6 @@ const terminalSupported = computed(() =>
   (scope.value === 'personal' && descriptor.value?.personal_agent)
     ? workspaceAgentSupportsTerminal(descriptor.value.personal_agent)
     : descriptor.value ? descriptor.value.supports_terminal !== false : workspaceAgentSupportsTerminal(agent.value))
-const browserSupported = computed(() =>
-  descriptor.value ? descriptor.value.supports_browser !== false : false)
-const browserAvailable = computed(() =>
-  browserSupported.value
-  && descriptor.value?.browser_available !== false
-  && !browserSecurityReason.value)
-const browserUnavailableReason = computed(() => {
-  if (!descriptor.value) return '无法获取远程浏览器状态。'
-  if (!browserSupported.value) return `${agentLabel.value} 暂不支持远程浏览器。`
-  if (browserSecurityReason.value) return browserSecurityReason.value
-  return descriptor.value.browser_unavailable_reason || ''
-})
-
 const agentOptions = computed<Option<WorkspaceAgent>[]>(() => agents.value.map(item => ({
   value: item.agent,
   label: item.display_name || workspaceAgentLabel(item.agent),
@@ -137,13 +123,6 @@ type ModeButton = {
 
 const modeButtons = computed<ModeButton[]>(() => {
   const byMode: Record<WorkspaceMode, Omit<ModeButton, 'value'>> = {
-    browser: {
-      label: '远程浏览器',
-      disabled: !browserAvailable.value,
-      hintId: 'workspace-browser-unavailable',
-      hint: browserAvailable.value ? '' : browserUnavailableReason.value,
-      hintClass: 'text-xs text-muted-foreground',
-    },
     terminal: {
       label: '网页终端',
       disabled: !terminalSupported.value,
@@ -163,21 +142,17 @@ const modeButtons = computed<ModeButton[]>(() => {
 })
 const modeHints = computed(() => modeButtons.value.filter(option => option.disabled && option.hint))
 const modeAvailability = computed<WorkspaceModeAvailability>(() => ({
-  browserAvailable: browserAvailable.value,
   terminalSupported: terminalSupported.value,
   webAvailable: !webUnavailableReason,
 }))
-const hasAvailableMode = computed(() => hasAvailableWorkspaceMode(modeAvailability.value))
+const hasAvailableMode = computed(() => hasAvailableWorkspaceMode(modeAvailability.value, scope.value))
 const noAvailableModeReason = computed(() => hasAvailableMode.value
   ? ''
-  : workspaceNoAvailableModeReason(agent.value, descriptor.value, {
-      browserSecurityReason: browserSecurityReason.value,
-      webUnavailableReason: webUnavailableReason,
-    }))
+  : workspaceNoAvailableModeReason(agent.value, scope.value, webUnavailableReason || 'Web 工作台不可用。'))
 
-/** 当前模式不可用时的回落：远程浏览器 → 网页终端（隔离客户端内 Web 优先）。 */
+/** 默认模式保留小组范围，隔离客户端内优先 Web。 */
 function fallbackWorkspaceMode(): WorkspaceMode {
-  return defaultWorkspaceModeForAvailability(modeAvailability.value, isolatedClient)
+  return defaultWorkspaceModeForAvailability(modeAvailability.value, isolatedClient, scope.value)
 }
 
 watch(mode, () => {
@@ -185,10 +160,6 @@ watch(mode, () => {
   actionError.value = ''
   copyNotice.value = ''
   if (mode.value === 'terminal') scope.value = 'personal'
-  if (mode.value === 'browser' && !browserAvailable.value) {
-    mode.value = fallbackWorkspaceMode()
-    return
-  }
   void loadRuntime()
 })
 watch(scope, () => {
@@ -203,7 +174,6 @@ watch(agent, () => {
   copyNotice.value = ''
   // 当前模式与 Agent 能力不匹配时回落到可用模式，避免进入必然失败的组合。
   if (mode.value === 'terminal' && !terminalSupported.value) mode.value = fallbackWorkspaceMode()
-  if (mode.value === 'browser' && !browserAvailable.value) mode.value = fallbackWorkspaceMode()
   // Agent 不支持小组共享时回落到个人范围，避免进入必然失败的组合。
   if (scope.value === 'shared' && !sharedSupported.value) scope.value = 'personal'
   else void loadRuntime()
@@ -219,14 +189,11 @@ watch(terminalSupported, () => {
 
 onMounted(async () => {
   const preferred = readPreferredSelection()
-  agent.value = preferred.agent
+  agent.value = route.query.agent ? normalizeWorkspaceAgent(route.query.agent) : preferred.agent
+  scope.value = route.query.scope ? normalizeWorkspaceScope(route.query.scope) : preferred.scope
   await loadAgents()
-  // 远程浏览器可用时默认选中；不可用时回退网页终端（终端不可用再保留现有降级）。
-  const resolvedMode = fallbackWorkspaceMode()
-  mode.value = resolvedMode
-  const preferredScope = resolvedMode === 'terminal' ? 'personal' : preferred.scope
-  scope.value = preferredScope === 'shared' && !sharedSupported.value ? 'personal' : preferredScope
-  await Promise.all([loadProfiles(), loadRuntime(), loadDshMergeStatus()])
+  mode.value = route.query.mode === 'web' && !webUnavailableReason ? 'web' : fallbackWorkspaceMode()
+  await Promise.all([loadProfiles().then(loadRuntime), loadDshMergeStatus()])
   loading.value = false
   ready.value = true
 })
@@ -251,9 +218,6 @@ function fallbackAgents(): WorkspaceAgentDescriptor[] {
     shared_workspace_url: workspaceEntryUrl(item, 'shared'),
     supports_shared: true,
     supports_terminal: workspaceAgentSupportsTerminal(item),
-    supports_browser: false,
-    browser_available: false,
-    browser_unavailable_reason: '无法获取远程浏览器状态。',
   }))
 }
 
@@ -262,9 +226,13 @@ async function loadProfiles() {
   try {
     profiles.value = await api.listProfiles()
     // 默认选中浏览器记忆的能力平面；记忆失效（被删/停用/无权限）时清除并回落。
-    selectedProfile.value = resolvePreferredProfile(
-      activeProfiles.value.map(profile => profile.profile_key),
-    )
+    const availableProfiles = activeProfiles.value.map(profile => profile.profile_key)
+    if (typeof route.query.profile === 'string') {
+      selectedProfile.value = availableProfiles.includes(route.query.profile) ? route.query.profile : ''
+      if (route.query.profile && !selectedProfile.value) actionError.value = '链接指定的能力平面不可用，请重新选择。'
+    } else {
+      selectedProfile.value = resolvePreferredProfile(availableProfiles)
+    }
   } catch (e: any) {
     profiles.value = []
     profilesError.value = e.message || '无法加载能力平面'
@@ -279,7 +247,7 @@ async function loadRuntime() {
     const status = await api.getDshRuntimeStatus(
       requestedScope,
       requestedAgent,
-      requestedMode === 'browser' ? 'web' : requestedMode,
+      requestedMode,
     )
     // 快速切换 Agent/范围时丢弃过期响应，避免状态卡展示上一个实例。
     if (requestedAgent !== agent.value || requestedScope !== scope.value || requestedMode !== mode.value) return
@@ -370,7 +338,7 @@ async function stopRuntime() {
   stopping.value = true
   actionError.value = ''
   try {
-    await api.stopDshRuntime(scope.value, agent.value, mode.value === 'browser' ? 'web' : mode.value)
+    await api.stopDshRuntime(scope.value, agent.value, mode.value)
     await loadRuntime()
   } catch (e: any) {
     actionError.value = e.message || '停止工作台失败'
@@ -433,16 +401,8 @@ async function stopRuntime() {
             <legend class="mb-2 text-sm font-medium">界面</legend>
             <div class="flex flex-wrap items-center gap-2">
               <template v-for="option in modeButtons" :key="option.value">
-                <WorkspaceBrowserModeControl
-                  v-if="option.value === 'browser'"
-                  :label="option.label"
-                  :active="hasAvailableMode && mode === option.value"
-                  :disabled="option.disabled"
-                  :described-by="option.disabled ? option.hintId : undefined"
-                  @select="mode = option.value"
-                />
                 <WorkspaceWebModeControl
-                  v-else-if="option.value === 'web'"
+                  v-if="option.value === 'web'"
                   :label="option.label"
                   :active="hasAvailableMode && mode === option.value"
                   :disabled="option.disabled"
@@ -471,7 +431,6 @@ async function stopRuntime() {
               >{{ option.hint }}</p>
             </div>
             <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
-            <p v-else-if="mode === 'browser' && browserAvailable" class="mt-2 text-xs text-muted-foreground">在新标签页启动远程浏览器容器，自动登录并打开所选工作台页面；容器内浏览器挂载所属 Linux 用户 home 目录。点击「远程浏览器」右侧齿轮可设置运行位置（本地 / 远程）与分辨率（按账号保存，下次启动生效）。</p>
             <p v-else-if="mode === 'web' && webClientGuide" class="mt-2 text-xs text-muted-foreground">{{ webClientGuide }}</p>
             <p v-else-if="mode === 'web' && !webUnavailableReason" class="mt-2 text-xs text-muted-foreground">原生 Web 工作台在专用隔离客户端中打开；右侧下载按钮可下载 智能中枢 Agent 客户端（Windows 绿色版）。</p>
           </fieldset>
@@ -508,9 +467,7 @@ async function stopRuntime() {
             }}
           </Button>
           <span v-if="hasAvailableMode" class="text-xs text-muted-foreground">
-            {{ mode === 'browser'
-              ? '在新标签页打开远程浏览器。容器按需启动，首次启动可能需要约一分钟。'
-              : mode === 'web' && !isolatedClient
+            {{ mode === 'web' && !isolatedClient
                 ? '链接 5 分钟内有效且只能使用一次。'
                 : '在新标签页打开。工作台未运行时，启动约需 10 秒。' }}
           </span>

@@ -37,9 +37,6 @@ function descriptor(agent: WorkspaceAgent, overrides: Partial<WorkspaceAgentDesc
     shared_workspace_url: `/agent-workspace-${agent}-shared/`,
     supports_shared: true,
     supports_terminal: agent === 'dsh' || agent === 'pi',
-    supports_browser: true,
-    browser_available: true,
-    browser_unavailable_reason: '',
     ...overrides,
   }
 }
@@ -83,8 +80,8 @@ describe('WorkspaceLiveView 缺省模式解析', () => {
       value: { supports: () => true },
     })
     vi.spyOn(api, 'listWorkspaceAgents').mockResolvedValue([
-      descriptor('dsh', { browser_available: false, browser_unavailable_reason: 'Docker 不可用' }),
-      descriptor('orca', { browser_available: false, browser_unavailable_reason: 'Docker 不可用' }),
+      descriptor('dsh'),
+      descriptor('orca'),
     ])
     vi.spyOn(api, 'browseTerminalDirectories').mockResolvedValue({
       root: '/home/demo',
@@ -93,7 +90,6 @@ describe('WorkspaceLiveView 缺省模式解析', () => {
       entries: [],
       truncated: false,
     } as any)
-    vi.spyOn(api, 'startBrowserSession').mockResolvedValue({ browser_url: '/agent-browser/' } as any)
     vi.spyOn(api, 'startTerminal').mockResolvedValue({} as any)
     vi.spyOn(api, 'authorizeDshWorkspace').mockResolvedValue({} as any)
     vi.spyOn(api, 'getDshRuntimeStatus').mockResolvedValue({ status: 'stopped' } as any)
@@ -103,41 +99,32 @@ describe('WorkspaceLiveView 缺省模式解析', () => {
     vi.restoreAllMocks()
   })
 
-  it('缺省 mode 且远程浏览器不可用时回退网页终端，不调用远程浏览器会话', async () => {
+  it('个人入口缺省模式进入目录选择，不预启动终端', async () => {
     const { wrapper } = await mountLive('agent=dsh&scope=personal')
     expect(api.listWorkspaceAgents).toHaveBeenCalled()
-    expect(api.startBrowserSession).not.toHaveBeenCalled()
     expect(api.browseTerminalDirectories).toHaveBeenCalledWith('dsh', undefined)
     expect(wrapper.text()).toContain('选择终端启动目录')
   })
 
-  it('记忆 scope=shared 回退网页终端时收敛为个人范围并同步 URL，选完目录可正常启动', async () => {
-    const { wrapper, router } = await mountLive('agent=dsh&scope=shared')
-    expect(router.currentRoute.value.query.scope).toBe('personal')
-    expect(api.browseTerminalDirectories).toHaveBeenCalledWith('dsh', undefined)
-    expect(wrapper.text()).toContain('选择终端启动目录')
-    await startChosenDirectory(wrapper)
-    expect(api.startTerminal).toHaveBeenCalledWith('dsh', '/home/demo', null)
-    expect(wrapper.text()).not.toContain('网页终端目前仅支持个人范围')
-    expect(wrapper.find('[data-testid="terminal"]').exists()).toBe(true)
-  })
-
-  it('浏览器启动失败后改用网页终端时也把 shared 收敛为 personal 并同步 URL', async () => {
-    vi.mocked(api.listWorkspaceAgents).mockResolvedValue([descriptor('dsh')])
-    vi.mocked(api.startBrowserSession).mockRejectedValue(new Error('容器启动失败'))
-    const { wrapper, router } = await mountLive('agent=dsh&scope=shared')
-    expect(api.startBrowserSession).toHaveBeenCalledWith('dsh', 'shared', null)
-    expect(wrapper.text()).toContain('改用网页终端')
-    const fallback = wrapper.findAll('button').find(item => item.text() === '改用网页终端')
-    expect(fallback).toBeDefined()
-    await fallback!.trigger('click')
+  it('小组快捷入口保留范围并引导隔离客户端', async () => {
+    const { wrapper, router } = await mountLive('agent=dsh&scope=shared&profile=safe')
+    expect(wrapper.text()).toContain('专用隔离客户端')
+    expect(api.startTerminal).not.toHaveBeenCalled()
+    expect(api.authorizeDshWorkspace).not.toHaveBeenCalled()
+    await wrapper.findAll('button').find(item => item.text() === '返回工作台入口')!.trigger('click')
     await flushPromises()
-    expect(router.currentRoute.value.query.scope).toBe('personal')
-    expect(wrapper.text()).toContain('选择终端启动目录')
-    await startChosenDirectory(wrapper)
-    expect(api.startTerminal).toHaveBeenCalledWith('dsh', '/home/demo', null)
-    expect(wrapper.text()).not.toContain('网页终端目前仅支持个人范围')
+    expect(router.currentRoute.value.query).toEqual({ agent: 'dsh', scope: 'shared', profile: 'safe', mode: 'web' })
   })
+
+  it('旧 mode=browser 显示退役提示且不触发运行时', async () => {
+    const { wrapper } = await mountLive('agent=orca&scope=shared&mode=browser')
+    expect(wrapper.text()).toContain('远程浏览器已下线')
+    expect(wrapper.text()).toContain('返回工作台入口')
+    expect(api.listWorkspaceAgents).not.toHaveBeenCalled()
+    expect(api.authorizeDshWorkspace).not.toHaveBeenCalled()
+    expect(api.startTerminal).not.toHaveBeenCalled()
+  })
+
 
   it('显式 mode=terminal 且 scope=shared 也收敛为 personal', async () => {
     const { wrapper, router } = await mountLive('agent=dsh&scope=shared&mode=terminal')
@@ -148,32 +135,6 @@ describe('WorkspaceLiveView 缺省模式解析', () => {
     expect(wrapper.text()).not.toContain('网页终端目前仅支持个人范围')
   })
 
-  it('缺省 mode 且远程浏览器与网页终端均不可用时展示明确错误与返回入口', async () => {
-    setBrowserContext('http://10.0.0.222/workspace', false)
-    const { wrapper } = await mountLive('agent=orca&scope=personal')
-    expect(api.startBrowserSession).not.toHaveBeenCalled()
-    expect(api.startTerminal).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('当前没有可用的工作台界面')
-    expect(wrapper.text()).toContain('Orca 暂不支持网页终端')
-    expect(wrapper.text()).toContain('返回工作台入口')
-  })
-
-  it('缺省 mode 且安全上下文远程浏览器可用时启动浏览器会话', async () => {
-    vi.mocked(api.listWorkspaceAgents).mockResolvedValue([descriptor('dsh')])
-    const replace = vi.fn()
-    const originalLocation = window.location
-    Object.defineProperty(window, 'location', {
-      configurable: true,
-      value: { ...originalLocation, replace },
-    })
-    try {
-      await mountLive('agent=dsh&scope=personal')
-      expect(api.startBrowserSession).toHaveBeenCalledWith('dsh', 'personal', null)
-      expect(replace).toHaveBeenCalledWith('/agent-browser/')
-    } finally {
-      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation })
-    }
-  })
 
   it('显式 mode=web 在普通浏览器内拒绝调用 authorize 并提示使用隔离客户端', async () => {
     const { wrapper } = await mountLive('agent=dsh&scope=personal&mode=web')

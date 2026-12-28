@@ -11,18 +11,16 @@ import SettingsTabs from '@/components/settings/SettingsTabs.vue'
 import { WORKSPACE_RUNTIME_KEY } from './workspace/workspaceRuntimeContext'
 import { useWorkspaceRuntimeSettings } from './workspace/useWorkspaceRuntimeSettings'
 import WorkspaceAiVisionPanel from './workspace/WorkspaceAiVisionPanel.vue'
-import WorkspaceBrowserPanel from './workspace/WorkspaceBrowserPanel.vue'
 import WorkspaceGroupConfigsPanel from './workspace/WorkspaceGroupConfigsPanel.vue'
 import WorkspaceRuntimePanel from './workspace/WorkspaceRuntimePanel.vue'
 import WorkspaceVersionsPanel from './workspace/WorkspaceVersionsPanel.vue'
 
-const tabKeys = ['runtime', 'ai-vision', 'browser', 'groups', 'versions'] as const
+const tabKeys = ['runtime', 'ai-vision', 'groups', 'versions'] as const
 type WorkspaceTab = typeof tabKeys[number]
 
 const tabs: { key: WorkspaceTab; label: string }[] = [
   { key: 'runtime', label: '运行与模型' },
   { key: 'ai-vision', label: 'AI Vision 接入' },
-  { key: 'browser', label: '远程浏览器' },
   { key: 'groups', label: '组级配置' },
   { key: 'versions', label: '依赖版本' },
 ]
@@ -58,7 +56,7 @@ onMounted(() => {
           <Badge variant="outline">下次启动生效</Badge>
         </div>
         <p class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
-          管理 DSH、DSH Bots、Pi Agent 与 Orca 的进程托管、公共模型接入、AI Vision、远程浏览器与组级配置。
+          管理 DSH、DSH Bots、Pi Agent 与 Orca 的进程托管、公共模型接入、AI Vision与组级配置。
           整份运行配置共用同一编辑令牌，跨 Tab 的改动在底部保存栏统一提交，保存后在下次启动工作台时生效。
         </p>
         <p v-if="ctx.state.runtimeConfig?.updated_at" class="text-[11px] text-muted-foreground">
@@ -72,7 +70,6 @@ onMounted(() => {
 
     <WorkspaceRuntimePanel v-show="activeTab === 'runtime'" />
     <WorkspaceAiVisionPanel v-show="activeTab === 'ai-vision'" />
-    <WorkspaceBrowserPanel v-show="activeTab === 'browser'" />
     <WorkspaceGroupConfigsPanel v-show="activeTab === 'groups'" />
     <WorkspaceVersionsPanel v-show="activeTab === 'versions'" />
 

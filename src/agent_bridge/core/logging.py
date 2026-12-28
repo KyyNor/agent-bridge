@@ -47,7 +47,7 @@ _TICKET_QUERY_RE = re.compile(r"(ticket=)[^&\s'\"<>]+", re.IGNORECASE)
 
 
 def redact_ticket_query(message: str) -> str:
-    """隐藏远程浏览器引导票据查询串，避免进入访问/错误日志。"""
+    """隐藏一次性客户端引导票据查询串，避免进入访问/错误日志。"""
     return _TICKET_QUERY_RE.sub(r"\1***", str(message or ""))
 
 

@@ -32,7 +32,7 @@ CLI 根命令只有 `server`、`profile`、`memory`。不要在文档中添加�
 - 当前按内部可信 VM 设计。Web 身份来自总账户系统 JWT 换取的 HttpOnly Cookie；CLI、MCP 与 Agent 运行身份来自当前 Linux 用户名对应的 `X-Agent-Bridge-User`。两条入口统一解析为稳定用户 ID，`server.toml` 的 `admins` 仅作为维护旁路。
 - 浏览器允许通过全局管理员密码临时切换为 `server.toml admins` 中的维护身份，裸访问与已有 SSO 会话均可进入。首次提交原子初始化密码；只持久化 PBKDF2-SHA256 哈希与随机会话密钥，管理员 Cookie 为 HttpOnly、有效期 12 小时。改密必须验证当前密码并轮换会话密钥，使全部旧会话立即失效。该入口沿用内网信任边界，不扩展验证码、外部 IdP、功能 RBAC 或前端路由权限。
 - 本阶段不增加互联网级认证；部署方负责监听地址、内网访问和反向代理边界。
-- 监听模式由 `server.toml` 顶层 `mode = "http" | "https"` 切换（默认 http，旧配置兼容），两种模式互斥、一次只监听一个 uvicorn 端口，不做 HTTP+HTTPS 双端口或跳转；`https` 必须配置 `ssl_certfile` / `ssl_keyfile`（PEM 证书链与私钥，相对路径按 `server.toml` 目录解析），`load_server_config` 启动前校验缺失、不存在/不可读、格式非法或不匹配并明确报错，禁止回退 http；`build_uvicorn_command` 仅在 https 追加 `--ssl-certfile` / `--ssl-keyfile`。所有本机自访问地址（`server start`/`status` 健康探测、CLI 与 Hook、脚本 `AGENT_BRIDGE_API_BASE`、Agent MCP 与工作台 MCP URL、`browser_internal_base_url` 推导）统一使用 `core/config.py` 的 `scheme` / `local_server_base_url` / `local_mcp_url` 或 `local_server_target`，不得写死 `http://127.0.0.1:<port>`。HTTPS 下健康探测仅对本机 `/health` 使用 `verify=False`，CLI 本机自访问用 `local_server_ssl_context` 信任配置的证书；外部请求与显式 URL 保持默认 TLS 校验。`load_optional_server_config` 把路径探测的 `OSError`（如非 root 用户访问 `/root/agent-bridge` 的 `PermissionError`）视为未配置并回落默认本机地址，但已存在配置的解析/校验错误必须照常抛出。反向代理部署继续用 http 模式，https 模式用于直连；用户浏览器必须信任证书（内部 CA 需装入系统信任库；自签不受信任时 Selkies/WebSocket/剪贴板失败；远程浏览器容器内 Chromium 在 https 模式下自动按服务器叶子证书 SPKI 放行本服务器证书，见「远程浏览器」），HTTPS 部署建议 `[identity] cookie_secure = true`。`https` 模式下所有受管子进程（DSH/Pi/DSH Bots 的 Web/TUI、Orca Web、DSH ACP、脚本运行与 Coding Agent 运行）经 `core/config.py:managed_subprocess_trust_env` 在调用方未显式设置时默认注入 `NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`：统一指向 Agent Bridge 生成的受管合并 CA 包（系统/公共根 CA：CA 文件、capath/`SSL_CERT_DIR`（受限枚举：最多 512 项、单文件 1 MiB、总量 4 MiB，截断/无有效 PEM 时 warning）+ certifi，只提取 `CERTIFICATE` 块并与 `ssl_certfile` 去重；写到目标配置目录或 `run/` 下 `.agent-bridge-ca-bundle.pem`，0600、内容未变跳过重写、归属目标用户），`NODE_EXTRA_CA_CERTS` 为追加语义，`SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE` 对 Python/OpenSSL/Bun/requests 为替代语义（Codex 等按平台/版本可能追加或替代），合并包保证常规外部 HTTPS 仍受系统根信任；禁止注入 `NODE_TLS_REJECT_UNAUTHORIZED=0` 等放开校验开关。`ssl_certfile` 必须包含信任锚（自签叶子本身或根 CA），仅叶子+中间证书无根且根不在系统库时会校验失败；系统/公共根完全不可读时不注入替代语义变量、仅按需注入 `NODE_EXTRA_CA_CERTS` 并 warning；`http` 模式或无 `server.toml` 不注入，`https` 缺少/非法证书在 `load_server_config` 明确报错、不得静默跳过；调用方显式非空值保留（需自行包含系统根+服务器信任锚）；受管包读写失败/异常或对目标 uid/gid 不可读时记录明确 warning 并跳过注入，不得阻断工作台启动、Agent 运行或清空脚本 API base。
+- 监听模式由 `server.toml` 顶层 `mode = "http" | "https"` 切换（默认 http，旧配置兼容），两种模式互斥、一次只监听一个 uvicorn 端口，不做 HTTP+HTTPS 双端口或跳转；`https` 必须配置 `ssl_certfile` / `ssl_keyfile`（PEM 证书链与私钥，相对路径按 `server.toml` 目录解析），`load_server_config` 启动前校验缺失、不存在/不可读、格式非法或不匹配并明确报错，禁止回退 http；`build_uvicorn_command` 仅在 https 追加 `--ssl-certfile` / `--ssl-keyfile`。所有本机自访问地址（`server start`/`status` 健康探测、CLI 与 Hook、脚本 `AGENT_BRIDGE_API_BASE`、Agent MCP 与工作台 MCP URL）统一使用 `core/config.py` 的 `scheme` / `local_server_base_url` / `local_mcp_url` 或 `local_server_target`，不得写死 `http://127.0.0.1:<port>`。HTTPS 下健康探测仅对本机 `/health` 使用 `verify=False`，CLI 本机自访问用 `local_server_ssl_context` 信任配置的证书；外部请求与显式 URL 保持默认 TLS 校验。`load_optional_server_config` 把路径探测的 `OSError`（如非 root 用户访问 `/root/agent-bridge` 的 `PermissionError`）视为未配置并回落默认本机地址，但已存在配置的解析/校验错误必须照常抛出。反向代理部署继续用 http 模式，https 模式用于直连；用户浏览器必须信任证书（内部 CA 需装入系统信任库），HTTPS 部署建议 `[identity] cookie_secure = true`。`https` 模式下所有受管子进程（DSH/Pi/DSH Bots 的 Web/TUI、Orca Web、DSH ACP、脚本运行与 Coding Agent 运行）经 `core/config.py:managed_subprocess_trust_env` 在调用方未显式设置时默认注入 `NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`：统一指向 Agent Bridge 生成的受管合并 CA 包（系统/公共根 CA：CA 文件、capath/`SSL_CERT_DIR`（受限枚举：最多 512 项、单文件 1 MiB、总量 4 MiB，截断/无有效 PEM 时 warning）+ certifi，只提取 `CERTIFICATE` 块并与 `ssl_certfile` 去重；写到目标配置目录或 `run/` 下 `.agent-bridge-ca-bundle.pem`，0600、内容未变跳过重写、归属目标用户），`NODE_EXTRA_CA_CERTS` 为追加语义，`SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE` 对 Python/OpenSSL/Bun/requests 为替代语义（Codex 等按平台/版本可能追加或替代），合并包保证常规外部 HTTPS 仍受系统根信任；禁止注入 `NODE_TLS_REJECT_UNAUTHORIZED=0` 等放开校验开关。`ssl_certfile` 必须包含信任锚（自签叶子本身或根 CA），仅叶子+中间证书无根且根不在系统库时会校验失败；系统/公共根完全不可读时不注入替代语义变量、仅按需注入 `NODE_EXTRA_CA_CERTS` 并 warning；`http` 模式或无 `server.toml` 不注入，`https` 缺少/非法证书在 `load_server_config` 明确报错、不得静默跳过；调用方显式非空值保留（需自行包含系统根+服务器信任锚）；受管包读写失败/异常或对目标 uid/gid 不可读时记录明确 warning 并跳过注入，不得阻断工作台启动、Agent 运行或清空脚本 API base。
 - 浏览器前端不得读取、缓存或拼接身份 Header；未识别调用者的后端请求必须明确返回 401。
 - `server_runtime/` 只负责 uvicorn 服务进程；`agent_runtime/` 负责 Coding Agent 执行，不要混用。
 - `server_runtime/server_process.py` 以 PID 存活（并校验 cmdline 防 PID 复用）判断服务运行，`/health` 只作为 `healthy` 附加信息；不得再用健康检查结果决定是否重复启动。`stop_server` 必须确认进程退出（超时升级 SIGKILL）后才删除 PID 文件。
@@ -241,9 +241,7 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 别名）在 `mode=web` 时校验请求的 `User-Agent`，不满足抛 `ValidationError` 且不触碰 runtime；
 `mode=terminal` 不受影响。`api/workspace_proxy.py` 对所有工作台前缀与逃逸请求（HTTP/WebSocket，
 全部 Agent 个人/共享）统一校验同一 UA：HTTP 返回 403 中文提示页（`Cache-Control: no-store`），
-WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` 排列为「远程浏览器」「网页终端」
-「Web 工作台」；普通浏览器默认远程浏览器（不可用回退网页终端），Web 卡片可选中但主按钮变为
-「复制隔离客户端链接」；隔离客户端内默认 Web（保留 Chrome 111+ 内核能力检查）并直接进入。
+WebSocket 以 1008 关闭。普通浏览器的个人 DSH/Pi 默认使用网页终端，小组范围保持 Web。普通浏览器选择 Web 时复制隔离客户端链接，隔离客户端优先直接进入 Web 并保留 Chrome 111+ 内核检查。
 `POST /api/v1/agent-workspace/client/handoff`（登录 + 同源，普通浏览器可调）校验
 `agent`/`scope`（含 `supports_shared`）、`sso_secret` 与能力平面可读性但不启动 runtime，
 签发 5 分钟、一次性、只存 SHA-256 摘要的进程内票据（`agent_workspace/client_handoff.py`
@@ -255,12 +253,7 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 `SameSite=lax`、`Path=/`）并 303 跳转 `next_path`，响应带 `Cache-Control: no-store`、
 `Referrer-Policy: no-referrer`；日志继续把 `ticket=` 脱敏为 `ticket=***`。`/agent-client`
 必须加入 `RESERVED_PATH_PREFIXES`。`WorkspaceLiveView` 显式 `mode=web` 在普通浏览器内于授权前
-拒绝并提示使用隔离客户端；缺省模式解析把普通浏览器的 Web 视为不可直接进入，保持
-远程浏览器 → 网页终端回落，隔离客户端内 Web 优先。快捷入口未显式指定 `mode` 时由
-`/workspace/live` 读取 `/agents` 的 `supports_browser`/`browser_available`/`supports_terminal`
-决定默认/回退；默认远程浏览器启动失败且终端可用时提供「改用网页终端」；回退网页终端或改用
-终端时将有效 scope 收敛为 `personal` 并同步路由 query（网页终端仅支持个人范围）；全部模式
-不可用时展示错误与「返回工作台入口」。状态查询、停止与远程浏览器会话路由保持不变。
+拒绝并提示返回工作台入口复制链接，回入口时保留 Agent、范围和能力平面。缺省模式由直达页结合 `/agents` 的终端能力、个人/小组范围和客户端选择。显式选择终端时有效范围收敛为 `personal` 并同步 URL。旧 `mode=browser` 提示退役，旧 `/agent-browser/**` 返回 410，并继续作为平台保留前缀。
 
 **专用隔离客户端（`desktop-client/`）**：独立 Electron 工程，不参与根 Python 与前端构建。
 `config.js` 只读固定路径（打包态优先读取用户数据目录的 `config.json`、缺失时读取包内默认配置，开发态读取 `desktop-client/config.json`，忽略环境变量覆盖），
@@ -364,8 +357,8 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
 - **隔离**：`ORCA_USER_DATA_PATH` 与 `ORCA_USER_DATA` 指向
   `<linux home>/.config/agent-bridge/orca/<runtime-owner>/`（个人 = 业务用户，共享 =
   Linux 用户；0700），Orca 的项目、worktree、终端、标签页、设备与会话状态都落在
-  该目录。状态目录 `orca-runtimes`、端口 `49000-49049`（远程浏览器保持
-  `48900-48949`，工作台端口段须互斥并由护栏测试守护）、进程标记
+  该目录。状态目录 `orca-runtimes`、端口 `49000-49049`（各工作台端口段须互斥）、
+  进程标记
   `AGENT_BRIDGE_ORCA_RUNTIME`、代理前缀个人 `/agent-workspace-orca/` 与共享
   `/agent-workspace-orca-shared/`；进程回收按主进程 + 后代 + 环境标记覆盖 Orca
   脱离父进程的终端 daemon 与终端。运行日志以追加模式写入且创建/重开均收紧到
@@ -386,10 +379,7 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   工作台 WebSocket（含前缀路由 `/agent-workspace-orca*/ws`）在入口强制同源 Origin
   校验（缺失或跨域以 1008 关闭）。引导页会在登录态 HTML 中下发配对 offer 的
   `deviceToken`/`publicKeyB64` 字段（剥离回环 endpoint 与裸配对 URL），文档不得声称
-  这些字段不进入浏览器响应。Orca 仅提供 Web 工作台（需在专用隔离客户端中打开，或经远程浏览器
-  使用），不注册 `TERMINAL_ADAPTERS`；远程浏览器会话 schema 与 `ALLOWED_NEXT_PREFIXES`
-  必须覆盖 `orca` 与 `/agent-workspace-orca/`、`/agent-workspace-orca-shared/`，进入时先按
-  所选 Profile/范围授权并启动/复用 Orca runtime。
+  这些字段用于客户端配对。Orca 仅提供专用隔离客户端内的 Web 工作台；按所选 Profile 和范围授权并启动或复用 runtime。
 - **托管默认设置**：Orca 启动前无论是否选择 Profile、个人/共享范围，都要把当前
   Profile 的 `settings` 文档托管为 `agentDefaultSurface: "chat"` 与
   `disabledTuiAgents` = Orca v1.4.318 全部 47 个 TuiAgent 除去 `dsh`、`pi`、
@@ -504,184 +494,6 @@ DSH TUI 插件锁 `dsh/dsh-tui-plugins.txt` 与 Web 锁分开，profile=tui；�
 模型与 MCP 仍复用公共覆盖层。
 TUI 插件版本同样钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5` 的
 `@deepseek-harness-tui/dsh-tui@0.21.3`，Hindsight 条目保持 0.8.7 不变。
-
-### 远程浏览器
-
-Agent 工作台选择页在 Web / 网页终端之外提供「远程浏览器」模式，在新标签页打开
-`/workspace/live?mode=browser` 后启动当前业务用户的 LinuxServer Chromium 容器并跳转
-`/agent-browser/`（Selkies WebSocket 流）。容器生命周期集中在
-`agent_workspace/browser_service.py` 的 `BrowserContainerService`：每业务用户至多一个
-容器、按需启动、每用户加锁防并发重复创建、状态写入 `run/browser-runtimes/<user-key>.json`
-（0600，路径键为安全前缀 + 哈希，启动前预写以便崩溃恢复）、空闲回收守护线程（默认 30 分钟，配置驱动）、启动
-`recover()` 清理受管容器与状态、退出 `stop_all()` 作为 `ShutdownStep`。为让未使用该
-功能的部署与单元测试启动期不执行 Docker 命令，`recover()` 仅在存在遗留状态或
-`run/browser-runtimes/.managed` 标记时访问 Docker。受管容器固定标签
-`com.agent-bridge.managed=true` / `com.agent-bridge.browser=true` /
-`com.agent-bridge.browser.root=<root hash>`；容器运行时不可用、镜像缺失或功能关闭时
-`availability()` 返回明确原因，`/agents` 暴露 `supports_browser` / `browser_available` /
-`browser_unavailable_reason`，会话启动返回明确领域错误，不影响 Web 与终端工作台。
-
-升级后使用本机容器运行时。旧 SSH 配置和运行位置偏好仍留在数据库中，读取时忽略。旧远端状态不参与代理或回收，同一用户首次启动本机容器时，旧状态移入 `run/browser-runtimes/retired-remote-*/`。旧容器及其数据留在原来的主机。
-
-容器固定使用 `lscr.io/linuxserver/chromium:version-4e17f678`（默认镜像，升级时同步
-更新常量并真实运行验证），参数必须包含 `--shm-size=1gb`、内存/CPU/pids 上限与
-`--security-opt no-new-privileges`，**禁止** `--privileged`、`--network host` 或挂载
-docker.sock；Selkies 端口只发布到 `127.0.0.1:48900-48949` 动态端口。
-每次启动生成随机 Selkies Basic Auth 密钥（只存 0600 状态文件、0600 临时密钥文件与内存，列表接口
-不得返回密钥），环境固定 `CUSTOM_USER=agent-bridge`、`SELKIES_ENABLE_BASIC_AUTH=true`、
-`SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/agent-bridge-selkies-password`（密钥文件只读挂载）
-与 `SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:<port>`；代理 HTTP 转发和 WebSocket 握手
-必须注入该 Basic Auth（与平台身份/Cookie 隔离，禁止透传平台 Cookie 或身份头）。容器
-必须加入按数据根隔离的独立 bridge 网络：Docker 路径强制
-`com.docker.network.bridge.enable_icc=false` 禁止容器间通信，已存在同名网络但未关闭
-ICC 时明确失败；Podman 路径（`AGENT_BRIDGE_DOCKER_BIN=podman` 或 podman-docker 的
-`docker` 兼容命令，按可执行文件名/软链/版本输出检测并缓存）不支持 `enable_icc`，
-改为 `network create --driver bridge` 加 `network inspect` 存在性检查（不传
-`enable_icc`，并发复查语义与 Docker 一致），明确降级为不在网络层阻断同网络容器互访，
-仍以每容器随机 Selkies Basic Auth 为主要认证边界（Podman `--opt isolate` 只隔离不同
-bridge 网络，不等价于 ICC=false，且旧版本不支持，不传该参数）；首次记录降级告警，可用性 `docker`
-字段返回 `runtime` 与 `network_isolation`（`icc_disabled`/`basic_auth_only`），实例状态
-记录 `container_runtime`。Podman 版本探测依次尝试 `version --format
-'{{.Client.Version}}'`、`.Server.Version` 与 `--version`（本地 Podman 可能没有 Server
-段）；停止容器时 Podman 先 `stop -t 2` 再 `rm -f`（避免 4.9.3 下 `rm -f` 停止
-Chromium 超过 10 秒停留在 Stopping），Docker 保持 `rm -f` 原行为，已不存在容器
-（`no such container`/`no container with name or ID` 等）视为已清理；`stop_user_session`
-在执行期间标记用户为 stopping 且清理失败时保留短时冷却，工作台代理 `_resolve_target`
-在目标未运行时检测该标记并跳过按需启动，避免残留容器把刚停止的 runtime 拉起。环境另固定 `PUID`/`PGID`（组
-映射 Linux 用户）、默认中文语言环境 `LANG=zh_CN.UTF-8` / `LC_ALL=zh_CN.UTF-8` /
-`LANGUAGE=zh_CN:zh`（定义于 `browser_service.py` 的 `BROWSER_LOCALE`/`BROWSER_LANGUAGE`；
-LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 locale 执行 `localedef`，
-固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`，Selkies 2.3.1 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，侧栏视频设置可调整并立即生效、按浏览器 localStorage 持久化；`SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`/`SELKIES_MANUAL_RESOLUTION` 由 `browser_resolution_env` 按当前业务用户的远程浏览器分辨率偏好生成（保存在服务端 `browser_user_preferences` 表，通过 `GET/PUT /api/v1/agent-workspace/browser/preferences` 读写，按用户隔离；支持 `auto`、`1280x720`、`1600x900`（默认）、`1920x1080`）：固定分辨率写对应宽高并设 `SELKIES_MANUAL_RESOLUTION=true`（Selkies 2.3.1 手动分辨率会令 `manual_resolution.locked=true` 并禁用/忽略侧栏分辨率调整，无法同时固定默认分辨率且开放界面调分辨率）；`auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且**不传** `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`（Selkies 2.3.1 只要看到任一宽高设置即锁定手动模式，即使 `SELKIES_MANUAL_RESOLUTION=false` 也忽略客户端 resize；实测仅写 false 时 1280×720/1024×768 均可动态调整），由 Selkies 跟随客户端窗口动态调整；分辨率偏好纳入 `config_digest`，容器运行期间不热改，偏好变化后下次进入会停止旧容器并重建（home 与 `/config` 保留），`BROWSER_MANAGED_CONFIG_REVISION=9` 使升级前容器下次进入重建一次以应用受管流参数、HTTP 不安全来源放行规则与隔离客户端 UA 启动脚本；容器另把 `run/browser-runtimes/agent-bridge-ua`（一行 `set -- "--user-agent=Mozilla/5.0 ... Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0" "$@"`，0644）只读挂载到 `/etc/chromium.d/agent-bridge-ua`，由镜像 `/usr/bin/chromium` 在解析参数前 `source /etc/chromium.d/*` 并以带引号 `"$@"` 启动真实二进制，禁止把含空格 UA 放进未加引号的 `CHROME_CLI`；不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；`SELKIES_UI_LAYOUT=default` 以枚举单值锁定左侧默认布局并隐藏布局切换（不是 `default|locked`，后者不锁定），避免 Chrome 90 丢弃 Tailwind v4 `@layer utilities` 后切到顶部/右上角布局侧栏消失，已存 `ui_layout=wish/edge` 因 allowed 仅含 default 自动回退；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
-`SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`，去掉窗口标题栏与边框）、`SELKIES_DESKTOP=true` + `SELKIES_WM=true` + `SELKIES_SESSION_SWITCH=false|locked` + `SELKIES_WM_BUTTONS=none` + `SELKIES_WM_MENUS=false` + `SELKIES_WM_KEYBINDS=true`（Selkies 2.3.1 内建窗口管理器桌面壳提供顶部 26px 任务栏，仅保留已打开目标窗口标题按钮且左键切换，无最小化/关闭按钮；`BROWSER_DESKTOP_ENV` 隐藏时钟/音量/显示桌面按钮/托盘/分页器并固定顶部不自动隐藏，位置为 `SELKIES_DESKTOP_PANEL_POSITION=top`（Selkies 2.3.1 仅支持 bottom/top，不支持 left/right），窗口最大化后自动让出顶部 26px 工作区（1600×874），不遮挡页面；`BROWSER_DESKTOP_ENV` 与 `wm_rc_xml` 一并纳入 `config_digest`；服务将受管 `run/browser-runtimes/wm-rc.xml`（0644，目录 0700，内容纳入 `config_digest`）只读挂载到 `/etc/xdg/labwc/rc.xml` 与 `/etc/xdg/openbox/rc.xml`（Selkies WM 只读取系统 XDG 配置，不读取 `/config` 下的用户 rc.xml）：所有窗口 `<maximized>yes</maximized>`，保留 `Alt+Tab`/`Alt+Shift+Tab` 切换（`NextWindow`/`PreviousWindow`），并把 `C-w`、`C-S-w`、`C-F4`、`A-F4`、`C-S-q`、`C-t`、`C-S-t`、`C-S-n` 绑定到 `Execute /usr/bin/true` 由 WM 吞掉，禁止误关窗口/新增标签；已知限制：右键任务栏按钮仍有桌面壳窗口菜单（含关闭）与左端开始菜单（文件/设置），`SELKIES_MODE=websockets` 下不修改该内置行为；服务端 `stop_user_session` 仍通过容器 CLI 清理。桌面壳任务栏兼容 1600×900 手动分辨率，无需恢复地址栏/标题栏）、`CHROME_CLI=<启动参数> --app=<引导 URL>`
-（chromeless 应用窗口：无地址栏/标签栏/标题栏，页面占满 Selkies 画面（默认固定 1600×900，自适应随客户端窗口）；固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run --lang=zh-CN --accept-lang=zh-CN,zh`，https
-模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`，http 模式下自身访问地址为非回环 HTTP 时追加 `--unsafely-treat-insecure-origin-as-secure=<纯 origin>`（hostname 为 `localhost`/`127.0.0.1`/`::1` 或 HTTPS 不追加；origin 拒绝空白/凭据以防参数拆分，使容器内 Chromium 打开工作台页面仍保持 `window.isSecureContext === true`）：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
-`--user-data-dir`；仅放行 `server.toml` 的 `ssl_certfile` 这一张服务器证书，禁止使用全局
-`--ignore-certificate-errors`，http 模式不追加 SPKI）；并显式设置
-`SELKIES_FILE_MANAGER_PATH=/home/<linux-user>/<业务用户ID>/Downloads`、
-`SELKIES_FILE_TRANSFERS=upload,download` 与 `SELKIES_UI_SIDEBAR_SHOW_FILES=true` 覆盖
-`HARDEN_DESKTOP=true` 的默认关闭，恢复文件侧栏与上传/下载（不要打开
-`SELKIES_UI_SIDEBAR_SHOW_APPS`、终端/sudo 或其他 HARDEN 限制）。下载目录、侧栏文件浏览与
-上传/下载统一为 `<identity.home>/<业务用户ID>/Downloads`（容器内同路径挂载）：业务用户 ID
-按单个路径段严格校验（拒绝 `/`、`\`、空白/控制字符、`.`/`..` 与绝对路径），启动前从 home
-目录 fd 逐段 `O_NOFOLLOW` 创建/校验 `<业务用户ID>/Downloads` 并拒绝软链、非目录与越界，
-root 也仅通过已打开 fd 做 `fchown`/`fchmod` 确保归属映射 Linux 用户且属主可读写；
-Chromium `DownloadDirectory` managed policy 按用户生成在
-`run/browser-runtimes/policies/<safe-user-key>/agent-bridge-downloads.json`（0600，目录 0700，
-属主为映射用户）并只读挂载到 `/etc/chromium/policies/managed`。下载目录、策略内容与受管
-浏览器规则版本纳入 `config_digest`：目标切换复用不变，下载目录或归属/配置变化时重建；
-停止/回收/启动失败清理策略目录但保留用户下载文件。Selkies 2.3.1 自身拒绝 `..` 越界与软链
-上传/下载（实测 403/400）；本地浏览器与容器之间因此多了一条文件传输通道，仍须平台登录 +
-每容器随机 Selkies Basic Auth，不直接暴露容器端口。
-挂载 `<linux home>` 同路径读写（按 Owner 需求）和
-`$AGENT_BRIDGE_ROOT/data/browser-profiles/<user-key>/` 到 `/config`；root 运行时创建
-目录后 chown 到目标 Linux uid/gid。容器配置项（开关、镜像、空闲阈值、最大容器数 1–50
-（与端口池一致）、内存上限 `browser_memory_mb`（管理界面按 GB 输入/展示并允许小数如 1.5/4.5，后端仍以整数 MB 保存，范围 256–65536 MB，旧 MB 配置兼容）、CPU 上限 `browser_cpus`（只允许 1–64 的整数，输入/API/校验/展示均拒绝小数，旧版非整数存量值读取时回退默认 2 并告警）、`browser_internal_base_url`、`browser_gpu_mode`/
-`browser_gpu_device`/`browser_gpu_method`）持久化在
-`dsh_runtime_config` 并与现有运行配置共用 edit_token 快照；`browser_internal_base_url`
-留空时按服务监听地址与监听模式推导为 `<scheme>://host.docker.internal:<svc port>`（http
-模式 `http`、https 模式 `https`；回环/通配监听替换主机名）。容器兼容性（`group_key` / `linux_user` / `config_digest`（镜像/内存/CPU/内部地址/证书
-SPKI/HTTP 不安全来源放行参数/受管流参数/下载目录/用户分辨率偏好/受管浏览器规则版本）与容器存活、Selkies 健康、未处于 stopping）与工作台目标分开判断：同一业务用户在
-容器兼容且目标（agent / scope / profile_key / runtime_started_at / target_path）变化时，
-必须复用现有容器与容器内 Chromium 进程，不停止/重建容器——服务签发新的一次性票据
-（`track_consumption=True`），经 `docker/podman exec -d` 以映射 Linux 用户 uid/gid 调用
-镜像自带 `/usr/bin/with-contenv /usr/bin/wrapped-chromium`（带启动抑制参数，https 模式带
-同一证书 SPKI 或 HTTP 不安全来源放行参数）：`with-contenv` 从 s6 容器环境读取实际 `DISPLAY`/
-`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`XAUTHORITY`/`PIXELFLUX_WAYLAND`/`PATH` 等变量，与
-镜像初始化脚本一致并兼容 Wayland/X11 切换；该路径依赖固定镜像中的 `with-contenv` 与
-`wrapped-chromium`，升级镜像时必须重新验证。Chromium 单实例机制在现有进程内以 `--app=<新引导 URL>` 打开新的无边框应用窗口
-（不产生第二个主进程；旧 Chromium 已退出时 wrapper 清理 Singleton 锁并直接启动到新目标；`--app` 模式无标签栏，切换目标新开应用窗口而非在原窗口新增标签，旧窗口保留并在顶部任务栏出现可点击切换按钮），
-不暴露调试端口、不改安全边界。`exec -d` 的 CLI 返回 0 不代表容器内导航成功，因此必须
-有界等待（`BROWSER_TARGET_NAVIGATION_TIMEOUT_SECONDS`，默认 10 秒）新票据被
-`/agent-browser/bootstrap` 消费作为成功确认：只有消费确认后才更新状态文件中的目标字段
-（agent/scope/profile_key/runtime_started_at/target_path/target_key）与 `last_access_at`，
-Selkies 端口/密码/容器不变；exec 启动失败/异常或票据未在超时内消费（Chromium 崩溃/卡死、
-锁残留、显示异常等）时必须撤销未消费票据、不更新目标状态并回落回收重建容器。旧应用窗口
-保留，旧工作台页面的后台请求可能继续刷新或按需拉起旧 runtime，文档必须如实说明，需要
-时由用户关闭旧应用窗口或停止旧 runtime；`browser/stop` 仍真停容器且 stopping 冷却保护不变。
-容器不可用/不健康、正在停止（`ensure_session` 等待进行中的 `stop_user_session` 完成，
-不复用停止窗口内的容器）、组归属/映射 Linux 用户/配置指纹变化、开关关闭时仍走原停止重建
-或拒绝逻辑。仅空闲阈值变化不重建
-（`ssl_certfile` 叶子证书公钥指纹按解析路径 + mtime/size 缓存，证书轮换后重新计算并使容器
-重建；指纹解析失败只记录 warning 并保持不追加参数的原有行为，不得阻断容器启动）；关闭
-开关后已有容器由代理访问或回收扫描停止、新会话明确拒绝。全局服务锁只做短暂内存/状态
-预留（端口选择、并发槽位、状态预写），Docker/HTTP 探测与删除在锁外执行；`stop_all`/
-`recover` 并行回收。PR/README 必须保留部署前提：Linux 宿主需让容器可达服务端口、防火墙
-限制来源、https 模式直连时容器内 Chromium 自动按 SPKI 放行服务器证书（不装 CA），但显式
-`browser_internal_base_url` 指向其他 HTTPS 反代时仍需在容器内信任该反代 CA；**远程浏览器同时支持纯 HTTP（`http://` + `ws://`）与 HTTPS**：
-HTTP 模式下 `api/workspace_browser_proxy.py` 对 `GET /agent-browser/selkies-core.js`
-（外部 `scope["scheme"] != "https"`）拉取容器上游脚本并去掉条件/压缩请求头，用稳定字面量
-锚定镜像预检三元表达式（`window.isSecureContext`、`VideoDecoder API unavailable`、
-`FATAL: Not in a secure context`）捕获回落函数名，仅把不安全上下文 false 分支改为
-`console.warn` + 调用该回落函数（固定 `jpeg`）+ 返回 `!0`；安全上下文分支原样保留，
-HTTPS/反代后 HTTPS 原样流式透传，正则未命中（恰好命中 1 次才改写）记录 warning 并原样
-返回响应体；无论是否改写，响应头都去掉 `content-encoding`/`content-length`/`etag`/
-`cache-control` 等缓存与编码头、按返回字节重算 `content-length` 并加
-`Cache-Control: no-cache`。这样用户浏览器在 `window.isSecureContext === false` 下也自动
-协商 jpeg 编码出帧；HTTP 非安全上下文下浏览器自动剪贴板同步受 W3C 规范限制仍会降级为
-Selkies 侧栏剪贴板框（文件上传/下载不受影响），容器内 Chromium 因显式放行内部 origin
-仍保持安全上下文。会话接口、前端 `WorkspaceView`/`WorkspaceLiveView` 与
-`remoteBrowserSecurityReason` 不再拒绝非安全上下文。HTTPS 反向代理（浏览器看到 HTTPS）
-继续使用默认 http 监听模式并需保留 `Host` 并传递 `X-Forwarded-Proto: https` 且 uvicorn
-信任该代理来源（默认仅信任回环；其他代理地址通过 `FORWARDED_ALLOW_IPS` 指定，且禁止
-不可信客户端直达服务端口），否则明文
-Origin 校验会误拒 HTTPS 页面/WS。
-
-GPU 硬件编码配置 `browser_gpu_mode`（默认 `auto`：仅在检测到 NVIDIA 设备与
-`nvidia-container-toolkit` 运行时或 CDI 规格时启用 NVENC；`off` 强制 CPU 且不接受设备值；
-`nvidia` / `vaapi` 显式选择）、`browser_gpu_device` 与 `browser_gpu_method`（`auto` /
-`gpus` / `cdi`，auto 在 Docker 优先 `--gpus`、Podman 用 CDI `--device nvidia.com/gpu=...`）
-持久化在 `dsh_runtime_config`，进入编辑令牌快照与 `config_digest`；设备字段按模式统一
-归属：`auto`/`nvidia` 只接受 NVIDIA 选择器，`vaapi` 只接受 `/dev/dri` 或
-`/dev/dri/renderD<n>`，`off` 需留空；仅切换模式且未显式提交设备时服务端自动清空不兼容
-旧设备，显式提交不兼容设备返回明确字段归属错误，前端切换模式同步清空不兼容设备。
-探测与参数规划集中在 `agent_workspace/browser_gpu.py`（按模式懒探测并缓存 15 秒，`off`
-或浏览器关闭不探测；CDI 规格按结构化 `kind`/`devices` 解析并覆盖 `*.yaml`/`*.yml`/`*.json`；
-`DockerCliBrowserRuntime.gpu_capabilities()` 提供宿主探测）。只允许 `--gpus`、
-`--device nvidia.com/gpu=...`、`--device /dev/dri...` 与 `NVIDIA_VISIBLE_DEVICES` /
-`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`（保留 `compute` 以提供 NVENC 所需的
-CUDA 驱动 `libcuda.so`，不申请 `display`/`graphics`/`ngx`），禁止 `--privileged`、挂载运行时 socket 或额外
-驱动库 bind mount；`--gpus`/CDI 由 NVIDIA 容器运行时注入所需驱动库与 `/dev/nvidia*` 节点
-（固有行为）。`auto` 不自动启用 VAAPI（Mesa 25.0.7 Radeon VPE 缺陷）。不设置
-`SELKIES_ENCODER`，保留现有 CRF/帧率/分辨率/编码器菜单与 CPU 路径环境不变；设备/运行时
-不可用时按现有 CPU 参数启动；GPU 参数下「启动容器 + 等待就绪」为同一重试单元：`run` 抛错、
-容器启动后退出或就绪超时均清理容器、撤销本次未消费的引导票据后以 `SELKIES_USE_CPU=true` 的纯 CPU 参数重试一次，
-状态记录 `gpu_effective`/`gpu_effective_method`/`gpu_effective_device`/`gpu_fallback`/
-`gpu_reason`；回退后的容器按同一请求配置复用，`_gpu_state_compatible` 在 GPU 出现/消失时
-触发重建但不重复失败重试。`availability().gpu` 区分 `plan`（下次启动计划）与 `runtime`
-（指定用户最新持久化运行态：实际生效、回退标记与原因；路由按当前登录身份读取，不跨用户），
-`/api/v1/agent-workspace/browser/status` 与设置页展示二者（设置页明确标注为当前账号最新实例，
-全量实例仍走 `/api/v1/agent-workspace/browser/runtimes`）；GPU 不可用不影响入口可用性；`BROWSER_MANAGED_CONFIG_REVISION` 递增使
-存量容器重建一次。
-
-容器内自动登录使用进程内 `BrowserBootstrapTicketRegistry` 签发的一次性引导票据（5 分钟
-TTL、绑定业务用户与允许的工作台前缀，禁止开放重定向）；`GET /agent-browser/bootstrap`
-必须先校验 `identity.sso_secret` 存在再消费票据（缺失返回 503 且不消耗票据），随后签发
-12 小时 HttpOnly SSO Cookie（Secure 取决于 `browser_internal_base_url` scheme）并 303
-跳转目标工作台。票据注册表不写入 Agent Bridge 持久文件、只存在于当前单 uvicorn worker
-进程内存，但票据会出现在容器 `CHROME_CLI` 命令行参数、切换目标时宿主
-`docker/podman exec` 进程命令行（本机其他用户可短暂读取）与容器内 `wrapped-chromium`/
-Chromium 进程命令行、以及 Chromium 持久 History/会话恢复数据中，文档必须如实描述为
-“一次性 5 分钟短时票据”，不得声称完全不落盘；引导端点与
-错误页返回 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`，日志拦截器将
-`ticket=` 查询值脱敏为 `ticket=***`。代理实现：`api/workspace_browser_proxy.py`
-处理 `/agent-browser/**` HTTP（复用 `dashboard_proxy._proxy_stream_response`，保持前缀
-转发给 Selkies `SUBFOLDER`，剥离平台 Cookie、注入该容器随机 Basic Auth、改写
-Origin/Referer、重写 Location）；`api/routes/workspace_browser.py` 提供会话/状态/停止/
-管理接口、bootstrap 与 WebSocket 代理（严格同源 Origin + 登录校验、注入 Basic Auth、
-二进制/大帧 64 MiB、长连接期间每 30 秒刷新活跃时间并复核归属，None/失效以 4001 收尾；
-HTTPS 反代下 WS 同源校验接受 uvicorn 代理头给出的 wss scheme）。代理目标只能来自当前
-用户已登记的容器状态，不接受客户端端口；`require_proxy_target`（兼容入口
-`require_target`）会复核当前小组映射并在归属或开关变化时回收容器，缓存 5 秒且慢
-Docker/HTTP I/O 不在全局锁内执行。`/agent-browser` 与 `/agent-client` 必须加入 `RESERVED_PATH_PREFIXES`，
-避免被工作台逃逸路由认领。容器只作浏览器隔离（不挂宿主敏感目录之外的内容、不隔离
-出口），不是强信任边界；宿主 root/Docker 管理员仍可读取密钥，容器内页面可访问挂载的
-Linux 用户 home，必须在文档中如实说明。
-
-前端在 `WorkspaceView` 提供三个模式按钮，按「远程浏览器」「网页终端」「Web 工作台」排列并默认选中远程浏览器（容器运行时/镜像不可用时禁用并显示原因）；「远程浏览器」按钮右侧紧贴分段齿轮设置按钮（`WorkspaceBrowserModeControl.vue`），打开分辨率偏好面板（自适应 / 1280×720 / 1600×900 默认 / 1920×1080），选择后立即保存到服务端并提示下次启动生效（会重建当前用户容器），浏览器模式允许个人/小组范围；`WorkspaceLiveView` 在 `mode=browser` 时调用
-`startBrowserSession` 后 `location.replace(browser_url)` 进入 `/agent-browser/`；
-`normalizeWorkspaceMode` 接受 `browser`，运行状态查询仍按 Web 模式请求（Web 入口停用
-不影响该只读状态查询与浏览器会话路由）。管理页 `DshConfigSection` 提供上述远程浏览器
-配置表单。
 
 ### Pi Agent 工作台
 
