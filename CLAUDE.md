@@ -313,10 +313,12 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 迁移工具的失败诊断走受限 JSON，服务端仅采纳预定义原因与安全元数据，
 不记录原始子进程输出。HTTP 响应沿用原有迁移提示。
 
+个人入口的合并与直达规则见 [AGENTS.md](AGENTS.md#兼容与迁移)，使用说明见
+[README.md 的 DSH Bots](README.md#dsh-bots)。
 
-DSH Bots 入口与 DSH、Pi 并列，使用 `@kadaliao/dsh-bots@0.26.1` 作为 DSH Web 的
-Bot 功能层。它完整复用 DSH 的启动命令模板、模型与能力平面 `--patch`、首访
-token→Cookie 换取的代理流程以及进程/空闲回收，但必须隔离：
+以下实例隔离规则仅适用于尚未合并的独立个人 DSH Bots 实例和独立的共享 DSH Bots 实例。
+它们复用 DSH 的启动命令模板、模型与能力平面 `--patch`、首访 token→Cookie
+换取的代理流程以及进程/空闲回收：
 
 - **独立 DSH_HOME**：`<linux home>/.config/dshbot/<runtime-owner>/`（个人 = 业务
   用户，共享 = Linux 用户）。Bots 团队/会话/看板数据取自 DSH_HOME，因此与普通
