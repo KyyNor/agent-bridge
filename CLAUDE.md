@@ -309,6 +309,11 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 
 ### DSH Bots 工作台
 
+个人工作台合并由 `dsh/workspace_merge.py` 记录迁移 ID 及阶段。降权 Python 和 Node
+迁移工具的失败诊断走受限 JSON，服务端仅采纳预定义原因与安全元数据，
+不记录原始子进程输出。HTTP 响应沿用原有迁移提示。
+
+
 DSH Bots 入口与 DSH、Pi 并列，使用 `@kadaliao/dsh-bots@0.26.1` 作为 DSH Web 的
 Bot 功能层。它完整复用 DSH 的启动命令模板、模型与能力平面 `--patch`、首访
 token→Cookie 换取的代理流程以及进程/空闲回收，但必须隔离：

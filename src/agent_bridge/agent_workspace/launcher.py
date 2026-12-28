@@ -37,6 +37,7 @@ class RunCommandResult:
     stderr: str
     stdout_truncated: bool = False
     stderr_truncated: bool = False
+    timed_out: bool = False
 
     @property
     def combined_output(self) -> str:
@@ -272,6 +273,7 @@ class PopenDshLauncher:
         )
         stdout_thread.start()
         stderr_thread.start()
+        timed_out = False
         try:
             if stdin_text is not None and process.stdin is not None:
                 try:
@@ -286,6 +288,7 @@ class PopenDshLauncher:
             try:
                 returncode = int(process.wait(timeout=timeout_seconds))
             except subprocess.TimeoutExpired:
+                timed_out = True
                 returncode = 124
                 try:
                     process.kill()
@@ -316,6 +319,7 @@ class PopenDshLauncher:
             stderr=stderr_bytes.decode("utf-8", errors="replace"),
             stdout_truncated=stdout_truncated,
             stderr_truncated=stderr_truncated,
+            timed_out=timed_out,
         )
 
     @staticmethod

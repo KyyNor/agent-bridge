@@ -9,7 +9,6 @@ import hashlib
 import http.cookiejar
 import json
 import os
-import secrets
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
@@ -17,6 +16,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.agent_workspace.safe_files import write_managed_json_atomic
 from agent_bridge.core.domain import ValidationError
+from agent_bridge.dsh.merge_diagnostics import CONFLICT_CODES, MergeTrace, logger
 from agent_bridge.dsh.profile_merge_runner import run_profile_merge
 
 
@@ -154,7 +154,19 @@ class DshWorkspaceMerge:
         return overlay
 
     def confirm(self, user):
+        trace = MergeTrace()
+        logger.info("dsh_merge_started migration_id=%s", trace.migration_id)
+        try:
+            result = self._confirm(user, trace)
+        except Exception as exc:
+            trace.failed(exc)
+            raise
+        logger.info("dsh_merge_completed migration_id=%s state=%s", trace.migration_id, result["state"])
+        return result
+
+    def _confirm(self, user, trace: MergeTrace):
         with self.lock(user, "personal") as identity:
+            trace.enter("source_check", "source_profile_unavailable")
             status = self.status(user)["state"]
             if status in {"merged", "unified"}:
                 return {"state": status}
@@ -163,27 +175,33 @@ class DshWorkspaceMerge:
             source = self._profile(identity, "dshbot", user)
             if not source.is_dir():
                 raise ValidationError("历史 DSH Bot profile 不在当前 Linux 用户目录，请联系管理员核对归属")
+            trace.enter("quiesce", "source_quiesce_failed")
             self._quiesce(user, identity, source)
             stage_parent = self._stage_parent(identity, user)
-            suffix = secrets.token_hex(12)
+            suffix = trace.migration_id
             stage = stage_parent / ("profile-" + suffix)
             scratch = stage_parent / ("scratch-" + suffix)
             result = run_profile_merge(
                 self.dsh._launcher, identity, source=self._profile(identity, "dsh", user),
-                bots=source, stage=stage, scratch=scratch,
+                bots=source, stage=stage, scratch=scratch, trace=trace,
             )
             if result.returncode != 0:
                 code = result.stdout.strip()
-                detail = code if code.replace("_", "").isalnum() and len(code) <= 64 else "invalid_profile"
+                detail = "invalid_profile"
+                if result.returncode == 2 and not result.stdout_truncated and code in CONFLICT_CODES:
+                    detail = code
                 raise ValidationError(f"DSH 迁移未提交（{detail}）。原目录仍可用，可修正后重试")
             token = self.candidate.set((identity.uid, user, stage))
             try:
+                trace.enter("candidate_start", "candidate_start_failed")
                 self.dsh.ensure_running(user)
                 if not self.runtime_matches_profile(self.dsh, user, "personal"):
                     raise ValidationError("合并后的 DSH 工作台未就绪")
+                trace.enter("candidate_verify", "candidate_verify_failed")
                 self._verify_bots(user)
                 if self._identity(user) != identity:
                     raise ValidationError("迁移期间 Linux 用户归属发生变化，请重试")
+                trace.enter("cutover", "cutover_failed")
                 write_managed_json_atomic(
                     self._receipt(identity, user), {"stage": stage.name},
                     uid=os.geteuid(), gid=os.getegid(),

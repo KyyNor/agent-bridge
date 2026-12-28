@@ -9,8 +9,31 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+
+if __package__:
+    from .merge_diagnostics import CONFLICT_CODES, diagnostic, parse_diagnostic, safe_errno
+else:
+    from merge_diagnostics import CONFLICT_CODES, diagnostic, parse_diagnostic, safe_errno
+
+
+class WorkerFailure(Exception):
+    def __init__(self, reason, *, error=None, node_returncode=None, node_version=None):
+        self.reason = reason
+        self.error = error
+        self.node_returncode = node_returncode
+        self.node_version = node_version
+
+
+@contextmanager
+def _file_access(reason):
+    try:
+        yield
+    except OSError as exc:
+        raise WorkerFailure(reason, error=safe_errno(exc)) from exc
 
 
 class MergeConflict(Exception):
@@ -47,11 +70,13 @@ def project_key(path: str) -> str:
 
 
 def _load(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    with _file_access("profile_read_failed"):
+        return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _write(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+    with _file_access("profile_write_failed"):
+        path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def _skip(relative: Path) -> bool:
@@ -67,19 +92,23 @@ def _skip(relative: Path) -> bool:
 
 
 def _copy(source: Path, target: Path, root: Path) -> None:
-    mode = source.lstat().st_mode
+    with _file_access("directory_access_failed"):
+        mode = source.lstat().st_mode
     if stat.S_ISDIR(mode):
-        target.mkdir(mode=0o700, exist_ok=True)
-        for child in source.iterdir():
-            if not _skip(child.relative_to(root)):
-                _copy(child, target / child.name, root)
+        with _file_access("directory_access_failed"):
+            target.mkdir(mode=0o700, exist_ok=True)
+            for child in source.iterdir():
+                if not _skip(child.relative_to(root)):
+                    _copy(child, target / child.name, root)
     elif stat.S_ISREG(mode):
-        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with _file_access("profile_read_failed"):
+            source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(source_fd, "rb") as src:
             details = os.fstat(src.fileno())
             if not stat.S_ISREG(details.st_mode) or details.st_uid != os.geteuid():
                 raise MergeConflict("unexpected_profile_file_owner_or_type")
-            target_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with _file_access("profile_write_failed"):
+                target_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(target_fd, "wb") as dst:
                 shutil.copyfileobj(src, dst)
                 dst.flush()
@@ -89,16 +118,26 @@ def _copy(source: Path, target: Path, root: Path) -> None:
 
 
 def _log(command: Path, path: Path, sid: str, *move: str) -> dict:
-    result = subprocess.run(
-        ["node", str(command), str(path), sid, *move],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["node", str(command), str(path), sid, *move],
+            capture_output=True,
+        )
+    except OSError as exc:
+        raise WorkerFailure("node_launch_failed", error=safe_errno(exc)) from exc
+    if result.returncode:
+        raw = result.stderr
+        detail = parse_diagnostic(raw.decode("utf-8", "replace"), worker=False) if len(raw) <= 512 else None
+        raise WorkerFailure(
+            detail["reason"] if detail else "node_runtime_failed",
+            error=detail.get("errno") if detail else None,
+            node_returncode=result.returncode,
+            node_version=detail.get("node_version") if detail else None,
+        )
     return json.loads(result.stdout) if not move else {}
 
 
-def _relocate_logs(tree: Path, source: Path, destination: Path, command: Path) -> None:
+def _relocate_logs(tree: Path, source: Path, destination: Path, command: Path, set_phase) -> None:
     for directory in list((tree / "sessions").glob("*/*")):
         if not directory.is_dir():
             raise MergeConflict("invalid_session_directory")
@@ -107,12 +146,15 @@ def _relocate_logs(tree: Path, source: Path, destination: Path, command: Path) -
             raise MergeConflict("missing_session_log")
         dirs = set()
         for log in logs:
+            set_phase("session_inventory")
             cwd = _log(command, log, directory.name)["cwd"]
             if not Path(cwd).is_absolute() or project_key(cwd) != directory.parent.name:
                 raise MergeConflict("invalid_session_cwd")
             moved = relocate(cwd, source, destination)
             dirs.add(moved)
+            set_phase("session_rewrite")
             _log(command, log, directory.name, cwd, moved, str(source), str(destination))
+        set_phase("session_inventory")
         if len(dirs) != 1:
             raise MergeConflict("inconsistent_session_generations")
         parent = directory.parent.with_name(project_key(dirs.pop()))
@@ -408,35 +450,78 @@ def _sync_stage(stage: Path) -> None:
         os.close(parent_fd)
 
 
-def stage_profiles(dsh: Path, bots: Path, stage: Path, scratch: Path) -> None:
+def stage_profiles(dsh: Path, bots: Path, stage: Path, scratch: Path, *, set_phase=lambda _: None) -> None:
     command = Path(__file__).with_name("relocate-log.mjs")
+    set_phase("source_paths")
     for root in (dsh, bots, stage, scratch):
         for ancestor in (root, *root.parents):
             if ancestor.is_symlink():
                 raise MergeConflict("unsupported_profile_symlink")
-    stage.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stage.mkdir(mode=0o700)
-    scratch.mkdir(mode=0o700)
+    set_phase("stage_directory")
+    with _file_access("directory_access_failed"):
+        stage.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stage.mkdir(mode=0o700)
+        scratch.mkdir(mode=0o700)
+    set_phase("copy_dsh")
     if path_exists(dsh):
         _copy(dsh, stage, dsh)
+    set_phase("copy_dshbot")
     _copy(bots, scratch, bots)
     manifest: dict[str, list] = {}
     for tree, source in ((stage, dsh), (scratch, bots)):
+        set_phase("automation")
         _require_quiescent_automation(tree)
-        _relocate_logs(tree, source, stage, command)
+        set_phase("session_inventory")
+        _relocate_logs(tree, source, stage, command, set_phase)
+        set_phase("profile_records")
         _relocate_records(tree, source, stage, manifest)
+    set_phase("profile_merge")
     _merge_tree(stage, scratch, scratch)
+    set_phase("stage_publish")
     shutil.rmtree(scratch)
     _write(stage / ".agent-bridge-relocated-attachments.json", manifest)
     shutil.copyfile(Path(__file__).with_name("relocated-attachments.mjs"),
                     stage / "agent-bridge-relocated-attachments.mjs")
+    set_phase("stage_sync")
     _sync_stage(stage)
 
 
-if __name__ == "__main__":
+def _main() -> int:
+    import yaml
+
+    phase = "source_paths"
+
+    def set_phase(value):
+        nonlocal phase
+        phase = value
+
     os.umask(0o077)
+    exit_code = 1
+    error = None
+    node_returncode = node_version = None
     try:
-        stage_profiles(*(Path(arg) for arg in sys.argv[1:]))
+        stage_profiles(*(Path(arg) for arg in sys.argv[1:]), set_phase=set_phase)
     except MergeConflict as exc:
-        print(str(exc))
-        sys.exit(2)
+        code = str(exc)
+        reason = code if code in CONFLICT_CODES else "worker_diagnostic_unavailable"
+        if code in CONFLICT_CODES:
+            print(code)
+            exit_code = 2
+    except WorkerFailure as exc:
+        reason, error = exc.reason, exc.error
+        node_returncode, node_version = exc.node_returncode, exc.node_version
+    except OSError as exc:
+        reason, error = "profile_io_failed", safe_errno(exc)
+    except (ValueError, KeyError, AttributeError, TypeError, yaml.YAMLError):
+        reason = "invalid_profile_structure"
+    except Exception:
+        reason = "worker_diagnostic_unavailable"
+    else:
+        return 0
+    detail = diagnostic(reason, stage=phase, error=error, node_returncode=node_returncode, node_version=node_version)
+    print(json.dumps(detail), file=sys.stderr)
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

@@ -708,6 +708,10 @@ DSH Web、通用插件和 `@kadaliao/dsh-bots@0.26.1`。从未使用过旧 DSH B
 
 迁移在目标 Linux 用户身份下运行。该用户需要可执行 Python 3.10 或更新版本及 DSH 所用的 Node。Bridge 安装目录可以保持仅 root 可访问。
 
+排查合并失败时，可在服务日志按 `dsh_merge_failed` 查找迁移 ID、阶段、
+原因码及可用的退出状态，并用同一 ID 关联开始记录。
+
+
 合并后的个人 Web 数据位于 `~/.config/agent-bridge/dsh-merged/<business-user>/` 下；
 原来的 `~/.config/dsh/<business-user>/` 和
 `~/.config/dshbot/<business-user>/` 保留作为回滚数据。遇到同键异内容、无法合并

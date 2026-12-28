@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from agent_bridge.agent_workspace.launcher import PopenDshLauncher
 from agent_bridge.api.routes.agent_workspace import create_agent_workspace_routes
+from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh import profile_merge
 from agent_bridge.dsh.workspace_merge import DshWorkspaceMerge, PersonalDshRuntime
 
@@ -143,3 +144,102 @@ def test_retry_after_bridge_exit_before_cutover(candidate_setup):
     assert recovered.confirm("alice")["state"] == "merged"
     assert recovered.dsh._read_state("personal", "alice") != interrupted
     assert PersonalDshRuntime(recovered, "dshbot", recovered.bots)._runtime("alice", "personal") is recovered.dsh
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        ("directory", "stage=copy_dshbot reason=directory_access_failed errno=EACCES"),
+        ("file", "stage=copy_dshbot reason=profile_read_failed errno=EACCES"),
+        ("config", "stage=profile_records reason=invalid_profile_structure"),
+        ("legacy_session", "stage=session_inventory reason=invalid_session_header"),
+        ("zstd", "stage=session_inventory reason=invalid_zstd_frame"),
+        ("node_missing", "stage=session_inventory reason=node_launch_failed errno=ENOENT"),
+        ("node_signal", "node_signal=15 timed_out=False"),
+        ("node_noise", "stage=session_inventory reason=node_runtime_failed"),
+        ("worker_timeout", "exit_code=124 signal=None node_exit_code=None node_signal=None timed_out=True"),
+        ("worker_noise", "stage=worker reason=worker_diagnostic_unavailable"),
+    ],
+)
+def test_confirm_logs_safe_failure_and_retries(candidate_setup, monkeypatch, caplog, fault, expected):
+    build, old, account = candidate_setup
+    service = build(VerifiedMerge)
+    secret = "synthetic-private-marker"
+    if fault == "directory":
+        bad = old / secret
+        bad.mkdir()
+        os.chown(bad, account.pw_uid, account.pw_gid)
+        bad.chmod(0)
+    elif fault == "file":
+        bad = old / "fixture"
+        bad.chmod(0)
+    elif fault == "config":
+        bad = old / "storages/workspace.json"
+        bad.parent.mkdir()
+        os.chown(bad.parent, account.pw_uid, account.pw_gid)
+        bad.write_text('{"' + secret)
+        os.chown(bad, account.pw_uid, account.pw_gid)
+    elif fault in {"legacy_session", "zstd", "node_missing", "node_signal", "node_noise"}:
+        sid = secret
+        folder = old / "sessions" / profile_merge.project_key(str(old)) / sid
+        folder.mkdir(parents=True)
+        bad = folder / ("session.v4.jsonl.zstd" if fault == "zstd" else "session.v4.jsonl")
+        bad.write_text(secret if fault == "zstd" else json.dumps({
+            "type": "session", "version": 3 if fault == "legacy_session" else 4,
+            "id": sid, "cwd": str(old),
+        }) + "\n")
+        for path in (bad, folder, folder.parent, folder.parent.parent):
+            os.chown(path, account.pw_uid, account.pw_gid)
+    else:
+        bad = None
+
+    class FailingLauncher(PopenDshLauncher):
+        def run_once(self, **kwargs):
+            if "-ISB" in kwargs["command"]:
+                if fault == "worker_timeout":
+                    kwargs.update(command=["/bin/sleep", "5"], timeout_seconds=0.1)
+                elif fault == "worker_noise":
+                    kwargs["command"] = [
+                        "/bin/sh", "-c", 'printf "%s" "$1"; printf "%s" "$1" >&2; exit 1', "sh", secret,
+                    ]
+            return super().run_once(**kwargs)
+
+    with monkeypatch.context() as changes:
+        if fault in {"node_missing", "node_signal", "node_noise"}:
+            bin_dir = old.parents[2] / "bin"
+            bin_dir.mkdir()
+            if fault in {"node_signal", "node_noise"}:
+                executable = bin_dir / "node"
+                script = "kill -TERM $$" if fault == "node_signal" else f"echo {secret} >&2; exit 1"
+                executable.write_text(f"#!/bin/sh\n{script}\n")
+                executable.chmod(0o755)
+            changes.setenv("PATH", str(bin_dir))
+        changes.setattr(service.dsh, "_launcher", FailingLauncher())
+        with caplog.at_level("INFO", logger="agent_bridge.dsh.workspace_merge"):
+            with pytest.raises(ValidationError, match=r"invalid_profile") as failure:
+                service.confirm("alice")
+    assert failure.value.status_code == 400
+    records = [record.getMessage() for record in caplog.records if record.name == "agent_bridge.dsh.workspace_merge"]
+    started, failed = records
+    assert started.split("migration_id=")[1] == failed.split("migration_id=")[1].split()[0]
+    assert expected in failed
+    if fault in {"legacy_session", "zstd"}:
+        assert "node_exit_code=1" in failed and "node_version=None" not in failed
+    assert all(secret not in output and str(old) not in output for output in (*records, str(failure.value)))
+    assert not service._receipt(service._identity("alice"), "alice").exists()
+    assert (old / "fixture").read_text() == "owned by the target UID"
+    if bad is not None:
+        if fault in {"directory", "file"}:
+            bad.chmod(0o700 if fault == "directory" else 0o600)
+        else:
+            assert secret in bad.read_text()
+            if fault in {"legacy_session", "zstd", "node_missing", "node_signal", "node_noise"}:
+                shutil.rmtree(old / "sessions")
+            else:
+                bad.unlink()
+    caplog.clear()
+    with caplog.at_level("INFO", logger="agent_bridge.dsh.workspace_merge"):
+        assert service.confirm("alice") == {"state": "merged"}
+    assert "dsh_merge_completed" in caplog.text
+    assert started.split("migration_id=")[1] not in caplog.text
+    assert (old / "fixture").is_file()
