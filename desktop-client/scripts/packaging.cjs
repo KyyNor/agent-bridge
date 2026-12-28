@@ -8,9 +8,8 @@ const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 
-const { unwrapHostname, validateServerUrl } = require('./config');
+const { DEFAULT_PLACEHOLDER_URL, unwrapHostname, validateServerUrl } = require('../src/config');
 
-const PLACEHOLDER_SERVER_URL = 'http://<SERVER_IP>:8765';
 const DEFAULT_TOML_HOST = '127.0.0.1';
 const DEFAULT_TOML_PORT = 8765;
 
@@ -107,7 +106,7 @@ function serverUrlFromToml(text) {
   const mode = parsed.mode ? String(parsed.mode).trim().toLowerCase() : 'http';
   if (mode === 'https') {
     return {
-      serverUrl: PLACEHOLDER_SERVER_URL,
+      serverUrl: DEFAULT_PLACEHOLDER_URL,
       placeholder: true,
       host,
       port,
@@ -117,7 +116,7 @@ function serverUrlFromToml(text) {
   }
   if (isWildcardHost(host) || net.isIP(host) === 0) {
     return {
-      serverUrl: PLACEHOLDER_SERVER_URL,
+      serverUrl: DEFAULT_PLACEHOLDER_URL,
       placeholder: true,
       host,
       port,
@@ -128,7 +127,7 @@ function serverUrlFromToml(text) {
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return {
-      serverUrl: PLACEHOLDER_SERVER_URL,
+      serverUrl: DEFAULT_PLACEHOLDER_URL,
       placeholder: true,
       host,
       port,
@@ -141,7 +140,7 @@ function serverUrlFromToml(text) {
     validateServerUrl(candidate);
   } catch (exc) {
     return {
-      serverUrl: PLACEHOLDER_SERVER_URL,
+      serverUrl: DEFAULT_PLACEHOLDER_URL,
       placeholder: true,
       host,
       port,
@@ -159,51 +158,8 @@ function formatConfigJson(serverUrl) {
   return `${JSON.stringify({ serverUrl }, null, 2)}\n`;
 }
 
-function writePortableConfig(targetDir, serverUrl, options = {}) {
-  const targetPath = path.join(targetDir, 'config.json');
-  const content = formatConfigJson(serverUrl);
-  if (options.dryRun) return { path: targetPath, content };
-  fs.writeFileSync(targetPath, content, 'utf8');
-  return { path: targetPath, content };
+function writePortableConfig(targetDir, serverUrl) {
+  fs.writeFileSync(path.join(targetDir, 'config.json'), formatConfigJson(serverUrl), 'utf8');
 }
 
-const PORTABLE_README = `Agent Bridge 隔离客户端（Windows x64 绿色版）
-
-1. 用记事本打开本目录下的 config.json，把 serverUrl 改成 Agent Bridge 服务器的 IP 与端口：
-   {
-     "serverUrl": "http://192.168.0.118:8765"
-   }
-   只允许 http://<IPv4 或 IPv6>:<端口>，禁止填写域名 / localhost / https。
-2. 双击 AgentBridgeClient.exe 启动，客户端会停在「等待直达链接」页，不会自动打开 Agent Bridge 首页。
-3. 在普通浏览器打开 Agent Bridge「Agent 工作台」，选择「Web 工作台」并点击
-   「复制隔离客户端链接」，复制后客户端会自动识别剪贴板并打开工作台（无需切换窗口）。
-   也可以点击顶栏「粘贴直达」或按 Ctrl+Alt+V（或 Ctrl+Shift+L）手动粘贴。
-4. 客户端只允许访问 config.json 中的单 IP 单端口，其它域名/IP/端口与协议一律拦截。
-   顶栏右侧显示拦截计数，点击可查看最近被拦截的外联记录；月亮/太阳按钮切换白天/黑夜模式。
-   工作台自带顶栏已合并进标签栏，标签标题显示当前工作台名称，刷新与关闭使用顶栏按钮。
-5. 绿色版不写注册表；用户数据保存在系统用户目录下的 agent-bridge-desktop-client 文件夹，
-   删除该目录即可完全重置登录态与标签记录。
-`;
-
-function writePortableReadme(targetDir, options = {}) {
-  const targetPath = path.join(targetDir, '使用说明.txt');
-  // 带 BOM 方便 Windows 记事本识别 UTF-8。
-  const content = `\uFEFF${PORTABLE_README}`;
-  if (options.dryRun) return { path: targetPath, content };
-  fs.writeFileSync(targetPath, content, 'utf8');
-  return { path: targetPath, content };
-}
-
-
-module.exports = {
-  PLACEHOLDER_SERVER_URL,
-  DEFAULT_TOML_HOST,
-  DEFAULT_TOML_PORT,
-  parseServerToml,
-  serverUrlFromToml,
-  readTomlFile,
-  formatConfigJson,
-  writePortableConfig,
-  PORTABLE_README,
-  writePortableReadme,
-};
+module.exports = { parseServerToml, serverUrlFromToml, writePortableConfig };

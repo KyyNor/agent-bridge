@@ -6,7 +6,7 @@
 
 ```text
 desktop-client/
-├── config.json              # 开发态默认占位符配置（打包态由 pack:win 生成到 .exe 同目录）
+├── config.json              # 开发态默认占位符配置
 ├── package.json             # 独立 Electron 依赖（无运行时第三方依赖）
 ├── src/
 │   ├── main.js              # 主进程入口：加载配置、在 ready 前应用 L1 开关
@@ -16,11 +16,10 @@ desktop-client/
 │   ├── clipboardWatch.js    # 剪贴板自动识别 /agent-client/bootstrap?ticket=... 与手动粘贴兜底
 │   ├── tabManager.js        # WebContentsView 多标签页生命周期、主/子帧导航守卫、WebRTC 封堵与持久化
 │   ├── clientApp.js         # 顶栏壳层窗口、菜单清理、权限/下载链锁与 IPC
-│   ├── packaging.js         # server.toml 读取与绿色版 config.json / 使用说明.txt 生成
 │   ├── assets/              # 主题应用图标（sol-06 三向折片 light/dark PNG，512/256 RGBA）
 │   └── shell/               # 40px 深色极简顶栏壳层（独立本地无网 Session）
 ├── scripts/
-│   ├── package-win.mjs      # macOS/Linux/Windows 通用：交叉装配 Windows x64 绿色版
+│   ├── package-win.mjs      # macOS/Linux/Windows 通用：构建 Windows x64 单文件 EXE
 │   └── e2e-verify.mjs       # 真实 Agent Bridge + 真实 Electron 端到端与外联拦截验证
 └── test/                    # Node 内置 node --test 单元测试与 E2E 驱动
 ```
@@ -50,8 +49,8 @@ desktop-client/
 
 配置文件读取优先级固定为：
 
-1. 打包态：可执行文件同目录 `config.json`；
-2. 开发态：`desktop-client/config.json`。
+1. 便携 EXE 优先读取 `%APPDATA%\agent-bridge-desktop-client\config.json`，该文件缺失时使用构建时内置的地址。修改后重启客户端。旧 ZIP 使用者可将原有 `config.json` 复制到上述用户数据目录。
+2. 开发态读取 `desktop-client/config.json`。
 
 生产与开发都忽略任何环境变量覆盖（测试专用 `test/e2e-main.js` 才读取 `AGENT_BRIDGE_CLIENT_CONFIG` 等测试变量）。
 
@@ -106,7 +105,7 @@ npm start          # 启动隔离客户端
 
 ## 构建 Windows x64 绿色便携版
 
-无需 Wine，在 macOS/Linux/Windows 上均可直接通过官方 Electron `win32-x64` 压缩包交叉装配绿色目录到 `desktop-client/release/AgentBridgeClient-win32-x64/`：
+在 macOS、Linux 或 Windows 上使用 npm 构建。打包器将官方 Electron Windows x64 运行时封装进 NSIS 便携 EXE，交叉构建无需 Wine。
 
 ```bash
 cd desktop-client
@@ -128,6 +127,8 @@ npm run pack:win -- --from-server-toml /path/to/server.toml
 npm run pack:win -- --output-dir release-fixed --from-server-toml
 ```
 
-默认生成 `release/AgentBridgeClient-win32-x64.zip`，并保留同名装配目录。ZIP 包含整个绿色版目录，包括 `AgentBridgeClient.exe`、运行时 DLL、`resources/app/`、`config.json` 和 `使用说明.txt`。将 ZIP 完整解压后，双击解压目录内的 `AgentBridgeClient.exe`，无需安装或写注册表。
+默认只输出 `release/AgentBridgeClient-win32-x64.exe`。同名文件已存在时构建会退出，请为新构建指定独立的 `--output-dir`。
 
-要启用工作台下载，将生成的 ZIP 原样放到 `<AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient-win32-x64.zip`。下载需要平台登录。
+下载后双击 EXE 即可启动。启动器在 Windows 临时目录内解包运行时，并在客户端正常退出后清理。用户配置、登录态和标签记录保存在系统用户目录。EXE 内置了合法地址时，可直接在客户端等待直达链接。使用默认占位符构建时，按客户端界面显示的路径创建 `config.json`，填写地址后重启。
+
+要启用工作台下载，将生成的 EXE 原样放到 `<AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient-win32-x64.exe`。下载需要平台登录。启用新版本下载前请先准备对应 EXE。
