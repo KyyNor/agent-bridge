@@ -1490,19 +1490,6 @@ export interface DshRuntimeConfig {
   browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
   browser_gpu_device: string
   browser_gpu_method: 'auto' | 'gpus' | 'cdi'
-  /** 远程浏览器远程容器运行时（SSH 全远端操作；阶段 A 仅 CPU）。 */
-  browser_remote_ssh_target: string
-  browser_remote_ssh_port: number
-  browser_remote_ssh_key_path_set: boolean
-  /** Agent Bridge 直连远端 Selkies 端口的可选主机；留空沿用 SSH host。 */
-  browser_remote_proxy_host: string
-  browser_remote_data_root: string
-  browser_remote_home_root: string
-  browser_remote_port_pool: string
-  browser_remote_cpus: number
-  browser_remote_memory_mb: number
-  browser_remote_internal_base_url: string
-  browser_remote_configured: boolean
   /** LiteLLM 模型目录定时同步配置与最近执行状态。 */
   model_sync_enabled: boolean
   model_sync_interval_minutes: number
@@ -1541,18 +1528,6 @@ export interface DshRuntimeConfigUpdate {
   browser_gpu_mode?: 'off' | 'auto' | 'nvidia' | 'vaapi'
   browser_gpu_device?: string
   browser_gpu_method?: 'auto' | 'gpus' | 'cdi'
-  browser_remote_ssh_target?: string
-  browser_remote_ssh_port?: number
-  /** 留空保持不变；显式清除需同时传 clear_browser_remote_ssh_key_path。 */
-  browser_remote_ssh_key_path?: string | null
-  clear_browser_remote_ssh_key_path?: boolean
-  browser_remote_proxy_host?: string
-  browser_remote_data_root?: string
-  browser_remote_home_root?: string
-  browser_remote_port_pool?: string
-  browser_remote_cpus?: number
-  browser_remote_memory_mb?: number
-  browser_remote_internal_base_url?: string
   model_sync_enabled?: boolean
   model_sync_interval_minutes?: number
   /** 留空保持不变；显式清除需同时传 clear_model_sync_api_key。 */
@@ -1692,49 +1667,15 @@ export interface WorkspaceClientHandoff {
 
 export type WorkspaceBrowserResolution = 'auto' | '1280x720' | '1600x900' | '1920x1080'
 
-export type WorkspaceBrowserRuntimeLocation = 'local' | 'remote'
-
 export interface WorkspaceBrowserPreferences {
   resolution: WorkspaceBrowserResolution
   options: WorkspaceBrowserResolution[]
   default_resolution: WorkspaceBrowserResolution
-  runtime_location: WorkspaceBrowserRuntimeLocation
-  runtime_options: WorkspaceBrowserRuntimeLocation[]
-  default_runtime_location: WorkspaceBrowserRuntimeLocation
-  remote_configured: boolean
-  remote_unavailable_reason: string
   updated_at?: string
 }
 
 export interface WorkspaceBrowserPreferencesUpdate {
-  resolution?: WorkspaceBrowserResolution
-  runtime_location?: WorkspaceBrowserRuntimeLocation
-}
-
-export interface WorkspaceBrowserRemoteRuntimeStatus {
-  available?: boolean
-  runtime?: string
-  version?: string
-  network_isolation?: string
-  message?: string
-}
-
-export interface WorkspaceBrowserRemoteStatus {
-  configured: boolean
-  available: boolean
-  reason: string
-  image: string
-  image_present: boolean
-  runtime: WorkspaceBrowserRemoteRuntimeStatus | null
-  ssh_target?: string
-  ssh_port?: number
-  proxy_host?: string
-  data_root?: string
-  home_root?: string
-  port_pool?: string
-  cpus?: number
-  memory_mb?: number
-  internal_base_url?: string
+  resolution: WorkspaceBrowserResolution
 }
 
 export interface WorkspaceBrowserGpuPlan {
@@ -1776,8 +1717,6 @@ export interface WorkspaceBrowserStatus {
   enabled: boolean
   unavailable_reason: string
   gpu: WorkspaceBrowserGpuStatus
-  runtime_location?: WorkspaceBrowserRuntimeLocation
-  remote?: Record<string, unknown> | null
 }
 
 export interface WorkspaceRuntimeStopResult {
