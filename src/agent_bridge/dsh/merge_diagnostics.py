@@ -112,6 +112,17 @@ class MergeTrace:
         self.reason = reason
         self.worker_result = None
 
+    def plugin_failed(self, reason: str, *, result: RunCommandResult | None = None, error: str | None = None) -> None:
+        status = result.returncode if result is not None else None
+        logger.warning(
+            "dsh_merge_plugin_failed migration_id=%s stage=candidate_plugins reason=%s "
+            "errno=%s exit_code=%s signal=%s timed_out=%s",
+            self.migration_id, reason, error,
+            status if status is not None and status >= 0 else None,
+            -status if status is not None and status < 0 else None,
+            result.timed_out if result is not None else False,
+        )
+
     def failed(self, exc: BaseException) -> None:
         from agent_bridge.agent_workspace.service import WorkspaceStartupError
 

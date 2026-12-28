@@ -105,6 +105,12 @@ class DshWorkspaceMerge:
             return candidate[2]
         return self._saved_root(identity, owner)
 
+    def candidate_trace(self, identity, owner, scope) -> MergeTrace | None:
+        candidate = self.candidate.get()
+        if scope == "personal" and candidate is not None and candidate[:2] == (identity.uid, owner):
+            return candidate[3]
+        return None
+
     @contextlib.contextmanager
     def lock(self, user, scope):
         identity = self._identity(user)
@@ -192,7 +198,7 @@ class DshWorkspaceMerge:
                 if result.returncode == 2 and not result.stdout_truncated and code in CONFLICT_CODES:
                     detail = code
                 raise ValidationError(f"DSH 迁移未提交（{detail}）。原目录仍可用，可修正后重试")
-            token = self.candidate.set((identity.uid, user, stage))
+            token = self.candidate.set((identity.uid, user, stage, trace))
             try:
                 trace.enter("candidate_start", "candidate_start_failed")
                 try:

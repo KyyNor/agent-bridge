@@ -392,3 +392,76 @@ def test_isolated_launcher_has_deadline_when_exited_worker_leaves_pipe_open(cand
     assert time.monotonic() - started < 3
     assert result.timed_out and result.returncode == 124
     assert result.stdout == "ready"
+
+
+def test_real_candidate_plugin_failure_has_only_safe_diagnostics(candidate_setup, monkeypatch, caplog):
+    from fastapi.responses import JSONResponse
+
+    from agent_bridge.core.domain import AgentBridgeError
+    from agent_bridge.dsh import plugins
+    from agent_bridge.dsh.service import DshRuntimeService
+
+    build, old, account = candidate_setup
+    service = build(VerifiedMerge)
+    legacy_runtime = service.dsh
+    home = service._identity("alice").home
+    secret = "synthetic-candidate-plugin-secret"
+    probe = home / "install-uid"
+    script = home / "dsh"
+    script.write_text(
+        "#!/bin/sh\n"
+        'test "$1" = plugin || exit 92\n'
+        '/usr/bin/id -u > "$HOME/install-uid"\n'
+        'mkdir -p "$DSH_HOME/profiles/web"\n'
+        'printf "{}" > "$DSH_HOME/profiles/web/package.json"\n'
+        'if [ "$4" = add ]; then\n'
+        f'  printf "%s\\n" "{secret}-stdout"\n'
+        f'  printf "%s\\n" "{secret}-stderr" >&2\n'
+        '  exit 27\n'
+        'fi\n'
+    )
+    script.chmod(0o755)
+    paths = SimpleNamespace(
+        run_dir=service.root.parent / "run", logs_dir=service.root.parent / "logs",
+        server_config_path=service.root.parent / "server.toml",
+    )
+    service.configs.runtime_config_for_runtime = lambda: {"web_command": f"{script} web --port {{port}}"}
+    service.configs.model_binding_for = lambda _: {}
+    dsh = DshRuntimeService(
+        paths=paths, configs=service.configs, access=service.access, admins=set(),
+        launcher=PopenDshLauncher(), passwd_lookup=legacy_runtime._passwd_lookup,
+        mcp_url="http://127.0.0.1/mcp", workspace_merge=service,
+    )
+    service.attach(dsh, service.bots)
+    monkeypatch.setattr(dsh.adapter, "plugin_specs", lambda: [])
+    monkeypatch.setattr(plugins, "read_bot_plugin_list", lambda: ["synthetic-bot@1.0.0"])
+
+    app = FastAPI()
+
+    @app.exception_handler(AgentBridgeError)
+    async def domain_error(request, exc):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+    app.include_router(create_agent_workspace_routes(
+        SimpleNamespace(dsh_workspace_merge=service), lambda: "alice",
+    ))
+    with TestClient(app) as client, caplog.at_level("INFO"):
+        response = client.post("/agent-workspace/dsh-merge", json={"confirm": True})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "工作台启动失败（candidate_plugins_failed）"}
+    assert int(probe.read_text()) == account.pw_uid
+    assert secret not in caplog.text and secret not in response.text
+    assert str(home) not in caplog.text and str(home) not in response.text
+    started, command_failed, merge_failed = [
+        record.getMessage() for record in caplog.records
+        if record.name == "agent_bridge.dsh.workspace_merge"
+    ]
+    migration_id = started.rsplit("=", 1)[1]
+    assert f"migration_id={migration_id} stage=candidate_plugins reason=plugin_install_failed" in command_failed
+    assert "exit_code=27 signal=None timed_out=False" in command_failed
+    assert f"migration_id={migration_id} stage=candidate_plugins reason=candidate_plugins_failed" in merge_failed
+    assert not dsh._state_path("personal", "alice").exists()
+    assert not service._receipt(service._identity("alice"), "alice").exists()
+    assert (old / "fixture").read_text() == "owned by the target UID"
+    assert plugins.candidate_install_trace() is None

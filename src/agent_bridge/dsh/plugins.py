@@ -23,12 +23,37 @@ import logging
 import os
 import re
 import shutil
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
+from agent_bridge.dsh.merge_diagnostics import MergeTrace
+
 logger = logging.getLogger(__name__)
+_candidate_trace: ContextVar[MergeTrace | None] = ContextVar("dsh_candidate_plugin_trace", default=None)
+
+
+@contextmanager
+def candidate_install_diagnostics(trace: MergeTrace):
+    token = _candidate_trace.set(trace)
+    try:
+        yield
+    finally:
+        _candidate_trace.reset(token)
+
+
+def candidate_install_trace() -> MergeTrace | None:
+    return _candidate_trace.get()
+
+
+def log_install_detail(detail_logger, level, message, *args) -> None:
+    """Legacy detail may include paths, package metadata or subprocess output."""
+    if candidate_install_trace() is None:
+        detail_logger.log(level, message, *args)
+
 
 # 插件安装目标 profile：与 ``dsh web`` 前端一致。@kadaliao/dsh-bots 也需要
 # 带 sessionController 的 web profile，因此 DSH Bots 工作台在自己的独立
@@ -145,7 +170,7 @@ def ensure_build_blocks(profile_dir: Path) -> bool:
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
-        logger.warning("DSH profile pnpm-workspace.yaml 读取失败 path=%s 原因=%s", path, exc)
+        log_install_detail(logger, logging.WARNING, "DSH profile pnpm-workspace.yaml 读取失败 path=%s 原因=%s", path, exc)
         return False
     payload = dict(loaded) if isinstance(loaded, dict) else {}
     allow_builds = payload.get("allowBuilds")
@@ -172,7 +197,7 @@ def ensure_build_blocks(profile_dir: Path) -> bool:
         yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
-    logger.info(
+    log_install_detail(logger, logging.INFO,
         "DSH profile 已写入 pnpm 托管策略 path=%s dependencies=%s minimumReleaseAge=%s",
         path,
         ",".join(BLOCKED_BUILDS),
@@ -217,7 +242,7 @@ def _remove_managed_entry(path: Path) -> tuple[bool, bool]:
             path.unlink()
         return True, False
     except OSError as exc:
-        logger.warning("DSH 插件恢复清理失败 path=%s 原因=%s", path, exc)
+        log_install_detail(logger, logging.WARNING, "DSH 插件恢复清理失败 path=%s 原因=%s", path, exc)
         return False, True
 
 
@@ -230,7 +255,7 @@ def clear_plugin_install_locks(profile_dir: Path) -> CleanupOutcome:
         if not path.exists() and not path.is_symlink():
             continue
         if not _is_within(path.parent, root):
-            logger.warning(
+            log_install_detail(logger, logging.WARNING,
                 "DSH 插件安装锁位于受管 profile 外，跳过清理 path=%s profile=%s",
                 path,
                 root,
@@ -238,7 +263,7 @@ def clear_plugin_install_locks(profile_dir: Path) -> CleanupOutcome:
             failed.append(str(path))
             continue
         if path.is_dir() and not path.is_symlink():
-            logger.warning("DSH 插件安装锁路径为目录，跳过清理 path=%s", path)
+            log_install_detail(logger, logging.WARNING, "DSH 插件安装锁路径为目录，跳过清理 path=%s", path)
             failed.append(str(path))
             continue
         was_removed, remove_failed = _remove_managed_entry(path)
@@ -258,7 +283,7 @@ def remove_managed_profile_dependencies(config_dir: Path, profile_dir: Path) -> 
     """
     profile = Path(profile_dir)
     if not _is_within(profile, Path(config_dir)):
-        logger.warning(
+        log_install_detail(logger, logging.WARNING,
             "DSH 插件 profile 位于受管 DSH_HOME 外，跳过依赖清理 profile=%s config_dir=%s",
             profile_dir,
             config_dir,
@@ -458,7 +483,7 @@ def _read_plugin_list_file(path: Path, label: str) -> list[str]:
     except FileNotFoundError:
         return []
     except OSError as exc:
-        logger.warning("%s读取失败 path=%s 原因=%s", label, path, exc)
+        log_install_detail(logger, logging.WARNING, "%s读取失败 path=%s 原因=%s", label, path, exc)
         return []
     return parse_plugin_list(text)
 
@@ -513,7 +538,7 @@ def read_plugin_state(dsh_home: Path) -> dict | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        logger.warning("DSH 插件依赖状态文件损坏，将重新校验安装 path=%s", path)
+        log_install_detail(logger, logging.WARNING, "DSH 插件依赖状态文件损坏，将重新校验安装 path=%s", path)
         return None
     if not isinstance(payload, dict) or not payload.get("fingerprint"):
         return None
@@ -549,4 +574,4 @@ def ensure_marker_owner(path: Path, *, uid: int, gid: int) -> None:
     try:
         os.chown(path, uid, gid)
     except OSError as exc:
-        logger.warning("DSH 插件 marker chown 失败 path=%s uid=%s 原因=%s", path, uid, exc)
+        log_install_detail(logger, logging.WARNING, "DSH 插件 marker chown 失败 path=%s uid=%s 原因=%s", path, uid, exc)

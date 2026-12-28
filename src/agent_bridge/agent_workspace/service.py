@@ -211,7 +211,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 ),
                 scope=scope,
                 runtime_key=runtime_key,
-                redact_startup_failure=redact_startup_failure,
+                **({"redact_startup_failure": True} if redact_startup_failure else {}),
             )
             return self._public_status(self._compute_status(scope, runtime_key, group_key))
 
@@ -588,18 +588,19 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         log_path = self._log_path(scope, runtime_key)
         mark = process_tree.runtime_mark_value(scope, runtime_key)
 
-        logger.info(
-            "%s Runtime 开始启动 scope=%s runtime=%s user=%s group=%s linux_user=%s"
-            " port=%s config_dir=%s",
-            self.adapter.display_name,
-            scope,
-            runtime_key,
-            user_id,
-            group_key,
-            linux_user,
-            port,
-            config_dir,
-        )
+        if not redact_startup_failure:
+            logger.info(
+                "%s Runtime 开始启动 scope=%s runtime=%s user=%s group=%s linux_user=%s"
+                " port=%s config_dir=%s",
+                self.adapter.display_name,
+                scope,
+                runtime_key,
+                user_id,
+                group_key,
+                linux_user,
+                port,
+                config_dir,
+            )
         # adapter 若持有 launcher（如 DSH 插件首装），在构建启动计划**之前**
         # 同步为服务当前实例：既有用例通过替换 ``service.dsh._launcher`` 注入
         # fake launcher，插件安装发生在 build_launch_plan 内部。
