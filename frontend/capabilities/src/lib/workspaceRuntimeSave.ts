@@ -12,16 +12,6 @@ export interface WorkspaceRuntimeDraft {
   ai_vision_email: string
   ai_vision_space_id: string
   ai_vision_collection_mode: 'full' | 'privacy'
-  browser_enabled: boolean
-  browser_image: string
-  browser_idle_timeout_minutes: number
-  browser_max_containers: number
-  browser_memory_mb: number
-  browser_cpus: number
-  browser_internal_base_url: string
-  browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
-  browser_gpu_device: string
-  browser_gpu_method: 'auto' | 'gpus' | 'cdi'
   model_sync_enabled?: boolean
   model_sync_interval_minutes?: number
   models: WorkspaceModelConfig[]
@@ -51,16 +41,6 @@ export function buildWorkspaceRuntimeUpdate(
     clear_ai_vision_password: draft.clearAiVisionPassword,
     ai_vision_space_id: draft.ai_vision_space_id.trim(),
     ai_vision_collection_mode: draft.ai_vision_collection_mode,
-    browser_enabled: draft.browser_enabled,
-    browser_image: draft.browser_image.trim(),
-    browser_idle_timeout_minutes: draft.browser_idle_timeout_minutes,
-    browser_max_containers: draft.browser_max_containers,
-    browser_memory_mb: draft.browser_memory_mb,
-    browser_cpus: draft.browser_cpus,
-    browser_internal_base_url: draft.browser_internal_base_url.trim(),
-    browser_gpu_mode: draft.browser_gpu_mode,
-    browser_gpu_device: draft.browser_gpu_device.trim(),
-    browser_gpu_method: draft.browser_gpu_method,
     model_sync_enabled: draft.model_sync_enabled ?? false,
     model_sync_interval_minutes: draft.model_sync_interval_minutes ?? 10,
     model_sync_api_key: draft.modelSyncApiKey || null,

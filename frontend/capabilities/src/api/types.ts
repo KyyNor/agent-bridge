@@ -1479,17 +1479,6 @@ export interface DshRuntimeConfig {
   ai_vision_password_set: boolean
   ai_vision_space_id: string
   ai_vision_collection_mode: 'full' | 'privacy'
-  /** 远程浏览器容器配置（每业务用户一个 LinuxServer Chromium 容器）。 */
-  browser_enabled: boolean
-  browser_image: string
-  browser_idle_timeout_minutes: number
-  browser_max_containers: number
-  browser_memory_mb: number
-  browser_cpus: number
-  browser_internal_base_url: string
-  browser_gpu_mode: 'off' | 'auto' | 'nvidia' | 'vaapi'
-  browser_gpu_device: string
-  browser_gpu_method: 'auto' | 'gpus' | 'cdi'
   /** LiteLLM 模型目录定时同步配置与最近执行状态。 */
   model_sync_enabled: boolean
   model_sync_interval_minutes: number
@@ -1518,16 +1507,6 @@ export interface DshRuntimeConfigUpdate {
   clear_ai_vision_password?: boolean
   ai_vision_space_id?: string
   ai_vision_collection_mode?: 'full' | 'privacy'
-  browser_enabled?: boolean
-  browser_image?: string
-  browser_idle_timeout_minutes?: number
-  browser_max_containers?: number
-  browser_memory_mb?: number
-  browser_cpus?: number
-  browser_internal_base_url?: string
-  browser_gpu_mode?: 'off' | 'auto' | 'nvidia' | 'vaapi'
-  browser_gpu_device?: string
-  browser_gpu_method?: 'auto' | 'gpus' | 'cdi'
   model_sync_enabled?: boolean
   model_sync_interval_minutes?: number
   /** 留空保持不变；显式清除需同时传 clear_model_sync_api_key。 */
@@ -1594,10 +1573,6 @@ export interface WorkspaceAgentDescriptor {
   supports_shared: boolean
   /** 是否提供网页终端（dshbot 仅提供 Web 工作台）。 */
   supports_terminal?: boolean
-  /** 是否提供远程浏览器入口（依赖部署机 Docker 与浏览器镜像）。 */
-  supports_browser?: boolean
-  browser_available?: boolean
-  browser_unavailable_reason?: string
 }
 
 /** 托管的 Pi 依赖版本清单（钉死精确版本，随 Agent Bridge 发布）。 */
@@ -1645,78 +1620,10 @@ export interface DshWorkspaceAuthorization {
   workspace_url: string
 }
 
-export interface WorkspaceBrowserSession {
-  agent: WorkspaceAgent
-  scope: WorkspaceScope
-  profile_key: string | null
-  linux_user: string
-  browser_url: string
-  target_path: string
-  workspace_url: string
-  status: WorkspaceRuntimeStatusKind | 'running'
-  started_at: string | null
-  last_access_at: string | null
-  idle_minutes: number | null
-}
-
 export interface WorkspaceClientHandoff {
   handoff_path: string
   handoff_url: string
   expires_in_seconds: number
-}
-
-export type WorkspaceBrowserResolution = 'auto' | '1280x720' | '1600x900' | '1920x1080'
-
-export interface WorkspaceBrowserPreferences {
-  resolution: WorkspaceBrowserResolution
-  options: WorkspaceBrowserResolution[]
-  default_resolution: WorkspaceBrowserResolution
-  updated_at?: string
-}
-
-export interface WorkspaceBrowserPreferencesUpdate {
-  resolution: WorkspaceBrowserResolution
-}
-
-export interface WorkspaceBrowserGpuPlan {
-  mode: string
-  method: string
-  device: string
-  effective: string
-  effective_method: string
-  effective_device: string
-  hardware: boolean
-  reason: string
-}
-
-export interface WorkspaceBrowserGpuRuntime {
-  effective: string
-  effective_method: string
-  effective_device: string
-  fallback: boolean
-  reason: string
-}
-
-export interface WorkspaceBrowserGpuStatus {
-  plan: WorkspaceBrowserGpuPlan
-  runtime: WorkspaceBrowserGpuRuntime | null
-}
-
-export interface WorkspaceBrowserStatus {
-  user_id: string
-  status: string
-  agent: string | null
-  scope: string | null
-  profile_key: string | null
-  linux_user: string
-  started_at: string | null
-  last_access_at: string | null
-  idle_minutes: number | null
-  browser_url: string
-  available: boolean
-  enabled: boolean
-  unavailable_reason: string
-  gpu: WorkspaceBrowserGpuStatus
 }
 
 export interface WorkspaceRuntimeStopResult {

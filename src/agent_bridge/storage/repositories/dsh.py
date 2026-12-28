@@ -98,31 +98,6 @@ class DshConfigRepository:
             cursor = conn.execute("DELETE FROM dsh_group_configs WHERE group_key = ?", (group_key,))
             return cursor.rowcount > 0
 
-    # -- 远程浏览器分辨率偏好 --
-
-    def get_browser_resolution(self, user_id: str) -> str | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT resolution FROM browser_user_preferences WHERE user_id = ?",
-                (user_id,),
-            ).fetchone()
-        return str(row["resolution"]) if row is not None else None
-
-    def save_browser_resolution(self, user_id: str, resolution: str) -> dict[str, Any]:
-        updated_at = utc_iso()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO browser_user_preferences (user_id, resolution, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                  resolution = excluded.resolution,
-                  updated_at = excluded.updated_at
-                """,
-                (user_id, resolution, updated_at),
-            )
-        return {"user_id": user_id, "resolution": resolution, "updated_at": updated_at}
-
     # -- 全局运行配置（启动命令 / 空闲阈值 / 公共模型接入） --
 
     def get_runtime_config(self) -> dict[str, Any]:
@@ -133,10 +108,7 @@ class DshConfigRepository:
                        available_models_json, model_vision_json, context_window, max_tokens,
                        model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                        ai_vision_email, ai_vision_password, ai_vision_space_id,
-                       ai_vision_collection_mode, browser_enabled, browser_image,
-                       browser_idle_timeout_minutes, browser_max_containers,
-                       browser_memory_mb, browser_cpus, browser_internal_base_url,
-                       browser_gpu_mode, browser_gpu_device, browser_gpu_method,
+                       ai_vision_collection_mode,
                        model_sync_enabled, model_sync_interval_minutes, model_sync_api_key,
                        model_sync_last_run_at, model_sync_last_success_at,
                        model_sync_last_error, model_sync_last_summary_json,
@@ -163,16 +135,6 @@ class DshConfigRepository:
                 "ai_vision_password": "",
                 "ai_vision_space_id": "",
                 "ai_vision_collection_mode": "full",
-                "browser_enabled": 1,
-                "browser_image": "",
-                "browser_idle_timeout_minutes": 30,
-                "browser_max_containers": 10,
-                "browser_memory_mb": 2048,
-                "browser_cpus": 2,
-                "browser_internal_base_url": "",
-                "browser_gpu_mode": "auto",
-                "browser_gpu_device": "",
-                "browser_gpu_method": "auto",
                 "model_sync_enabled": 0,
                 "model_sync_interval_minutes": 10,
                 "model_sync_api_key": "",
@@ -221,16 +183,6 @@ class DshConfigRepository:
         ai_vision_password: str = "",
         ai_vision_space_id: str = "",
         ai_vision_collection_mode: str = "full",
-        browser_enabled: bool = True,
-        browser_image: str = "",
-        browser_idle_timeout_minutes: int = 30,
-        browser_max_containers: int = 10,
-        browser_memory_mb: int = 2048,
-        browser_cpus: int = 2,
-        browser_internal_base_url: str = "",
-        browser_gpu_mode: str = "auto",
-        browser_gpu_device: str = "",
-        browser_gpu_method: str = "auto",
         model_sync_enabled: bool = False,
         model_sync_interval_minutes: int = 10,
         model_sync_api_key: str = "",
@@ -244,14 +196,11 @@ class DshConfigRepository:
                   available_models_json, model_vision_json, context_window, max_tokens,
                   model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                   ai_vision_email, ai_vision_password, ai_vision_space_id,
-                  ai_vision_collection_mode, browser_enabled, browser_image,
-                  browser_idle_timeout_minutes, browser_max_containers,
-                  browser_memory_mb, browser_cpus, browser_internal_base_url,
-                  browser_gpu_mode, browser_gpu_device, browser_gpu_method,
+                  ai_vision_collection_mode,
                   model_sync_enabled, model_sync_interval_minutes, model_sync_api_key,
                   updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
@@ -270,16 +219,6 @@ class DshConfigRepository:
                   ai_vision_password = excluded.ai_vision_password,
                   ai_vision_space_id = excluded.ai_vision_space_id,
                   ai_vision_collection_mode = excluded.ai_vision_collection_mode,
-                  browser_enabled = excluded.browser_enabled,
-                  browser_image = excluded.browser_image,
-                  browser_idle_timeout_minutes = excluded.browser_idle_timeout_minutes,
-                  browser_max_containers = excluded.browser_max_containers,
-                  browser_memory_mb = excluded.browser_memory_mb,
-                  browser_cpus = excluded.browser_cpus,
-                  browser_internal_base_url = excluded.browser_internal_base_url,
-                  browser_gpu_mode = excluded.browser_gpu_mode,
-                  browser_gpu_device = excluded.browser_gpu_device,
-                  browser_gpu_method = excluded.browser_gpu_method,
                   model_sync_enabled = excluded.model_sync_enabled,
                   model_sync_interval_minutes = excluded.model_sync_interval_minutes,
                   model_sync_api_key = excluded.model_sync_api_key,
@@ -303,16 +242,6 @@ class DshConfigRepository:
                     ai_vision_password,
                     ai_vision_space_id,
                     ai_vision_collection_mode,
-                    1 if browser_enabled else 0,
-                    browser_image,
-                    browser_idle_timeout_minutes,
-                    browser_max_containers,
-                    browser_memory_mb,
-                    browser_cpus,
-                    browser_internal_base_url,
-                    browser_gpu_mode,
-                    browser_gpu_device,
-                    browser_gpu_method,
                     1 if model_sync_enabled else 0,
                     model_sync_interval_minutes,
                     model_sync_api_key,

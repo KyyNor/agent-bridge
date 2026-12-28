@@ -97,11 +97,10 @@ test('各设置模块保留原有配置项、危险确认与可见错误反馈',
   const workspace = read('src/views/settings/WorkspaceSettingsView.vue')
   assert.match(workspace, /运行与模型/)
   assert.match(workspace, /AI Vision 接入/)
-  assert.match(workspace, /远程浏览器/)
   assert.match(workspace, /组级配置/)
   assert.match(workspace, /依赖版本/)
   assert.match(workspace, /provide\(WORKSPACE_RUNTIME_KEY, ctx\)/)
-  for (const panel of ['WorkspaceRuntimePanel', 'WorkspaceAiVisionPanel', 'WorkspaceBrowserPanel', 'WorkspaceGroupConfigsPanel', 'WorkspaceVersionsPanel']) {
+  for (const panel of ['WorkspaceRuntimePanel', 'WorkspaceAiVisionPanel', 'WorkspaceGroupConfigsPanel', 'WorkspaceVersionsPanel']) {
     assert.match(workspace, new RegExp(panel))
   }
 

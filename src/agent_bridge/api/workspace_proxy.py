@@ -525,8 +525,7 @@ class AgentWorkspaceProxyMiddleware:
             agent, workspace_scope, upstream_path = escaped
         prefix = _scope_prefix(workspace_scope, agent)
 
-        # 统一 UA 守门：所有工作台前缀与逃逸请求（HTTP/WebSocket）只允许专用
-        # 隔离客户端或注入了同一 UA 的远程浏览器容器访问。
+        # 统一 UA 守门：所有工作台前缀与逃逸请求（HTTP/WebSocket）只允许专用隔离客户端访问。
         if not is_isolated_client_user_agent(_header_value(scope, "user-agent")):
             if scope["type"] == "websocket":
                 logger.warning(
@@ -995,21 +994,6 @@ class AgentWorkspaceProxyMiddleware:
         target = runtime.require_runtime_target(user_id, scope=workspace_scope)
         if target is not None:
             return target
-        browser = getattr(self.service, "browser", None)
-        is_stopping = getattr(browser, "is_stopping", None)
-        if callable(is_stopping):
-            try:
-                stopping = bool(is_stopping(user_id))
-            except Exception:
-                stopping = False
-            if stopping:
-                logger.info(
-                    "远程浏览器正在停止，跳过工作台按需启动 agent=%s user=%s scope=%s",
-                    agent,
-                    user_id,
-                    workspace_scope,
-                )
-                return None
         logger.info(
             "工作台按需启动 agent=%s user=%s scope=%s", agent, user_id, workspace_scope
         )

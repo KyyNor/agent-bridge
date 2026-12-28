@@ -414,3 +414,51 @@ def test_client_error_html_escapes_message() -> None:
     assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; ok" in body
     assert resp.headers["cache-control"] == "no-store"
     assert resp.headers["referrer-policy"] == "no-referrer"
+
+
+def test_retired_browser_routes_and_existing_data_survive_upgrade(wm_paths) -> None:
+    from agent_bridge.api.app import create_app
+    from agent_bridge.app.service import AgentBridgeService
+    from agent_bridge.core.logging import redact_ticket_query
+
+    _write_server_config(wm_paths)
+    old = AgentBridgeService.create(wm_paths, {"root"})
+    with old.store.connect() as conn:
+        conn.execute("ALTER TABLE dsh_runtime_config ADD browser_enabled INTEGER NOT NULL DEFAULT 1")
+        conn.execute("ALTER TABLE dsh_runtime_config ADD browser_remote_ssh_target TEXT DEFAULT ''")
+        conn.execute("""
+            INSERT INTO dsh_runtime_config (id, browser_enabled, browser_remote_ssh_target)
+            VALUES (1, 0, 'retired.example')
+        """)
+        conn.execute("CREATE TABLE browser_user_preferences (user_id TEXT, resolution TEXT)")
+        conn.execute("INSERT INTO browser_user_preferences VALUES ('user1', '1280x720')")
+    state = wm_paths.run_dir / "browser-runtimes"
+    state.mkdir(parents=True, exist_ok=True)
+    legacy_file = state / "user1.json"
+    legacy_file.write_text('{"runtime_kind":"remote"}', encoding="utf-8")
+
+    app = create_app(wm_paths, {"root"})
+    headers = {"X-Agent-Bridge-User": "root"}
+    with TestClient(app) as client:
+        for path in ("/agent-browser", "/agent-browser/bootstrap?ticket=retired"):
+            response = client.get(path, headers={**headers, "referer": "http://testserver/agent-workspace/"})
+            assert response.status_code == 410
+            assert "远程浏览器已下线" in response.text
+            assert response.headers["referrer-policy"] == "no-referrer"
+        assert client.post("/api/v1/agent-workspace/browser/session", headers=headers).status_code == 404
+        config_path = "/api/v1/agent-workspace/runtime-config"
+        config = client.get(config_path, headers=headers).json()
+        assert not any(key.startswith("browser_") for key in config)
+        response = client.put(config_path, headers=headers, json={
+            "idle_timeout_minutes": 111, "expected_edit_token": config["edit_token"],
+        })
+        assert response.status_code == 200, response.text
+
+    with old.store.connect() as conn:
+        row = conn.execute("SELECT browser_enabled, browser_remote_ssh_target FROM dsh_runtime_config").fetchone()
+        assert tuple(row) == (0, "retired.example")
+        assert conn.execute("SELECT resolution FROM browser_user_preferences").fetchone()[0] == "1280x720"
+    assert legacy_file.read_text(encoding="utf-8") == '{"runtime_kind":"remote"}'
+    assert redact_ticket_query("/agent-client/bootstrap?ticket=private&next=1") == (
+        "/agent-client/bootstrap?ticket=***&next=1"
+    )

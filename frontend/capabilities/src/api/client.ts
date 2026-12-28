@@ -138,11 +138,7 @@ import type {
   WorkspaceAgent,
   WorkspaceAgentDescriptor,
   WorkspaceRuntimeStopResult,
-  WorkspaceBrowserSession,
   WorkspaceClientHandoff,
-  WorkspaceBrowserPreferences,
-  WorkspaceBrowserPreferencesUpdate,
-  WorkspaceBrowserStatus,
 } from './types'
 import { reportAuthenticationRequired } from '../lib/accessFeedback'
 import { scriptResetPath } from '../lib/scriptManagement.ts'
@@ -570,28 +566,12 @@ export const api = {
       profile_key: profileKey || null,
       scope,
     }),
-  startBrowserSession: (
-    agent: WorkspaceAgent,
-    scope: DshWorkspaceScope = 'personal',
-    profileKey: string | null = null,
-  ) =>
-    post<WorkspaceBrowserSession>('/agent-workspace/browser/session', {
-      agent,
-      scope,
-      profile_key: profileKey || null,
-    }),
   createWorkspaceClientHandoff: (payload: {
     agent: WorkspaceAgent
     scope: DshWorkspaceScope
     profile_key: string | null
   }) =>
     post<WorkspaceClientHandoff>('/agent-workspace/client/handoff', payload),
-  getBrowserStatus: () =>
-    get<WorkspaceBrowserStatus>('/agent-workspace/browser/status'),
-  getBrowserPreferences: () =>
-    get<WorkspaceBrowserPreferences>('/agent-workspace/browser/preferences'),
-  saveBrowserPreferences: (updates: WorkspaceBrowserPreferencesUpdate) =>
-    put<WorkspaceBrowserPreferences>('/agent-workspace/browser/preferences', updates),
   browseTerminalDirectories: (agent: WorkspaceAgent, path?: string) =>
     get<TerminalDirectoryListing>(`/agent-workspace/terminal/${agent}/directories${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   startTerminal: (agent: WorkspaceAgent, directory: string, profileKey: string | null) =>

@@ -39,7 +39,6 @@ test('搜索索引引用合法模块，并支持中英文、字段名、多词�
   assert.ok(searchSettingsItems('Hindsight').some(item => item.module === 'memory' && item.anchor === 'memory-backend'))
   assert.ok(searchSettingsItems('mcp_timeout_seconds').some(item => item.module === 'gateway' && item.anchor === 'mcp-timeout'))
   assert.ok(searchSettingsItems('公共模型').some(item => item.module === 'models' && item.anchor === 'public-model'))
-  assert.ok(searchSettingsItems('远程 浏览器').some(item => item.module === 'workspace' && item.tab === 'browser'))
   assert.deepEqual(searchSettingsItems(''), [])
   assert.deepEqual(searchSettingsItems('不存在的配置项xyz'), [])
 })

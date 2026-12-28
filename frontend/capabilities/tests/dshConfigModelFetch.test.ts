@@ -37,16 +37,6 @@ function runtimeConfig(): DshRuntimeConfig {
     ai_vision_password_set: true,
     ai_vision_space_id: 'space-1',
     ai_vision_collection_mode: 'privacy',
-    browser_enabled: true,
-    browser_image: 'lscr.io/linuxserver/chromium:version-4e17f678',
-    browser_idle_timeout_minutes: 30,
-    browser_max_containers: 10,
-    browser_memory_mb: 2048,
-    browser_cpus: 2,
-    browser_internal_base_url: '',
-    browser_gpu_mode: 'nvidia',
-    browser_gpu_device: '0',
-    browser_gpu_method: 'cdi',
     model_sync_enabled: true,
     model_sync_interval_minutes: 15,
     model_sync_api_key_set: true,
@@ -71,9 +61,6 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
   assert.equal(form.ai_vision_email, 'admin@example.com')
   assert.equal(form.ai_vision_space_id, 'space-1')
   assert.equal(form.ai_vision_collection_mode, 'privacy')
-  assert.equal(form.browser_gpu_mode, 'nvidia')
-  assert.equal(form.browser_gpu_device, '0')
-  assert.equal(form.browser_gpu_method, 'cdi')
   assert.equal(form.model_sync_enabled, true)
   assert.equal(form.model_sync_interval_minutes, 15)
   assert.deepEqual(workspaceRuntimeFormFromConfig(), {
@@ -88,16 +75,6 @@ test('工作台运行配置表单回显已保存的 Base URL、模型目录与�
     ai_vision_email: '',
     ai_vision_space_id: '',
     ai_vision_collection_mode: 'full',
-    browser_enabled: true,
-    browser_image: '',
-    browser_idle_timeout_minutes: 30,
-    browser_max_containers: 10,
-    browser_memory_mb: 2048,
-    browser_cpus: 2,
-    browser_internal_base_url: '',
-    browser_gpu_mode: 'auto',
-    browser_gpu_device: '',
-    browser_gpu_method: 'auto',
     model_sync_enabled: false,
     model_sync_interval_minutes: 10,
     models: [],
@@ -152,17 +129,12 @@ test('配置页接入自动获取接口与共享表单/校验逻辑', () => {
     readSrc('src/views/settings/workspace/useWorkspaceRuntimeSettings.ts'),
     readSrc('src/views/settings/workspace/WorkspaceRuntimePanel.vue'),
     readSrc('src/views/settings/workspace/WorkspaceAiVisionPanel.vue'),
-    readSrc('src/views/settings/workspace/WorkspaceBrowserPanel.vue'),
   ].join('\n')
   assert.match(component, /api\.fetchDshRuntimeModels\(/)
   assert.match(component, /ai_vision_enabled/)
   assert.match(component, /ai_vision_password/)
   assert.match(component, /ai_vision_space_id/)
   assert.match(component, /ai_vision_collection_mode/)
-  assert.match(component, /browser_enabled/)
-  assert.match(component, /browser_image/)
-  assert.match(component, /browser_idle_timeout_minutes/)
-  assert.match(component, /browser_internal_base_url/)
   assert.match(component, /留空按用户自动创建\/复用空间/)
   assert.match(component, /可选覆盖/)
   assert.match(client, /saveDshRuntimeConfig/)

@@ -100,16 +100,6 @@ const statusCards = computed<StatusCard[]>(() => [
     to: settingsModuleLocation('knowledge', { anchor: 'knowledge-backends' }),
   },
   {
-    key: 'browser',
-    label: '远程浏览器',
-    value: runtimeConfig.value ? (runtimeConfig.value.browser_enabled ? '已启用' : '已关闭') : '—',
-    meta: runtimeConfig.value
-      ? `Chromium · 空闲 ${runtimeConfig.value.browser_idle_timeout_minutes} 分钟回收`
-      : '未加载',
-    icon: 'app',
-    to: settingsModuleLocation('workspace', { anchor: 'remote-browser', tab: 'browser' }),
-  },
-  {
     key: 'retention',
     label: '数据保留',
     value: syncConfig.value

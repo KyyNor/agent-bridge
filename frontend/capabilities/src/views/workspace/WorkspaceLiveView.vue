@@ -3,20 +3,15 @@ import {
   WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
   WEB_WORKSPACE_DISABLED_REASON,
   WEB_WORKSPACE_ENABLED,
-  currentRemoteBrowserUnavailableReason,
-  currentWebWorkspaceDirectUnavailableReason,
   currentWebWorkspaceUnavailableReason,
-  defaultWorkspaceMode,
+  defaultWorkspaceModeForAvailability,
   hasAvailableWorkspaceMode,
   isRunningInIsolatedClient,
-  normalizeWorkspaceMode,
   parseWorkspaceMode,
-  workspaceAgentModeAvailability,
   workspaceNoAvailableModeReason,
   workspaceScopeForMode,
   type WorkspaceMode,
-  type WorkspaceModeAvailability,
-} from '../../lib/workspaceBrowser'
+} from '../../lib/workspaceModes'
 import WorkspaceTerminal from '../../components/dsh/WorkspaceTerminal.vue'
 import TerminalDirectoryPicker from '../../components/dsh/TerminalDirectoryPicker.vue'
 import WorkspaceFiles from '../../components/dsh/WorkspaceFiles.vue'
@@ -55,27 +50,25 @@ const requestedProfile = typeof route.query.profile === 'string' ? route.query.p
 const explicitMode = parseWorkspaceMode(route.query.mode)
 const isolatedClient = isRunningInIsolatedClient()
 const agent = computed<WorkspaceAgent>(() => normalizeWorkspaceAgent(route.query.agent))
-const mode = ref<WorkspaceMode>(
-  explicitMode ?? defaultWorkspaceMode(currentRemoteBrowserUnavailableReason()),
-)
-const resolvedAvailability = ref<WorkspaceModeAvailability | null>(null)
+const mode = ref<WorkspaceMode>(explicitMode ?? 'web')
 const noAvailableMode = ref(false)
 const scope = ref(normalizeWorkspaceScope(route.query.scope))
 const personalAgent = ref<WorkspaceAgent | null>(null)
 const effectiveAgent = computed(() => scope.value === 'personal' ? personalAgent.value || agent.value : agent.value)
 const agentLabel = computed(() => workspaceAgentLabel(agent.value))
 const title = computed(() => workspaceTitle(agent.value, scope.value))
-const displayTitle = computed(() => mode.value === 'browser' ? `远程浏览器 · ${title.value}` : title.value)
-const canFallbackToTerminal = computed(() =>
-  !explicitMode
-  && mode.value === 'browser'
-  && (resolvedAvailability.value?.terminalSupported ?? workspaceAgentSupportsTerminal(agent.value)))
 const webRequiresIsolatedClient = computed(() => mode.value === 'web' && !isolatedClient)
 // scope 与 agent 决定 iframe 指向的代理前缀：个人与共享是两个独立的工作台入口；
 // 授权成功后改用后端返回的 workspace_url（权威值）。
 const iframeSrc = ref(workspaceEntryUrl(agent.value, scope.value))
 
 onMounted(async () => {
+  if (route.query.mode === 'browser') {
+    errorMessage.value = '远程浏览器已下线。请选择个人网页终端，或复制直达链接到专用隔离客户端。'
+    noAvailableMode.value = true
+    phase.value = 'error'
+    return
+  }
   if (!explicitMode) {
     await resolveDefaultMode()
     if (noAvailableMode.value) return
@@ -83,7 +76,11 @@ onMounted(async () => {
     await loadWorkspaceDescriptor()
   }
   convergeScopeForMode(mode.value)
-  if (mode.value === 'terminal') phase.value = 'choosing'
+  if (mode.value === 'terminal' && !workspaceAgentSupportsTerminal(effectiveAgent.value)) {
+    noAvailableMode.value = true
+    errorMessage.value = `${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口使用隔离客户端。`
+    phase.value = 'error'
+  } else if (mode.value === 'terminal') phase.value = 'choosing'
   else void enterWorkspace()
 })
 onUnmounted(stopKeepAlive)
@@ -102,6 +99,23 @@ function convergeScopeForMode(nextMode: WorkspaceMode) {
   }
 }
 
+async function resolveDefaultMode() {
+  const descriptor = await loadWorkspaceDescriptor()
+  const webReason = currentWebWorkspaceUnavailableReason()
+  const availability = {
+    webAvailable: !webReason,
+    terminalSupported: effectiveAgent.value !== agent.value
+      ? workspaceAgentSupportsTerminal(effectiveAgent.value)
+      : descriptor?.supports_terminal ?? workspaceAgentSupportsTerminal(agent.value),
+  }
+  mode.value = defaultWorkspaceModeForAvailability(availability, isolatedClient, scope.value)
+  if (!hasAvailableWorkspaceMode(availability, scope.value)) {
+    noAvailableMode.value = true
+    errorMessage.value = workspaceNoAvailableModeReason(effectiveAgent.value, scope.value, webReason || 'Web 工作台不可用。')
+    phase.value = 'error'
+  }
+}
+
 async function loadWorkspaceDescriptor(): Promise<WorkspaceAgentDescriptor | null> {
   try {
     const list = await api.listWorkspaceAgents()
@@ -113,37 +127,18 @@ async function loadWorkspaceDescriptor(): Promise<WorkspaceAgentDescriptor | nul
   }
 }
 
-/** 缺省 mode 时读取 `/agents` 的实际可用性，避免远程浏览器不可用时直接进入报错页。 */
-async function resolveDefaultMode() {
-  const descriptor = await loadWorkspaceDescriptor()
-  const options = {
-    browserSecurityReason: currentRemoteBrowserUnavailableReason(),
-    // 普通浏览器不能直开 Web 工作台：缺省模式解析时视为不可用，避免自动进入必然拒绝的页面。
-    webUnavailableReason: currentWebWorkspaceDirectUnavailableReason(),
-  }
-  const effectiveDescriptor = descriptor && effectiveAgent.value !== agent.value
-    ? { ...descriptor, supports_terminal: workspaceAgentSupportsTerminal(effectiveAgent.value) }
-    : descriptor
-  const availability = workspaceAgentModeAvailability(effectiveAgent.value, effectiveDescriptor, options)
-  resolvedAvailability.value = availability
-  mode.value = normalizeWorkspaceMode(route.query.mode, availability)
-  if (!hasAvailableWorkspaceMode(availability)) {
-    noAvailableMode.value = true
-    errorMessage.value = workspaceNoAvailableModeReason(effectiveAgent.value, effectiveDescriptor, options)
-    phase.value = 'error'
-  }
-}
 
 function backToWorkspace() {
   stopKeepAlive()
-  void router.push({ name: 'workspace' })
-}
-
-function switchToTerminal() {
-  mode.value = 'terminal'
-  convergeScopeForMode(mode.value)
-  errorMessage.value = ''
-  phase.value = 'choosing'
+  void router.push({
+    name: 'workspace',
+    query: {
+      agent: agent.value,
+      scope: scope.value,
+      profile: requestedProfile,
+      ...(mode.value === 'web' && route.query.mode !== 'browser' ? { mode: 'web' } : {}),
+    },
+  })
 }
 
 function chooseDirectory() {
@@ -159,13 +154,6 @@ async function enterWorkspace(directory?: string) {
   errorMessage.value = ''
   stopKeepAlive()
   try {
-    if (mode.value === 'browser') {
-      const browserReason = currentRemoteBrowserUnavailableReason()
-      if (browserReason) throw new Error(browserReason)
-      const session = await api.startBrowserSession(agent.value, scope.value, requestedProfile || null)
-      window.location.replace(session.browser_url || '/agent-browser/')
-      return
-    }
     if (mode.value === 'web' && !WEB_WORKSPACE_ENABLED) throw new Error(WEB_WORKSPACE_DISABLED_REASON)
     if (mode.value === 'web' && !isolatedClient) {
       throw new Error(`${WEB_WORKSPACE_CLIENT_REQUIRED_REASON}请返回工作台入口复制直达链接。`)
@@ -173,7 +161,7 @@ async function enterWorkspace(directory?: string) {
     const webUnavailableReason = mode.value === 'web' ? currentWebWorkspaceUnavailableReason() : null
     if (webUnavailableReason) throw new Error(`${webUnavailableReason}请返回入口选择网页终端。`)
     if (mode.value === 'terminal' && !workspaceAgentSupportsTerminal(effectiveAgent.value)) {
-      throw new Error(`${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口选择远程浏览器或可用的界面。`)
+      throw new Error(`${workspaceAgentLabel(agent.value)} 暂不支持网页终端，请返回入口使用隔离客户端。`)
     }
     if (mode.value === 'terminal' && scope.value !== 'personal') throw new Error('网页终端目前仅支持个人范围。')
     const result = mode.value === 'terminal'
@@ -230,7 +218,7 @@ function stopKeepAlive() {
   <div class="fixed inset-0 z-[60] flex flex-col bg-background">
     <div class="flex h-11 shrink-0 items-center justify-between border-b border-border bg-card px-4" data-workspace-live-header>
       <div class="flex items-center gap-3">
-        <span class="text-sm font-medium" data-workspace-live-title>{{ displayTitle }}</span>
+        <span class="text-sm font-medium" data-workspace-live-title>{{ title }}</span>
         <span v-if="activeProfile" class="rounded-full bg-primary/10 px-2 py-px text-xs text-primary" data-workspace-live-profile>
           能力平面：{{ activeProfile }}
         </span>
@@ -254,7 +242,7 @@ function stopKeepAlive() {
     <TerminalDirectoryPicker v-if="phase === 'choosing'" :agent="agent" :initial-directory="workingDirectory || undefined" @start="enterWorkspace" @cancel="enterWorkspace()" />
 
     <div v-else-if="phase === 'starting'" class="flex flex-1 flex-col items-center justify-center gap-3">
-      <LoadingState :label="mode === 'browser' ? '正在启动远程浏览器容器，首次启动可能需要约一分钟...' : `正在启动 ${title}，首次启动可能需要约一分钟...`" />
+      <LoadingState :label="`正在启动 ${title}，首次启动可能需要约一分钟...`" />
     </div>
 
     <div v-else-if="phase === 'active' && mode === 'terminal'" :key="iframeKey" class="flex min-h-0 flex-1 overflow-hidden">
@@ -275,8 +263,7 @@ function stopKeepAlive() {
         <div class="flex gap-2">
           <Button v-if="noAvailableMode || webRequiresIsolatedClient" variant="outline" size="sm" @click="backToWorkspace()">返回工作台入口</Button>
           <template v-else>
-            <Button v-if="canFallbackToTerminal" variant="outline" size="sm" @click="switchToTerminal()">改用网页终端</Button>
-            <Button v-else-if="mode === 'terminal'" variant="outline" size="sm" @click="chooseDirectory()">重新选择目录</Button>
+            <Button v-if="mode === 'terminal'" variant="outline" size="sm" @click="chooseDirectory()">重新选择目录</Button>
             <Button size="sm" @click="enterWorkspace()">重试</Button>
           </template>
         </div>

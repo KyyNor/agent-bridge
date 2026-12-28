@@ -489,18 +489,6 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "ai_vision_password": "TEXT NOT NULL DEFAULT ''",
             "ai_vision_space_id": "TEXT NOT NULL DEFAULT ''",
             "ai_vision_collection_mode": "TEXT NOT NULL DEFAULT 'full'",
-            # 远程浏览器容器配置（镜像、空闲回收、并发上限与资源限制）。
-            "browser_enabled": "INTEGER NOT NULL DEFAULT 1",
-            "browser_image": "TEXT NOT NULL DEFAULT ''",
-            "browser_idle_timeout_minutes": "INTEGER NOT NULL DEFAULT 30",
-            "browser_max_containers": "INTEGER NOT NULL DEFAULT 10",
-            "browser_memory_mb": "INTEGER NOT NULL DEFAULT 2048",
-            "browser_cpus": "REAL NOT NULL DEFAULT 2.0",
-            "browser_internal_base_url": "TEXT NOT NULL DEFAULT ''",
-            # 远程浏览器 GPU 硬件编码：模式（off/auto/nvidia/vaapi）、设备选择器与 NVIDIA 透传方式。
-            "browser_gpu_mode": "TEXT NOT NULL DEFAULT 'auto'",
-            "browser_gpu_device": "TEXT NOT NULL DEFAULT ''",
-            "browser_gpu_method": "TEXT NOT NULL DEFAULT 'auto'",
             # LiteLLM 模型目录定时同步配置与最近执行状态。
             "model_sync_enabled": "INTEGER NOT NULL DEFAULT 0",
             "model_sync_interval_minutes": "INTEGER NOT NULL DEFAULT 10",

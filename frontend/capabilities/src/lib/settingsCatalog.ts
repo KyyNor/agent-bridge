@@ -72,7 +72,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     group: '模型与运行',
     routeName: 'settings-workspace',
     description: 'DSH / DSH Bots / Pi Agent / Orca 运行配置',
-    tags: ['启动命令', '模型接入', 'AI Vision', '远程浏览器', '组级配置'],
+    tags: ['启动命令', '模型接入', 'AI Vision', '组级配置'],
     icon: 'app',
   },
   {
@@ -165,7 +165,6 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { module: 'workspace', title: 'Agent 工作台模型接入', subtitle: '可用模型 / Base URL / 全局默认模型', keywords: '可用模型 模型列表 context_window max_tokens 图片 vision default_model 默认模型 base url 从端点获取 拉取模型', anchor: 'workspace-models', tab: 'runtime' },
   { module: 'workspace', title: '空闲回收阈值', subtitle: 'Agent 工作台 Runtime', keywords: 'idle_timeout_minutes idle timeout 空闲回收 720 分钟', anchor: 'workspace-idle', tab: 'runtime' },
   { module: 'workspace', title: 'AI Vision 接入', subtitle: 'aiv / 平台 URL / 采集模式', keywords: 'ai vision ai_vision aiv 可观测 平台 url email password 密码 空间 space id 采集模式 full privacy', anchor: 'ai-vision', tab: 'ai-vision' },
-  { module: 'workspace', title: '远程浏览器', subtitle: 'Chromium / Selkies / 资源限制', keywords: 'browser chromium selkies docker 镜像 容器 内存 cpu 并发 远程浏览器 browser_enabled browser_image', anchor: 'remote-browser', tab: 'browser' },
   { module: 'workspace', title: '组级配置', subtitle: 'Linux 用户 / 默认模型 / API Key', keywords: 'group linux_user 默认模型 api key 小组 组级配置 group-configs', anchor: 'group-configs', tab: 'groups' },
   { module: 'workspace', title: 'Pi 依赖版本', subtitle: '只读托管清单', keywords: 'pi versions @agegr/pi-web node 依赖版本 pi-versions', anchor: 'pi-versions', tab: 'versions' },
 

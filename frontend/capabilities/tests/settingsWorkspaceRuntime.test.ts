@@ -20,12 +20,6 @@ import {
   workflowRunCountText,
 } from '../src/lib/schedulerStatus.ts'
 import type { AgentRuntimeConfig, SchedulerStatus } from '../src/api/types.ts'
-import {
-  browserCpusError,
-  browserMemoryError,
-  browserMemoryGb,
-  browserMemoryMbFromGb,
-} from '../src/lib/workspaceBrowserResources.ts'
 
 const model: WorkspaceModelConfig = {
   id: 'deepseek-v4',
@@ -47,16 +41,6 @@ function draft(overrides: Partial<WorkspaceRuntimeDraft> = {}): WorkspaceRuntime
     ai_vision_email: 'ops@example.com ',
     ai_vision_space_id: ' space-1 ',
     ai_vision_collection_mode: 'privacy',
-    browser_enabled: true,
-    browser_image: ' lscr.io/linuxserver/chromium:tag ',
-    browser_idle_timeout_minutes: 30,
-    browser_max_containers: 10,
-    browser_memory_mb: 2048,
-    browser_cpus: 2,
-    browser_internal_base_url: ' http://host.docker.internal:8765 ',
-    browser_gpu_mode: 'nvidia',
-    browser_gpu_device: ' 0,1 ',
-    browser_gpu_method: 'cdi',
     model_sync_enabled: true,
     model_sync_interval_minutes: 15,
     models: [model, { id: '', context_window: 0, max_tokens: 0, supports_vision: false }],
@@ -73,11 +57,6 @@ test('工作台运行配置保存载荷保留全部字段、裁剪文本并过�
   assert.equal(payload.expected_edit_token, 'edit-token-1')
   assert.equal(payload.base_url, 'http://model.example/v1')
   assert.equal(payload.ai_vision_url, 'https://vision.example')
-  assert.equal(payload.browser_image, 'lscr.io/linuxserver/chromium:tag')
-  assert.equal(payload.browser_internal_base_url, 'http://host.docker.internal:8765')
-  assert.equal(payload.browser_gpu_mode, 'nvidia')
-  assert.equal(payload.browser_gpu_device, '0,1')
-  assert.equal(payload.browser_gpu_method, 'cdi')
   assert.equal(payload.ai_vision_password, null)
   assert.equal(payload.clear_ai_vision_password, false)
   assert.equal(payload.model_sync_enabled, true)
@@ -93,10 +72,6 @@ test('工作台运行配置脏检查包含本次密码与清除开关、忽略�
   assert.equal(workspaceRuntimeDirtyKey(draft({ aiVisionPassword: 'secret' })), JSON.stringify(buildWorkspaceRuntimeUpdate(draft({ aiVisionPassword: 'secret' }), null)))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ aiVisionPassword: 'secret' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ clearAiVisionPassword: true })))
-  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_memory_mb: 4096 })))
-  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_mode: 'off' })))
-  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_device: '0' })))
-  assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ browser_gpu_method: 'gpus' })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ model_sync_enabled: false })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ model_sync_interval_minutes: 30 })))
   assert.notEqual(workspaceRuntimeDirtyKey(draft()), workspaceRuntimeDirtyKey(draft({ modelSyncApiKey: 'sync-secret' })))
@@ -157,23 +132,4 @@ test('调度状态展示 helper 保持运行状态与进度文案', () => {
   } as unknown as SchedulerStatus
   assert.equal(runningWorkflowText(status), 'demo ×2')
   assert.equal(workflowRunCountText(status), 'demo 3/5')
-})
-
-
-test('远程浏览器管理员资源：内存按 GB 小数展示换算，CPU 只允许整数', () => {
-  assert.equal(browserMemoryGb(1536), 1.5)
-  assert.equal(browserMemoryGb(2048), 2)
-  assert.equal(browserMemoryGb(4608), 4.5)
-  assert.equal(browserMemoryMbFromGb(1.5), 1536)
-  assert.equal(browserMemoryMbFromGb(4.5), 4608)
-  assert.equal(browserMemoryError(1536), '')
-  assert.equal(browserMemoryError(256), '')
-  assert.equal(browserMemoryError(65536), '')
-  assert.match(browserMemoryError(128), /0\.25–64 GB/)
-  assert.match(browserMemoryError(70000), /0\.25–64 GB/)
-  assert.equal(browserCpusError(2), '')
-  assert.equal(browserCpusError(64), '')
-  assert.match(browserCpusError(1.5), /整数/)
-  assert.match(browserCpusError(0), /1–64/)
-  assert.match(browserCpusError(65), /1–64/)
 })

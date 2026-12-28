@@ -623,16 +623,6 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
   ai_vision_password TEXT NOT NULL DEFAULT '',
   ai_vision_space_id TEXT NOT NULL DEFAULT '',
   ai_vision_collection_mode TEXT NOT NULL DEFAULT 'full',
-  browser_enabled INTEGER NOT NULL DEFAULT 1,
-  browser_image TEXT NOT NULL DEFAULT '',
-  browser_idle_timeout_minutes INTEGER NOT NULL DEFAULT 30,
-  browser_max_containers INTEGER NOT NULL DEFAULT 10,
-  browser_memory_mb INTEGER NOT NULL DEFAULT 2048,
-  browser_cpus REAL NOT NULL DEFAULT 2.0,
-  browser_internal_base_url TEXT NOT NULL DEFAULT '',
-  browser_gpu_mode TEXT NOT NULL DEFAULT 'auto',
-  browser_gpu_device TEXT NOT NULL DEFAULT '',
-  browser_gpu_method TEXT NOT NULL DEFAULT 'auto',
   model_sync_enabled INTEGER NOT NULL DEFAULT 0,
   model_sync_interval_minutes INTEGER NOT NULL DEFAULT 10,
   model_sync_api_key TEXT NOT NULL DEFAULT '',
@@ -640,11 +630,6 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
   model_sync_last_success_at TEXT NOT NULL DEFAULT '',
   model_sync_last_error TEXT NOT NULL DEFAULT '',
   model_sync_last_summary_json TEXT NOT NULL DEFAULT '{}',
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS browser_user_preferences (
-  user_id TEXT PRIMARY KEY,
-  resolution TEXT NOT NULL DEFAULT '1600x900',
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS model_evaluation_runs (

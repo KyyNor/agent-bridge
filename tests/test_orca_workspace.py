@@ -656,12 +656,8 @@ def test_orca_proxy_root_returns_browser_bootstrap(path: str, prefix: str) -> No
 
 
 def test_workspace_port_pools_do_not_overlap() -> None:
-    """Orca 端口段 49000-49049 必须与远程浏览器及其他工作台端口段互斥。"""
+    """各 Web 工作台和网页终端的端口段必须互斥。"""
     from agent_bridge.agent_workspace.adapters import ADAPTERS
-    from agent_bridge.agent_workspace.browser_service import (
-        BROWSER_PORT_BASE,
-        BROWSER_PORT_POOL_SIZE,
-    )
     from agent_bridge.agent_workspace.terminal_adapter import TERMINAL_ADAPTERS
 
     pools: dict[str, tuple[int, int]] = {}
@@ -669,13 +665,8 @@ def test_workspace_port_pools_do_not_overlap() -> None:
     for slug, adapter_cls in adapters.items():
         start = int(adapter_cls.port_base)
         pools[slug] = (start, start + int(adapter_cls.port_pool_size) - 1)
-    pools["browser"] = (
-        BROWSER_PORT_BASE,
-        BROWSER_PORT_BASE + BROWSER_PORT_POOL_SIZE - 1,
-    )
     assert ORCA_PORT_BASE == 49000
     assert pools["orca"] == (49000, 49049)
-    assert pools["browser"] == (48900, 48949)
     ordered = sorted(pools.items(), key=lambda item: item[1][0])
     for (name_a, (_, end_a)), (name_b, (start_b, _)) in zip(ordered, ordered[1:]):
         assert end_a < start_b, f"端口段重叠：{name_a} 与 {name_b}"

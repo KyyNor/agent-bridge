@@ -17,7 +17,6 @@ from fastapi.staticfiles import StaticFiles
 
 from agent_bridge.api.dashboard_proxy import DashboardProxyMiddleware, MemoryDashboardProxyMiddleware
 from agent_bridge.api.shutdown import ShutdownStep, run_shutdown_steps
-from agent_bridge.api.workspace_browser_proxy import AgentBrowserProxyMiddleware
 from agent_bridge.api.workspace_proxy import AgentWorkspaceProxyMiddleware
 from agent_bridge.access_control.identity import RequestIdentityResolver
 from agent_bridge.access_control.admin_access import AdminAccessService
@@ -113,7 +112,6 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
         # data_retention_scheduler 已在首次升级迁移完成后启动（见上）。
         for _slug, _runtime in service.workspace_runtimes.items():
             _runtime.start()
-        service.browser.start()
         asyncio.create_task(service.business_ledgers.load_all_async())
         logger.info(
             "调度器已启动 codegraph/understand/plugin_update/doc_sync/workflow/工作台"
@@ -141,7 +139,6 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
                 ShutdownStep(f"workspace_{slug}", _stop_workspace_runtime(runtime))
                 for slug, runtime in service.workspace_runtimes.items()
             ),
-            ShutdownStep("workspace_browser", _stop_workspace_runtime(service.browser)),
             ShutdownStep("codegraph_scheduler", service.codegraph_scheduler.stop),
             ShutdownStep("understand_scheduler", service.understand_scheduler.stop),
             ShutdownStep("plugin_update_scheduler", service.plugin_update_scheduler.stop),
@@ -183,11 +180,6 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     )
     app.add_middleware(
         AgentWorkspaceProxyMiddleware,
-        service=service,
-        identity_resolver=identity_resolver,
-    )
-    app.add_middleware(
-        AgentBrowserProxyMiddleware,
         service=service,
         identity_resolver=identity_resolver,
     )
@@ -327,7 +319,6 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
             service.plugin_update_scheduler._admins = reloaded
             service.dsh.admins = reloaded
             service.dsh_configs.admins = reloaded
-            service.browser.admins = reloaded
             return await call_next(request)
 
     def save_upload(file: UploadFile, *, max_bytes: int | None = None) -> Path:
@@ -455,11 +446,21 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     from agent_bridge.capability_hub.gateway.metamcp import setup_mcp_route
     from agent_bridge.api.routes.workspace_terminal import create_terminal_routes
     app.include_router(create_terminal_routes(service, identity_resolver), prefix="/api/v1")
-    from agent_bridge.api.routes.workspace_browser import create_browser_routes
-    app.include_router(create_browser_routes(service, identity_resolver))
     from agent_bridge.api.routes.workspace_client import create_client_routes
     app.include_router(create_client_routes(service, identity_resolver))
     setup_mcp_route(app, service, identity_resolver)
+
+    @app.get("/agent-browser", include_in_schema=False)
+    @app.get("/agent-browser/{retired_path:path}", include_in_schema=False)
+    def retired_browser_link() -> HTMLResponse:
+        return HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+            '<title>远程浏览器已下线</title><h1>远程浏览器已下线</h1>'
+            '<p>请使用专用隔离客户端打开 Web 工作台，或进入支持的个人网页终端。</p>'
+            '<p><a href="/agent-bridge/workspace">返回 Agent 工作台</a></p></html>',
+            status_code=410,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
 
     @app.get("/agent-bridge/{route_path:path}", response_class=HTMLResponse)
     def capability_admin_history_route(route_path: str) -> HTMLResponse:

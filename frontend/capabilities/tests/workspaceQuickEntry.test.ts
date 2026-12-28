@@ -8,8 +8,6 @@ import {
   writePreferredSelection,
 } from '../src/lib/dshWorkspacePreference.ts'
 import {
-  defaultWorkspaceMode,
-  defaultWorkspaceModeForAgent,
   openLastWorkspace,
   openWorkspaceLive,
   workspaceLiveQuery,
@@ -223,97 +221,6 @@ test('同一标签页写入记忆会通知订阅者，取消订阅后不再通�
   }
 })
 
-test('默认界面优先远程浏览器，远程浏览器不可用时回退网页终端', () => {
-  assert.equal(defaultWorkspaceMode(null), 'browser')
-  assert.equal(defaultWorkspaceMode('远程浏览器不可用'), 'terminal')
-  // 无 window（Node/SSR）时默认远程浏览器。
-  assert.equal(defaultWorkspaceMode(), 'browser')
-})
-
-test('默认界面不再按安全上下文回退：HTTP 非本机地址仍默认远程浏览器', () => {
-  const secure = installWindowStub()
-  try {
-    assert.equal(defaultWorkspaceMode(), 'browser')
-  } finally {
-    secure.restore()
-  }
-  const insecure = installWindowStub({}, {
-    isSecureContext: false,
-    protocol: 'http:',
-    hostname: '10.0.0.222',
-  })
-  try {
-    assert.equal(defaultWorkspaceMode(), 'browser')
-  } finally {
-    insecure.restore()
-  }
-})
-
-test('快捷入口默认远程浏览器，远程浏览器不可用时按 Agent 能力回退', () => {
-  const descriptor = (agent: 'dsh' | 'pi' | 'dshbot' | 'orca', overrides: Record<string, unknown> = {}) => ({
-    agent,
-    display_name: agent,
-    workspace_url: '/',
-    shared_workspace_url: '/',
-    supports_shared: true,
-    supports_terminal: agent === 'dsh' || agent === 'pi',
-    supports_browser: true,
-    browser_available: true,
-    browser_unavailable_reason: '',
-    ...overrides,
-  })
-  for (const agent of ['dsh', 'pi', 'dshbot', 'orca'] as const) {
-    assert.equal(defaultWorkspaceModeForAgent(agent, descriptor(agent)), 'browser', agent)
-  }
-  // 后端报告远程浏览器不可用：DSH/Pi 回退网页终端；Orca/DSH Bots 在 Web 卡片可用时回落到 Web（展示复制直达链接），Web 禁用时返回终态兜底。
-  for (const agent of ['dsh', 'pi'] as const) {
-    assert.equal(
-      defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false })),
-      'terminal',
-      agent,
-    )
-  }
-  for (const agent of ['dshbot', 'orca'] as const) {
-    assert.equal(
-      defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false })),
-      'web',
-      agent,
-    )
-    assert.equal(
-      defaultWorkspaceModeForAgent(agent, descriptor(agent, { browser_available: false }), {
-        webUnavailableReason: 'Web 工作台已临时禁用',
-      }),
-      'terminal',
-      agent,
-    )
-  }
-  // 显式不可用原因与后端不可用一致：DSH/Pi 回退终端；不支持终端的 Agent 在 Web 可用时回落到 Web。
-  assert.equal(
-    defaultWorkspaceModeForAgent('dsh', descriptor('dsh'), { browserSecurityReason: '远程浏览器不可用' }),
-    'terminal',
-  )
-  assert.equal(
-    defaultWorkspaceModeForAgent('pi', descriptor('pi'), { browserSecurityReason: '远程浏览器不可用' }),
-    'terminal',
-  )
-  assert.equal(
-    defaultWorkspaceModeForAgent('dshbot', descriptor('dshbot'), { browserSecurityReason: '远程浏览器不可用' }),
-    'web',
-  )
-  // 目录缺失或 supports_browser=false 时保守不选远程浏览器。
-  assert.equal(defaultWorkspaceModeForAgent('dsh', null), 'terminal')
-  assert.equal(defaultWorkspaceModeForAgent('pi', undefined), 'terminal')
-  assert.equal(
-    defaultWorkspaceModeForAgent('dsh', descriptor('dsh', { supports_browser: false })),
-    'terminal',
-  )
-  // 无远程浏览器且不支持终端时，Web 卡片可用则落到 Web（复制直达链接）。
-  assert.equal(
-    defaultWorkspaceModeForAgent('orca', descriptor('orca', { browser_available: false }), { webUnavailableReason: null }),
-    'web',
-  )
-})
-
 test('快捷入口未显式指定 mode 时交给 live 页按实际可用性决定默认界面', () => {
   const stub = installWindowStub()
   try {
@@ -324,23 +231,6 @@ test('快捷入口未显式指定 mode 时交给 live 页按实际可用性决�
     assert.equal(calls[0].query.agent, 'pi')
     assert.equal(calls[0].query.mode, undefined)
     assert.equal(calls[0].query.scope, 'shared')
-  } finally {
-    stub.restore()
-  }
-})
-
-test('快捷入口显式指定 mode 时仍写入查询串，不再仅按安全上下文推断默认模式', () => {
-  const stub = installWindowStub({}, {
-    isSecureContext: false,
-    protocol: 'http:',
-    hostname: '10.0.0.222',
-  })
-  try {
-    writePreferredSelection({ agent: 'dsh', scope: 'personal', profileKey: '' })
-    const { router, calls } = installRouterStub()
-    const { open } = recordOpener()
-    assert.equal(openLastWorkspace(router, { mode: 'browser', open }), true)
-    assert.equal(calls[0].query.mode, 'browser')
   } finally {
     stub.restore()
   }
@@ -368,11 +258,11 @@ test('已确定终端模式时查询串把 scope 收敛为 personal，其他模�
     agent: 'dsh',
     scope: 'shared',
     profileKey: '',
-    mode: 'browser',
+    mode: 'web',
   }), {
     agent: 'dsh',
     scope: 'shared',
-    mode: 'browser',
+    mode: 'web',
   })
   // 未确定 mode 时保留记忆的 shared，由 /workspace/live 按可用性决定是否回退并收敛。
   assert.deepEqual(workspaceLiveQuery({

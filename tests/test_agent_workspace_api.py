@@ -390,7 +390,7 @@ def test_web_workspace_mode_requires_isolated_client_ua(client, monkeypatch) -> 
         response = getattr(client, method)(path, **kwargs)
         assert response.status_code == 400, response.text
         assert "专用隔离客户端" in response.text
-        assert "远程浏览器" in response.text and "网页终端" in response.text
+        assert "网页终端" in response.text
     assert calls == [], "UA 守门必须在查询/启动 runtime 之前结束"
 
     # 携带合法隔离客户端 UA 放行。
