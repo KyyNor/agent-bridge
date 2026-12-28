@@ -181,7 +181,10 @@ async function main() {
         productName: 'AgentBridgeClient',
         electronVersion,
         directories: { output: outputDir },
-        win: { signAndEditExecutable: false },
+        win: {
+          icon: path.join(sourceSrcDir, 'assets', 'icon-light.png'),
+          signAndEditExecutable: false,
+        },
         // electron-builder 26.18 omits UNPACK_DIR_NAME for true, so each launch uses $PLUGINSDIR.
         portable: { artifactName: ARTIFACT_NAME, unpackDirName: true },
       },
