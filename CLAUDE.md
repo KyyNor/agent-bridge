@@ -823,8 +823,7 @@ DSH 专属语义（`dsh/`）：
   add <spec>` 装完（不携带组级 API Key；运行中的 DSH 不热加载 profile 变更，
   后装会出现首访无插件竞态）；成功条目记入 `<DSH_HOME>/agent-bridge-plugins.txt`
   （0600）；依赖指纹 `<DSH_HOME>/.agent-bridge-plugin-state.json`（受管清单
-  规范化 + 格式版本的 SHA-256）在**全部**所需插件成功安装后才写入，命中即跳过
-  全部插件命令（状态损坏视为需重新校验；失败不写成功指纹）。指纹按 DSH_HOME
+  规范化 + 格式版本的 SHA-256）。指纹按 DSH_HOME
   隔离，个人与共享互不影响。失败/超出总预算
   （`PLUGIN_INSTALL_TOTAL_BUDGET_SECONDS`，安装持有服务锁必须封顶）的条目不
   阻塞启动、下次启动自动重试，从名单移除条目不卸载已装插件。安装前经
@@ -842,9 +841,9 @@ DSH 专属语义（`dsh/`）：
   profile 路径且属目标 Linux 用户的限定终止残留 pnpm 进程；`dsh plugin add`
   报 `ERR_PNPM_EEXIST` 等可恢复冲突时只在受管 profile 内清理并重试一次（重置
   marker 后重装完整名单，不动 `package.json` 等用户配置），其他失败保持
-  「下次启动自动重试」。写入成功指纹前必须校验精确版本插件确实存在且版本
-  一致；指纹命中路径同样轻量校验 marker 与实际版本，缺失/不一致时不写成功
-  状态、重置 marker 并清理受管 profile 后重装（手动清理后下次启动会重装）。
+  「下次启动自动重试」。安装成功且核验全部所需插件的实际版本后才写入指纹。
+  指纹完好且实际版本均匹配时跳过安装命令。状态损坏时重新校验；插件缺失或
+  版本不一致时重置指纹并清理受管 profile 后重装，安装失败不写成功指纹。
   TUI 启动失败会带出旧插件版本不兼容/EEXIST 的明确提示及手工清理
   `node_modules`、`pnpm-lock.yaml`、`.plugin-manager/run.json` 的步骤；
   Web/DSH Bots 失败仍只记 warning 不阻塞启动。
