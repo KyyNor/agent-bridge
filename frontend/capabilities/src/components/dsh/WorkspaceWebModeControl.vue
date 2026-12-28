@@ -27,10 +27,10 @@ const emit = defineEmits<{ select: [] }>()
     >{{ label }}</button>
     <a
       :href="downloadHref"
-      download="AgentBridgeClient-win32-x64.zip"
+      download="AgentBridgeClient-win32-x64.exe"
       class="inline-flex w-8 items-center justify-center border-l border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-      aria-label="下载 智能中枢 Agent 客户端（Windows x64 绿色版 ZIP）"
-      title="下载 Windows x64 绿色版 ZIP，完整解压后运行"
+      aria-label="下载 智能中枢 Agent 客户端（Windows x64 便携 EXE）"
+      title="下载 Windows x64 便携 EXE"
     >
       <Download :size="14" aria-hidden="true" />
     </a>

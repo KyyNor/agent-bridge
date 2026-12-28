@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -36,19 +35,18 @@ def test_isolated_client_download_requires_login_and_serves_installed_file(clien
     headers = {"X-Agent-Bridge-User": "user1"}
     assert client.get(url, headers=headers).status_code == 404
 
-    archive = wm_paths.root / "downloads" / "AgentBridgeClient-win32-x64.zip"
-    archive.parent.mkdir()
-    (archive.parent / "AgentBridgeClient.exe").write_bytes(b"MZ")
+    artifact = wm_paths.root / "downloads" / "AgentBridgeClient-win32-x64.exe"
+    artifact.parent.mkdir()
+    artifact.with_suffix(".zip").write_bytes(b"legacy archive")
     assert client.get(url, headers=headers).status_code == 404
-    with ZipFile(archive, "w") as portable:
-        portable.writestr("AgentBridgeClient-win32-x64/config.json", "{}")
+    artifact.write_bytes(b"MZ portable executable")
 
     assert client.get(url).status_code == 401
     response = client.get(url, headers=headers)
     assert response.status_code == 200
-    assert response.headers["content-type"] == "application/zip"
-    assert response.headers["content-disposition"] == 'attachment; filename="AgentBridgeClient-win32-x64.zip"'
-    assert response.content == archive.read_bytes()
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["content-disposition"] == f'attachment; filename="{artifact.name}"'
+    assert response.content == artifact.read_bytes()
 
 
 def test_agents_catalog_lists_all(client) -> None:

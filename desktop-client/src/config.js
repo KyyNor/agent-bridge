@@ -236,15 +236,10 @@ function validateServerUrl(raw) {
   return { origin: expectedOrigin, host, port, proxyBypassRule };
 }
 
-function resolveConfigPath(options = {}) {
-  const isPackaged = options.isPackaged === true;
-  const moduleDir = options.moduleDir || __dirname;
-  const execPath = options.execPath || process.execPath;
-  // 生产/开发均只读固定路径，不接受任何环境变量覆盖，避免任意本地文件注入。
-  if (isPackaged) {
-    return path.join(path.dirname(execPath), CONFIG_FILENAME);
-  }
-  return path.join(moduleDir, '..', CONFIG_FILENAME);
+function loadClientConfig({ isPackaged, appDir, userDataDir }) {
+  const bundledPath = path.join(appDir, CONFIG_FILENAME);
+  if (!isPackaged) return loadConfig(bundledPath);
+  return loadConfig(path.join(userDataDir, CONFIG_FILENAME), bundledPath);
 }
 
 function loadConfigFromText(text, configPath) {
@@ -293,16 +288,21 @@ function loadConfigFromText(text, configPath) {
   }
 }
 
-function loadConfig(configPath) {
+function loadConfig(configPath, fallbackPath) {
   let text;
   try {
     text = fs.readFileSync(configPath, 'utf8');
   } catch (exc) {
     if (exc && exc.code === 'ENOENT') {
+      if (fallbackPath) {
+        const bundled = loadConfig(fallbackPath);
+        // 配置指引显示持久路径，用户创建覆盖文件后重启即可生效。
+        return { ...bundled, configPath };
+      }
       return {
         ok: false,
         configPath,
-        error: '未找到配置文件，请在同目录创建 config.json。',
+        error: '未找到配置文件，请按下方路径创建 config.json。',
         example: CONFIG_EXAMPLE,
       };
     }
@@ -328,7 +328,7 @@ module.exports = {
   unwrapHostname,
   formatHostForUrl,
   validateServerUrl,
-  resolveConfigPath,
+  loadClientConfig,
   loadConfigFromText,
   loadConfig,
 };

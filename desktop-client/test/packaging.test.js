@@ -7,14 +7,11 @@ const path = require('node:path');
 const test = require('node:test');
 
 const {
-  PLACEHOLDER_SERVER_URL,
-  PORTABLE_README,
-  formatConfigJson,
   parseServerToml,
   serverUrlFromToml,
   writePortableConfig,
-  writePortableReadme,
-} = require('../src/packaging');
+} = require('../scripts/packaging.cjs');
+const { DEFAULT_PLACEHOLDER_URL } = require('../src/config');
 const { buildSwitches, verifyRuntimeSwitches, VERIFIED_BOOLEAN_SWITCHES, VERIFIED_STRING_SWITCHES } = require('../src/switches');
 
 test('parseServerToml 只读取顶层 host/port/mode，忽略分节与注释', () => {
@@ -45,12 +42,12 @@ test('serverUrlFromToml：具体 IP 自动填入，https/通配/域名回落占�
   assert.equal(concrete.placeholder, false);
 
   const httpsMode = serverUrlFromToml('host = "192.168.0.118"\nport = 18765\nmode = "https"\n');
-  assert.equal(httpsMode.serverUrl, PLACEHOLDER_SERVER_URL);
+  assert.equal(httpsMode.serverUrl, DEFAULT_PLACEHOLDER_URL);
   assert.equal(httpsMode.placeholder, true);
   assert.match(httpsMode.reason, /https/i);
 
   const httpsUpper = serverUrlFromToml('host = "192.168.0.118"\nport = 18765\nmode = "HTTPS"\n');
-  assert.equal(httpsUpper.serverUrl, PLACEHOLDER_SERVER_URL);
+  assert.equal(httpsUpper.serverUrl, DEFAULT_PLACEHOLDER_URL);
   assert.equal(httpsUpper.placeholder, true);
   assert.match(httpsUpper.reason, /https/i);
 
@@ -59,7 +56,7 @@ test('serverUrlFromToml：具体 IP 自动填入，https/通配/域名回落占�
   assert.equal(v6.placeholder, false);
 
   const wildcard = serverUrlFromToml('host = "0.0.0.0"\nport = 18765\n');
-  assert.equal(wildcard.serverUrl, PLACEHOLDER_SERVER_URL);
+  assert.equal(wildcard.serverUrl, DEFAULT_PLACEHOLDER_URL);
   assert.equal(wildcard.placeholder, true);
   assert.match(wildcard.reason, /通配/);
 
@@ -67,7 +64,7 @@ test('serverUrlFromToml：具体 IP 自动填入，https/通配/域名回落占�
   assert.equal(wildcardV6.placeholder, true);
 
   const localhost = serverUrlFromToml('host = "localhost"\nport = 18765\n');
-  assert.equal(localhost.serverUrl, PLACEHOLDER_SERVER_URL);
+  assert.equal(localhost.serverUrl, DEFAULT_PLACEHOLDER_URL);
   assert.equal(localhost.placeholder, true);
   assert.match(localhost.reason, /不是具体 IP/);
 
@@ -79,28 +76,13 @@ test('serverUrlFromToml：具体 IP 自动填入，https/通配/域名回落占�
   assert.equal(defaults.serverUrl, 'http://127.0.0.1:8765');
 });
 
-test('config.json 与 使用说明.txt 生成逻辑', () => {
+test('包内 config.json 只包含服务端地址', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-pack-'));
-  try {
-    const config = writePortableConfig(tmp, 'http://192.168.0.118:18765');
-    assert.equal(config.path, path.join(tmp, 'config.json'));
-    assert.deepEqual(JSON.parse(fs.readFileSync(config.path, 'utf8')), {
-      serverUrl: 'http://192.168.0.118:18765',
-    });
-    assert.equal(
-      formatConfigJson('http://127.0.0.1:8765'),
-      '{\n  "serverUrl": "http://127.0.0.1:8765"\n}\n',
-    );
-    const readme = writePortableReadme(tmp);
-    const content = fs.readFileSync(readme.path, 'utf8');
-    assert.ok(content.startsWith('\uFEFF'));
-    assert.ok(content.includes('config.json'));
-    assert.ok(content.includes('AgentBridgeClient.exe'));
-    assert.ok(PORTABLE_README.includes('Ctrl+Alt+V'));
-    assert.ok(PORTABLE_README.includes('Ctrl+Shift+L'));
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  writePortableConfig(tmp, 'http://192.168.0.118:18765');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp, 'config.json'), 'utf8')), {
+    serverUrl: 'http://192.168.0.118:18765',
+  });
 });
 
 test('L1 switches 仅保留 Windows Electron 45.8.2 二进制可验证的开关，并可在运行时校验', () => {

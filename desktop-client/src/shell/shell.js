@@ -366,7 +366,14 @@
   });
 
   configCopyPath.addEventListener('click', () => api.action('copy-config-path'));
-  configRelaunch.addEventListener('click', () => api.action('relaunch'));
+  configRelaunch.addEventListener('click', async () => {
+    configRelaunch.disabled = true;
+    const result = await api.action('relaunch');
+    if (!result.ok) {
+      configErrorMessage.textContent = result.error;
+      configRelaunch.disabled = false;
+    }
+  });
   configQuit.addEventListener('click', () => api.action('quit'));
 
   document.addEventListener('keydown', (event) => {

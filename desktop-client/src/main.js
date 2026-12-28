@@ -3,7 +3,7 @@
 const electron = require('electron');
 const { app, BrowserWindow, WebContentsView, session, clipboard, ipcMain } = electron;
 
-const { loadConfig, resolveConfigPath } = require('./config');
+const { loadClientConfig } = require('./config');
 const { applySwitches, verifyRuntimeSwitches } = require('./switches');
 const { startClient } = require('./clientApp');
 
@@ -54,12 +54,11 @@ async function launchApplication(electronApi, loaded, options = {}) {
 
 if (require.main === module) {
   sanitizeNetworkEnv();
-  const configPath = resolveConfigPath({
+  const loaded = loadClientConfig({
     isPackaged: app.isPackaged,
-    moduleDir: __dirname,
-    execPath: process.execPath,
+    appDir: app.getAppPath(),
+    userDataDir: app.getPath('userData'),
   });
-  const loaded = loadConfig(configPath);
   try {
     prepareApplication(electron, loaded);
   } catch (error) {

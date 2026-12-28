@@ -34,8 +34,8 @@ from agent_bridge.core.timeutil import utc_now
 
 logger = logging.getLogger(__name__)
 
-# 运维将完整的 Windows 绿色版 ZIP 放在此路径。
-CLIENT_DOWNLOAD_FILENAME = "AgentBridgeClient-win32-x64.zip"
+# 运维将 Windows x64 便携 EXE 放在此路径。
+CLIENT_DOWNLOAD_FILENAME = "AgentBridgeClient-win32-x64.exe"
 CLIENT_DOWNLOAD_RELPATH = Path("downloads") / CLIENT_DOWNLOAD_FILENAME
 
 
@@ -161,23 +161,23 @@ def create_client_routes(service, identity_resolver: RequestIdentityResolver) ->
 
     @router.get("/api/v1/agent-workspace/client/download")
     def download_client(current_identity: ActorIdentity = Depends(identity)) -> FileResponse:
-        """下载完整的隔离客户端 Windows 绿色版 ZIP。"""
+        """下载隔离客户端 Windows x64 便携 EXE。"""
         path = service.paths.root / CLIENT_DOWNLOAD_RELPATH
         if not path.is_file():
             logger.warning(
-                "隔离客户端绿色版 ZIP 不存在 path=%s user=%s", path, current_identity.user_id
+                "隔离客户端便携 EXE 不存在 path=%s user=%s", path, current_identity.user_id
             )
             raise NotFound(
-                f"隔离客户端绿色版 ZIP 尚未上传，请将文件放到 {CLIENT_DOWNLOAD_RELPATH.as_posix()}"
+                f"隔离客户端便携 EXE 尚未上传，请将文件放到 {CLIENT_DOWNLOAD_RELPATH.as_posix()}"
             )
         logger.info(
-            "隔离客户端绿色版 ZIP 下载 user=%s size=%s",
+            "隔离客户端便携 EXE 下载 user=%s size=%s",
             current_identity.user_id,
             path.stat().st_size,
         )
         return FileResponse(
             path,
-            media_type="application/zip",
+            media_type="application/octet-stream",
             filename=CLIENT_DOWNLOAD_FILENAME,
         )
 

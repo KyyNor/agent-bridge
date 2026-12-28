@@ -263,7 +263,7 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 不可用时展示错误与「返回工作台入口」。状态查询、停止与远程浏览器会话路由保持不变。
 
 **专用隔离客户端（`desktop-client/`）**：独立 Electron 工程，不参与根 Python 与前端构建。
-`config.js` 只读固定路径（打包态 `.exe` 同目录、开发态 `desktop-client/config.json`，忽略所有环境变量覆盖），
+`config.js` 只读固定路径（打包态优先读取用户数据目录的 `config.json`、缺失时读取包内默认配置，开发态读取 `desktop-client/config.json`，忽略环境变量覆盖），
 校验单个 `http://<规范 IPv4/IPv6>:<端口>`：按 CIDR 拒绝域名/`localhost`/https/凭据/路径/查询、十进制/十六进制/八进制/简写 IPv4、
 非规范 IPv6 表示、未指定/广播/组播/保留/文档/丢弃专用地址（含 `100::/64`、`3fff::/20`、`2001:db8::/32`、`0.0.0.0/8`、
 `100.64.0.0/10`、`198.18.0.0/15`），保留 RFC1918 私有地址、回环与正常全局单播；配置缺失/占位符/无效时显示中文配置指引页并全拒网。
@@ -280,8 +280,8 @@ WebSocket 以 1008 关闭。选择页模式按钮仍按 `WORKSPACE_MODE_ORDER` �
 注入失败、脚本校验失败或 debugger detach 立即关闭标签；壳层运行在独立无网 `agent-bridge-shell` 分区，通过 `ResizeObserver`
 同步顶栏/提示条/弹层高度；生产入口 `src/main.js` 不包含/不读取任何 E2E 测试环境变量与测试脚本，测试入口独立在
 `test/e2e-main.js`（不进入生产包）；`clipboardWatch.js` 识别 `/agent-client/bootstrap?ticket=...`（SHA-256 摘要去重，命中后清空原剪贴板），
-顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过 `@electron/get` 与 `@electron-internal/extract-zip` 无 Wine 交叉装配 Windows x64 绿色版，
-支持 `--output-dir` 输出到独立目录（避免覆盖旧包）。`scripts/package-verify.mjs` 校验源码一致、无测试入口与关键开关字符串后，打包器输出完整的 `AgentBridgeClient-win32-x64.zip`，部署到 `<AGENT_BRIDGE_ROOT>/downloads/` 供登录用户下载。
+顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过官方 Electron 运行时与 electron-builder 的 NSIS portable 目标无 Wine 交叉构建 Windows x64 单文件 EXE，
+支持 `--output-dir` 输出到独立目录（避免覆盖旧包）。`scripts/package-verify.mjs` 校验源码一致、无测试入口与关键开关字符串后，打包器输出 `AgentBridgeClient-win32-x64.exe`，部署到 `<AGENT_BRIDGE_ROOT>/downloads/` 供登录用户下载。
 
 架构分两层：
 

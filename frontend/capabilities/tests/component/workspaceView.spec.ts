@@ -147,7 +147,7 @@ describe('WorkspaceView 组件渲染', () => {
     expect(wrapper.find('#workspace-web-unavailable').exists()).toBe(false)
     const downloadLink = wrapper.find('a[href="/api/v1/agent-workspace/client/download"]')
     expect(downloadLink.exists()).toBe(true)
-    expect(downloadLink.attributes('download')).toBe('AgentBridgeClient-win32-x64.zip')
+    expect(downloadLink.attributes('download')).toBe('AgentBridgeClient-win32-x64.exe')
     expect(downloadLink.attributes('aria-label')).toContain('智能中枢 Agent 客户端')
 
     await modeButton(wrapper, 'Web 工作台').trigger('click')

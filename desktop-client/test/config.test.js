@@ -11,7 +11,7 @@ const {
   ConfigValidationError,
   loadConfig,
   loadConfigFromText,
-  resolveConfigPath,
+  loadClientConfig,
   validateServerUrl,
 } = require('../src/config');
 
@@ -135,25 +135,30 @@ test('validateServerUrl 拒绝十进制/十六进制/八进制/简写 IPv4、未
   }
 });
 
-test('resolveConfigPath：只读固定路径，忽略任何环境变量覆盖（打包态与开发态）', () => {
-  const packaged = resolveConfigPath({
-    env: {
-      AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json',
-      AGENT_BRIDGE_CLIENT_TEST_MODE: '1',
-    },
-    isPackaged: true,
-    moduleDir: '/app/resources/app/src',
-    execPath: '/app/AgentBridgeClient.exe',
-  });
-  assert.equal(packaged, path.join('/app', 'config.json'));
+test('便携客户端使用内置地址，用户配置覆盖且无效时拒网', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-client-config-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const appDir = path.join(tmp, 'app');
+  const userDataDir = path.join(tmp, 'profile');
+  fs.mkdirSync(appDir);
+  fs.mkdirSync(userDataDir);
+  const bundled = path.join(appDir, 'config.json');
+  const override = path.join(userDataDir, 'config.json');
+  const options = { isPackaged: true, appDir, userDataDir };
 
-  const dev = resolveConfigPath({
-    env: { AGENT_BRIDGE_CLIENT_CONFIG: '/tmp/custom.json' },
-    isPackaged: false,
-    moduleDir: '/repo/desktop-client/src',
-    execPath: '/x/electron',
-  });
-  assert.equal(dev, path.join('/repo/desktop-client', 'config.json'));
+  fs.writeFileSync(bundled, '{"serverUrl":"http://<SERVER_IP>:8765"}');
+  assert.equal(loadClientConfig(options).ok, false);
+  assert.equal(loadClientConfig(options).configPath, override);
+
+  fs.writeFileSync(bundled, '{"serverUrl":"http://127.0.0.1:18765"}');
+  assert.equal(loadClientConfig(options).config.origin, 'http://127.0.0.1:18765');
+  fs.writeFileSync(override, '{"serverUrl":"http://10.0.0.1:8765"}');
+  assert.equal(loadClientConfig(options).config.origin, 'http://10.0.0.1:8765');
+  assert.equal(loadClientConfig({ ...options, isPackaged: false }).configPath, bundled);
+
+  fs.writeFileSync(override, '{"serverUrl":"http://user:secret@10.0.0.1:8765"}');
+  assert.equal(loadClientConfig(options).ok, false);
+  assert.equal(loadClientConfig(options).configPath, override);
 });
 
 test('边界：私有/回环/全局单播 IPv4 与 IPv6 可用，保留/文档/丢弃专用段拒绝', () => {

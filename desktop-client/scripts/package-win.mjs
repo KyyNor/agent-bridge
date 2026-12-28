@@ -1,35 +1,22 @@
 #!/usr/bin/env node
-/**
- * 在当前 macOS 上交叉装配 Windows x64 绿色便携版：直接下载官方 Electron win32-x64 zip，
- * 解包后放入 resources/app 与可编辑的 config.json，全程不依赖 Wine / rcedit。
- */
-
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 import { downloadArtifact } from '@electron/get';
 import { extract } from '@electron-internal/extract-zip';
-import yazl from 'yazl';
+import { build, Platform } from 'electron-builder';
 
 import { verifyProductionPackage } from './package-verify.mjs';
 
 const require = createRequire(import.meta.url);
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(desktopRoot, 'package.json'), 'utf8'));
-const {
-  PLACEHOLDER_SERVER_URL,
-  serverUrlFromToml,
-  readTomlFile,
-  writePortableConfig,
-  writePortableReadme,
-} = require(path.join(desktopRoot, 'src', 'packaging.js'));
-const { validateServerUrl } = require(path.join(desktopRoot, 'src', 'config.js'));
+const { serverUrlFromToml, writePortableConfig } = require('./packaging.cjs');
+const { DEFAULT_PLACEHOLDER_URL, validateServerUrl } = require('../src/config');
 
-const APP_DIR_NAME = 'AgentBridgeClient-win32-x64';
-const ARCHIVE_NAME = `${APP_DIR_NAME}.zip`;
+const ARTIFACT_NAME = 'AgentBridgeClient-win32-x64.exe';
 const EXE_NAME = 'AgentBridgeClient.exe';
 
 function parseArgs(argv) {
@@ -84,7 +71,7 @@ function printHelp() {
 }
 
 function resolveServerUrl(cli, env) {
-  if (cli.serverUrl) {
+  if (cli.serverUrl !== null) {
     validateServerUrl(cli.serverUrl);
     return { serverUrl: cli.serverUrl.trim(), source: '--server-url', warning: '' };
   }
@@ -93,11 +80,11 @@ function resolveServerUrl(cli, env) {
       ? path.resolve(process.cwd(), cli.fromServerToml)
       : path.resolve(desktopRoot, '..', 'config', 'server.toml');
     try {
-      const text = readTomlFile(tomlPath);
+      const text = fs.readFileSync(tomlPath, 'utf8');
       const parsed = serverUrlFromToml(text);
       if (parsed.placeholder) {
         return {
-          serverUrl: PLACEHOLDER_SERVER_URL,
+          serverUrl: DEFAULT_PLACEHOLDER_URL,
           source: `${tomlPath}（已回落占位符）`,
           warning: parsed.reason,
         };
@@ -109,7 +96,7 @@ function resolveServerUrl(cli, env) {
       };
     } catch (error) {
       return {
-        serverUrl: PLACEHOLDER_SERVER_URL,
+        serverUrl: DEFAULT_PLACEHOLDER_URL,
         source: `${tomlPath}（读取失败，已回落占位符）`,
         warning: `读取 server.toml 失败：${error.message}`,
       };
@@ -123,43 +110,7 @@ function resolveServerUrl(cli, env) {
       warning: '',
     };
   }
-  return { serverUrl: PLACEHOLDER_SERVER_URL, source: '默认占位符', warning: '' };
-}
-
-function directorySize(dir) {
-  let total = 0;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const target = path.join(dir, entry.name);
-    if (entry.isDirectory()) total += directorySize(target);
-    else if (entry.isFile()) total += fs.statSync(target).size;
-  }
-  return total;
-}
-
-function formatBytes(bytes) {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
-async function writePortableArchive(outputDir, archivePath) {
-  const staging = fs.mkdtempSync(path.join(path.dirname(archivePath), '.portable-zip-'));
-  const stagedArchive = path.join(staging, ARCHIVE_NAME);
-  try {
-    const archive = new yazl.ZipFile();
-    const entries = fs.readdirSync(outputDir, { recursive: true, withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const file = path.join(entry.parentPath, entry.name);
-      const member = path.relative(outputDir, file).split(path.sep).join('/');
-      archive.addFile(file, `${APP_DIR_NAME}/${member}`);
-    }
-    const output = pipeline(archive.outputStream, fs.createWriteStream(stagedArchive));
-    archive.on('error', (error) => archive.outputStream.destroy(error));
-    archive.end();
-    await output;
-    fs.renameSync(stagedArchive, archivePath);
-  } finally {
-    fs.rmSync(staging, { recursive: true, force: true });
-  }
+  return { serverUrl: DEFAULT_PLACEHOLDER_URL, source: '默认占位符', warning: '' };
 }
 
 async function main() {
@@ -174,8 +125,10 @@ async function main() {
   const releaseRoot = cli.outputDir
     ? path.resolve(process.cwd(), cli.outputDir)
     : path.join(desktopRoot, 'release');
-  const outputDir = path.join(releaseRoot, APP_DIR_NAME);
-  const archivePath = path.join(releaseRoot, ARCHIVE_NAME);
+  const artifactPath = path.join(releaseRoot, ARTIFACT_NAME);
+  if (fs.existsSync(artifactPath)) {
+    throw new Error(`目标文件已存在，请用 --output-dir 指定新目录：${artifactPath}`);
+  }
   console.log(`[pack:win] Electron ${electronVersion}（win32-x64）`);
   console.log(`[pack:win] serverUrl 来源：${resolved.source}`);
   if (resolved.warning) console.warn(`[pack:win] 提示：${resolved.warning}`);
@@ -187,64 +140,61 @@ async function main() {
     artifactName: 'electron',
     platform: 'win32',
     arch: 'x64',
+    checksums: require('electron/checksums.json'),
   });
   console.log(`[pack:win] 使用压缩包：${zipPath}`);
 
   fs.mkdirSync(releaseRoot, { recursive: true });
-  fs.rmSync(outputDir, { recursive: true, force: true });
-  fs.mkdirSync(outputDir, { recursive: true });
-  await extract(zipPath, { dir: path.resolve(outputDir) });
+  const staging = fs.mkdtempSync(path.join(releaseRoot, '.portable-build-'));
+  try {
+    const unpackedDir = path.join(staging, 'app');
+    fs.mkdirSync(unpackedDir);
+    await extract(zipPath, { dir: unpackedDir });
+    fs.renameSync(path.join(unpackedDir, 'electron.exe'), path.join(unpackedDir, EXE_NAME));
+    fs.rmSync(path.join(unpackedDir, 'resources', 'default_app.asar'), { force: true });
 
-  const oldExe = path.join(outputDir, 'electron.exe');
-  const newExe = path.join(outputDir, EXE_NAME);
-  if (fs.existsSync(oldExe)) fs.renameSync(oldExe, newExe);
-
-  const defaultAppAsar = path.join(outputDir, 'resources', 'default_app.asar');
-  if (fs.existsSync(defaultAppAsar)) fs.rmSync(defaultAppAsar, { force: true });
-
-  const appDir = path.join(outputDir, 'resources', 'app');
-  fs.mkdirSync(appDir, { recursive: true });
-  // 生产 package.json 仅保留运行所需字段，不携带 scripts/devDependencies 中的测试入口。
-  const productionPackage = {
-    name: pkg.name,
-    version: pkg.version,
-    private: true,
-    description: pkg.description,
-    main: pkg.main,
-    author: pkg.author,
-    license: pkg.license,
-    engines: pkg.engines,
-  };
-  fs.writeFileSync(
-    path.join(appDir, 'package.json'),
-    `${JSON.stringify(productionPackage, null, 2)}\n`,
-    'utf8',
-  );
-  fs.cpSync(path.join(desktopRoot, 'src'), path.join(appDir, 'src'), { recursive: true });
-
-  const configResult = writePortableConfig(outputDir, resolved.serverUrl);
-  const readmeResult = writePortableReadme(outputDir);
-
-  const verification = verifyProductionPackage(outputDir, {
-    exeName: EXE_NAME,
-    sourceSrcDir: path.join(desktopRoot, 'src'),
-  });
-  if (!verification.ok) {
-    throw new Error(
-      `生产包内容校验失败：\n${verification.errors.map((item) => `  - ${item}`).join('\n')}`,
+    const appDir = path.join(unpackedDir, 'resources', 'app');
+    const sourceSrcDir = path.join(desktopRoot, 'src');
+    fs.mkdirSync(appDir);
+    const { name, version, description, main, author, license } = pkg;
+    fs.writeFileSync(
+      path.join(appDir, 'package.json'),
+      JSON.stringify({ name, version, description, main, author, license }),
+      'utf8',
     );
-  }
-  const totalBytes = directorySize(outputDir);
+    fs.cpSync(sourceSrcDir, path.join(appDir, 'src'), { recursive: true });
+    writePortableConfig(appDir, resolved.serverUrl);
 
-  console.log('[pack:win] 生产包内容校验通过（源码一致、无测试入口、关键开关字符串存在）');
-  await writePortableArchive(outputDir, archivePath);
-  console.log('[pack:win] 完成');
-  console.log(`  下载归档：${archivePath}（${formatBytes(fs.statSync(archivePath).size)}）`);
-  console.log(`  输出目录：${outputDir}`);
-  console.log(`  可执行文件：${newExe}`);
-  console.log(`  配置文件：${configResult.path}`);
-  console.log(`  使用说明：${readmeResult.path}`);
-  console.log(`  目录体积：${formatBytes(totalBytes)}（${totalBytes} 字节）`);
+    const verification = verifyProductionPackage(unpackedDir, { exeName: EXE_NAME, sourceSrcDir });
+    if (!verification.ok) {
+      throw new Error(`生产包内容校验失败：\n${verification.errors.join('\n')}`);
+    }
+
+    const outputDir = path.join(staging, 'output');
+    await build({
+      projectDir: desktopRoot,
+      prepackaged: unpackedDir,
+      targets: Platform.WINDOWS.createTarget('portable', 'x64'),
+      publish: 'never',
+      config: {
+        appId: 'io.agentbridge.desktopclient',
+        productName: 'AgentBridgeClient',
+        electronVersion,
+        directories: { output: outputDir },
+        win: { signAndEditExecutable: false },
+        // electron-builder 26.18 omits UNPACK_DIR_NAME for true, so each launch uses $PLUGINSDIR.
+        portable: { artifactName: ARTIFACT_NAME, unpackDirName: true },
+      },
+    });
+
+    const stagedArtifact = path.join(outputDir, ARTIFACT_NAME);
+    // 同一文件系统原子发布完整文件；目标名已被另一构建占用时拒绝覆盖。
+    fs.linkSync(stagedArtifact, artifactPath);
+    const sizeMiB = (fs.statSync(artifactPath).size / (1024 * 1024)).toFixed(1);
+    console.log(`[pack:win] 完成：${artifactPath}（${sizeMiB} MiB）`);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 main().catch((error) => {
