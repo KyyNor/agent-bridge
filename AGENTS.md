@@ -41,7 +41,7 @@
 ## 能力与知识契约
 
 - 通用 MCP `execute` 仅兼容平铺参数收纳和无冲突合并；在 SDK 参数解析前完成，不改对外标准 Schema。目标 Schema 校验在统一执行审计内完成，不强转、不猜测包装字段、不联网解析 Schema 引用；冲突与校验失败不得执行目标工具。
-- 知识后端走 `BackendAdapter`，可选能力走独立 runtime-checkable Protocol；能力来源走 `CapabilitySourceAdapter`。CodeGraph CLI/MCP 共用正式后端，缺失或索引未就绪明确失败，不使用隐式 SQLite 降级。文件读取和列表走 Git 镜像。
+- 知识后端走 `BackendAdapter`，可选能力走独立 runtime-checkable Protocol；能力来源走 `CapabilitySourceAdapter`。CodeGraph CLI/MCP 共用正式后端，后端缺失、索引未就绪或调用失败时明确报错，禁止恢复 SQLite 隐式文本索引降级。文件读取和列表走 Git 镜像。
 - 工具不依赖 `tool_type` 分类，执行必须验证服务启用、工具 active、资源范围和 Profile 授权。Pin 按 Profile 与服务唯一，覆盖服务全部 active 工具；自动 pin 按服务成功调用量聚合，比例向上取整。旧分类行按服务幂等去重并清理旧自动 pin 缓存。
 - 记忆使用独立 Protocol/registry。Hindsight bank ID 持久且不按 cwd 派生。普通 DSH Web/TUI 固定安装插件，关闭时通过托管 disabled 配置阻止采集和工具注册；独立 DSH Bots 不接入原生记忆。网关每个请求重新核验 capability、Profile、归属和 bank，只允许白名单操作，不传上游管理凭据或完整 bank 配置。切换不自动搬迁旧数据。
 - 文档上传按目标区分 `immediate/scheduled/paused`，切换默认后端保留显式设置，兼容存量布尔配置。暂停保留待办；指定后端时建库、排队、恢复均不触碰其他目标。解析核对与上传独立，远端只读核对后重检目标仍有效才能回写或补传。上传结果不明确时先核对实际路径和内容指纹，唯一匹配才恢复关联，确认缺失才重传；旧任务不得重复发送有当前版本待办的文件。
