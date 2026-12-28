@@ -1,5 +1,7 @@
 'use strict';
 
+const { restartClient } = require('./restart');
+
 /**
  * 隔离客户端主流程：顶栏壳层 BrowserWindow + 多个 WebContentsView 标签页。
  *
@@ -456,9 +458,12 @@ async function startClient(electron, loaded, options = {}) {
           return watcher.submitManual(String(data.text || ''));
         }
         case 'relaunch':
-          app.relaunch();
-          app.exit(0);
-          return { ok: true };
+          try {
+            await restartClient(app);
+            return { ok: true };
+          } catch {
+            return { ok: false, error: '无法重新启动，请关闭窗口后重新打开客户端。' };
+          }
         case 'copy-config-path':
           try {
             await clipWriteText(clipboardApi, String((loaded && loaded.configPath) || ''));
