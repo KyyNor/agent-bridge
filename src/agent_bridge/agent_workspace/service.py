@@ -82,6 +82,16 @@ def _epoch_to_iso(epoch: float | None) -> str | None:
     return utc_iso(datetime.fromtimestamp(float(epoch), tz=UTC))
 
 
+class WorkspaceStartupError(ValidationError):
+    """Safe startup failure for callers that opt out of log-tail diagnostics."""
+
+    def __init__(self, reason: str, *, returncode: int | None = None, timed_out: bool = False):
+        super().__init__(f"工作台启动失败（{reason}）")
+        self.reason = reason
+        self.returncode = returncode
+        self.timed_out = timed_out
+
+
 class WorkspaceRuntimeService(RuntimeProcessController):
     """按 (agent, scope, runtime key) 托管工作台实例。"""
 
@@ -121,6 +131,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         *,
         workspace: WorkspaceSelection | None = None,
         scope: str = WORKSPACE_SCOPE_PERSONAL,
+        redact_startup_failure: bool = False,
     ) -> dict[str, Any]:
         """确保目标工作台存活：健康则复用，缺失/异常则（重）启动。"""
         normalized_user = self._require_user_id(user_id)
@@ -200,6 +211,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 ),
                 scope=scope,
                 runtime_key=runtime_key,
+                **({"redact_startup_failure": True} if redact_startup_failure else {}),
             )
             return self._public_status(self._compute_status(scope, runtime_key, group_key))
 
@@ -562,6 +574,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         workspace: WorkspaceSelection | None = None,
         scope: str = WORKSPACE_SCOPE_PERSONAL,
         runtime_key: str | None = None,
+        redact_startup_failure: bool = False,
     ) -> dict[str, Any]:
         total_started = time.monotonic()
         linux_user = self._linux_user(config, group_key)
@@ -575,18 +588,19 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         log_path = self._log_path(scope, runtime_key)
         mark = process_tree.runtime_mark_value(scope, runtime_key)
 
-        logger.info(
-            "%s Runtime 开始启动 scope=%s runtime=%s user=%s group=%s linux_user=%s"
-            " port=%s config_dir=%s",
-            self.adapter.display_name,
-            scope,
-            runtime_key,
-            user_id,
-            group_key,
-            linux_user,
-            port,
-            config_dir,
-        )
+        if not redact_startup_failure:
+            logger.info(
+                "%s Runtime 开始启动 scope=%s runtime=%s user=%s group=%s linux_user=%s"
+                " port=%s config_dir=%s",
+                self.adapter.display_name,
+                scope,
+                runtime_key,
+                user_id,
+                group_key,
+                linux_user,
+                port,
+                config_dir,
+            )
         # adapter 若持有 launcher（如 DSH 插件首装），在构建启动计划**之前**
         # 同步为服务当前实例：既有用例通过替换 ``service.dsh._launcher`` 注入
         # fake launcher，插件安装发生在 build_launch_plan 内部。
@@ -613,6 +627,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 identity=identity,
             )
         except Exception as exc:
+            if redact_startup_failure:
+                raise WorkspaceStartupError("candidate_launch_failed") from exc
             logger.error(
                 "%s Runtime 启动失败 scope=%s runtime=%s user=%s group=%s 原因=%s",
                 self.adapter.display_name,
@@ -656,13 +672,17 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             port, process=process, timeout=plan.startup_timeout_seconds, state=state
         ):
             exit_code = process.poll()
-            tail = self._tail_log(log_path)
+            tail = "" if redact_startup_failure else self._tail_log(log_path)
             self._terminate_pid(
                 int(process.pid),
                 grace_seconds=self.adapter.stop_grace_seconds,
                 mark=mark,
             )
             self._remove_state(scope, runtime_key)
+            if redact_startup_failure:
+                if exit_code is not None:
+                    raise WorkspaceStartupError("candidate_exited", returncode=exit_code)
+                raise WorkspaceStartupError("candidate_start_timeout", timed_out=True)
             if exit_code is not None:
                 raise ValidationError(
                     f"{self.adapter.display_name} 进程启动后异常退出（exit={exit_code}），日志尾部：{tail}"
