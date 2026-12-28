@@ -514,59 +514,16 @@ Agent 工作台选择页在 Web / 网页终端之外提供「远程浏览器」�
 `availability()` 返回明确原因，`/agents` 暴露 `supports_browser` / `browser_available` /
 `browser_unavailable_reason`，会话启动返回明确领域错误，不影响 Web 与终端工作台。
 
-**远程容器运行时阶段 A（CPU 软件编码 + SSH 仅管理操作 + 直连远端端口）**：默认所有用户运行位置为
-`local`，本地行为不变。新增 `agent_workspace/browser_remote.py`（`RemoteBrowserConfig`、
-`SSHTransport`、`SSHBrowserRuntime`）：全部远端 `docker`/`podman` 生命周期
-（run/inspect/rm/ps/list/logs/exec/network/image）与受管文件写入等**管理操作**经 SSH 完成，
-使用 `BatchMode=yes`、`StrictHostKeyChecking=accept-new`、持久
-`run/browser-remote/known_hosts`、`IdentitiesOnly=yes`、私钥路径与超时；SSH 私钥只保存
-路径（API 仅返回 `browser_remote_ssh_key_path_set`，不得进入日志、前端或实例列表）。
-**浏览器流量（Selkies HTTP/WS、就绪探测）不走 SSH 端口转发**：远端容器把 Selkies 端口
-发布到远端宿主机 `0.0.0.0:<remote_port>:3000`，Agent Bridge 的 `/agent-browser/**` 代理、
-`_probe` 与 WebSocket 握手直接连接 `http://<远端可达主机>:<remote_port>`。
-管理员配置在 `dsh_runtime_config`：`browser_remote_ssh_target` / `browser_remote_ssh_port`
-（22）/ `browser_remote_ssh_key_path` / `browser_remote_proxy_host`（可选；留空沿用 SSH 目标
-主机，IPv6 规范为 `[addr]`）/ `browser_remote_data_root`
-（`/var/lib/agent-bridge/browser`）/ `browser_remote_home_root` /
-`browser_remote_port_pool`（`58900-58949`）/ `browser_remote_cpus`（4 整数）/
-`browser_remote_memory_mb`（8192，界面 GB 小数）/ `browser_remote_internal_base_url`
-（远端必填、不回落 `host.docker.internal`）；读取宽松回落旧值、写入严格校验、编辑令牌
-快照包含私钥路径原值；派生 `browser_remote_configured`。管理员状态摘要接口
-`GET /api/v1/agent-workspace/browser/remote-status`（仅管理员）不含私钥路径。用户运行位置
-偏好存 `browser_user_preferences.runtime_location`（默认 `local`），与分辨率共用
-`GET/PUT /api/v1/agent-workspace/browser/preferences`；远程未配置时选项禁用/拒绝保存，
-已保存规则在配置缺失时回落本地。远端挂载源 `<remote_home_root>/<linux_user>` → 容器内
-`identity.home`；远端数据根下按用户键写 `profiles/<key>`（`/config`）、`policies/<key>`（目录
-0700/策略 0600）、`secrets/<key>.selkies-password`（0600）与 `wm-rc.xml`（0644），按映射
-uid/gid 写入；写入/建目录/删除在单次远端脚本内逐段以 `-L`/`-d` 校验全部祖先（拒绝软链/
-越界/非目录），并在 `chown`/`chmod`/`mv`/`rm` 前重检祖先与目标类型，临时文件同目录
-`mktemp` 后改名。实现仍基于 shell 路径操作而非内核目录 fd/openat，同 uid 并发替换的
-TOCTOU 窗口不能完全消除，远端 root 管理员、同 uid 用户与共享存储属受信边界。远端端口池
-在远端宿主机分配并做端口冲突探测（占用则跳过/改选，启动失败清理并报错）；状态记录
-`runtime_kind`/`remote_endpoint`/`remote_proxy_host`/`remote_proxy_target`/`port`
-（`port` 与 `remote_port` 均为远端发布端口）；旧状态中的 `tunnel_pid` 等本地转发字段在读取
-时忽略并清理，不尝试终止任何进程。`SELKIES_ALLOWED_ORIGINS` 必须使用代理实际连接的 target
-origin（`http://<proxy_host>:<remote_port>`），随机 Selkies Basic Auth 保持不变；代理 HTTP
-与 WS 的 Host/Origin 均与 target 一致。因为远端端口监听在远端 `0.0.0.0`，部署必须用防火墙
-只允许 Agent Bridge 管理机访问远端端口池。引导票据记录实际生效内部地址的 scheme，SSO
-Cookie `Secure` 按远端用户实际远端内部地址决定（旧票据按用户运行位置推导），覆盖本地/远端
-混合 http/https。运行位置、远程配置、分辨率、资源与内部地址纳入 `config_digest`；切换运行
-位置停止旧运行时容器并重建，不迁移容器数据；不同运行位置状态互不混用；远端不可达时明确
-报错并保留本地状态与其他用户容器，`recover()`/`stop_all()` 不确认远端删除前保留状态。
-阶段 A 远端不传 GPU 参数、不探测远端 GPU，本地 GPU 逻辑不变；禁止 `--privileged`、
-`--network host`、docker.sock 与放宽 TLS。未在真实远端 SSH 主机/Docker/Podman 端到端实测，
-远端 GPU 透传属阶段 B。
+升级后使用本机容器运行时。旧 SSH 配置和运行位置偏好仍留在数据库中，读取时忽略。旧远端状态不参与代理或回收，同一用户首次启动本机容器时，旧状态移入 `run/browser-runtimes/retired-remote-*/`。旧容器及其数据留在原来的主机。
 
 容器固定使用 `lscr.io/linuxserver/chromium:version-4e17f678`（默认镜像，升级时同步
 更新常量并真实运行验证），参数必须包含 `--shm-size=1gb`、内存/CPU/pids 上限与
 `--security-opt no-new-privileges`，**禁止** `--privileged`、`--network host` 或挂载
-docker.sock；本地模式 Selkies 端口只发布到 `127.0.0.1:48900-48949` 动态端口（远程模式发布到
-远端宿主机 `0.0.0.0:<远端端口池端口>:3000`，由防火墙只放行 Agent Bridge 管理机，见上）。
+docker.sock；Selkies 端口只发布到 `127.0.0.1:48900-48949` 动态端口。
 每次启动生成随机 Selkies Basic Auth 密钥（只存 0600 状态文件、0600 临时密钥文件与内存，列表接口
 不得返回密钥），环境固定 `CUSTOM_USER=agent-bridge`、`SELKIES_ENABLE_BASIC_AUTH=true`、
 `SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/agent-bridge-selkies-password`（密钥文件只读挂载）
-与 `SELKIES_ALLOWED_ORIGINS`（本地为 `http://127.0.0.1:<port>`，远端为代理直连的
-`http://<proxy_host>:<remote_port>`）；代理 HTTP 转发和 WebSocket 握手
+与 `SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:<port>`；代理 HTTP 转发和 WebSocket 握手
 必须注入该 Basic Auth（与平台身份/Cookie 隔离，禁止透传平台 Cookie 或身份头）。容器
 必须加入按数据根隔离的独立 bridge 网络：Docker 路径强制
 `com.docker.network.bridge.enable_icc=false` 禁止容器间通信，已存在同名网络但未关闭
@@ -587,7 +544,7 @@ Chromium 超过 10 秒停留在 Stopping），Docker 保持 `rm -f` 原行为，
 映射 Linux 用户）、默认中文语言环境 `LANG=zh_CN.UTF-8` / `LC_ALL=zh_CN.UTF-8` /
 `LANGUAGE=zh_CN:zh`（定义于 `browser_service.py` 的 `BROWSER_LOCALE`/`BROWSER_LANGUAGE`；
 LinuxServer 入口在设置 `LC_ALL` 时派生 `LANGUAGE`/`LANG` 并对缺失 locale 执行 `localedef`，
-固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`，Selkies 2.3.1 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，侧栏视频设置可调整并立即生效、按浏览器 localStorage 持久化；`SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`/`SELKIES_MANUAL_RESOLUTION` 由 `browser_resolution_env` 按当前业务用户的远程浏览器分辨率偏好生成（保存在服务端 `browser_user_preferences` 表，通过 `GET/PUT /api/v1/agent-workspace/browser/preferences` 读写，按用户隔离；支持 `auto`、`1280x720`、`1600x900`（默认）、`1920x1080`）：固定分辨率写对应宽高并设 `SELKIES_MANUAL_RESOLUTION=true`（Selkies 2.3.1 手动分辨率会令 `manual_resolution.locked=true` 并禁用/忽略侧栏分辨率调整，无法同时固定默认分辨率且开放界面调分辨率）；`auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且**不传** `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`（Selkies 2.3.1 只要看到任一宽高设置即锁定手动模式，即使 `SELKIES_MANUAL_RESOLUTION=false` 也忽略客户端 resize；实测仅写 false 时 1280×720/1024×768 均可动态调整），由 Selkies 跟随客户端窗口动态调整；分辨率偏好纳入 `config_digest`，容器运行期间不热改，偏好变化后下次进入会停止旧容器并重建（home 与 `/config` 保留），`BROWSER_MANAGED_CONFIG_REVISION=9` 使升级前容器下次进入重建一次以应用受管流参数、HTTP 不安全来源放行规则与隔离客户端 UA 启动脚本；容器另把 `run/browser-runtimes/agent-bridge-ua`（一行 `set -- "--user-agent=Mozilla/5.0 ... Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0" "$@"`，0644；远端写远端数据根同名文件）只读挂载到 `/etc/chromium.d/agent-bridge-ua`，由镜像 `/usr/bin/chromium` 在解析参数前 `source /etc/chromium.d/*` 并以带引号 `"$@"` 启动真实二进制，禁止把含空格 UA 放进未加引号的 `CHROME_CLI`；不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；`SELKIES_UI_LAYOUT=default` 以枚举单值锁定左侧默认布局并隐藏布局切换（不是 `default|locked`，后者不锁定），避免 Chrome 90 丢弃 Tailwind v4 `@layer utilities` 后切到顶部/右上角布局侧栏消失，已存 `ui_layout=wish/edge` 因 allowed 仅含 default 自动回退；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
+固定镜像已含 Noto Sans CJK 中文字体，仅作用于远程浏览器容器）、默认低画质仅视频流参数（`SELKIES_VIDEO_CRF=40,5-50`、`SELKIES_FRAMERATE=20,8-240`，Selkies 2.3.1 `<初始值>,<最小>-<最大>` 语法：默认初始 CRF 40、帧率 20，侧栏视频设置可调整并立即生效、按浏览器 localStorage 持久化；`SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`/`SELKIES_MANUAL_RESOLUTION` 由 `browser_resolution_env` 按当前业务用户的远程浏览器分辨率偏好生成（保存在服务端 `browser_user_preferences` 表，通过 `GET/PUT /api/v1/agent-workspace/browser/preferences` 读写，按用户隔离；支持 `auto`、`1280x720`、`1600x900`（默认）、`1920x1080`）：固定分辨率写对应宽高并设 `SELKIES_MANUAL_RESOLUTION=true`（Selkies 2.3.1 手动分辨率会令 `manual_resolution.locked=true` 并禁用/忽略侧栏分辨率调整，无法同时固定默认分辨率且开放界面调分辨率）；`auto` 只写 `SELKIES_MANUAL_RESOLUTION=false` 且**不传** `SELKIES_MANUAL_WIDTH`/`SELKIES_MANUAL_HEIGHT`（Selkies 2.3.1 只要看到任一宽高设置即锁定手动模式，即使 `SELKIES_MANUAL_RESOLUTION=false` 也忽略客户端 resize；实测仅写 false 时 1280×720/1024×768 均可动态调整），由 Selkies 跟随客户端窗口动态调整；分辨率偏好纳入 `config_digest`，容器运行期间不热改，偏好变化后下次进入会停止旧容器并重建（home 与 `/config` 保留），`BROWSER_MANAGED_CONFIG_REVISION=9` 使升级前容器下次进入重建一次以应用受管流参数、HTTP 不安全来源放行规则与隔离客户端 UA 启动脚本；容器另把 `run/browser-runtimes/agent-bridge-ua`（一行 `set -- "--user-agent=Mozilla/5.0 ... Chrome/156.0.0.0 Safari/537.36 AgentBridgeClient/1.0" "$@"`，0644）只读挂载到 `/etc/chromium.d/agent-bridge-ua`，由镜像 `/usr/bin/chromium` 在解析参数前 `source /etc/chromium.d/*` 并以带引号 `"$@"` 启动真实二进制，禁止把含空格 UA 放进未加引号的 `CHROME_CLI`；不设 `SELKIES_ENCODER`；关闭 `SELKIES_AUDIO_ENABLED`/`SELKIES_MICROPHONE_ENABLED`/`SELKIES_WEBCAM_ENABLED`/`SELKIES_GAMEPAD_ENABLED` 并设 `NO_WEBCAM=true`/`NO_GAMEPAD=true`；保留 `SELKIES_ENABLE_SHARING=true|locked` 使同一用户的多个本地页面可同时加入同一 Selkies 会话并作为控制器并行观看/操作，不互相顶下线，同时以 `SELKIES_ENABLE_SHARED=false|locked`、`SELKIES_ENABLE_PLAYER2/3/4=false|locked`、`SELKIES_ENABLE_COLLAB=false|locked` 关闭全部分享链接/只读多人角色，隐藏音频/分享/摄像头/游戏侧栏 UI，保留已开启的文件传输与剪贴板；`SELKIES_UI_LAYOUT=default` 以枚举单值锁定左侧默认布局并隐藏布局切换（不是 `default|locked`，后者不锁定），避免 Chrome 90 丢弃 Tailwind v4 `@layer utilities` 后切到顶部/右上角布局侧栏消失，已存 `ui_layout=wish/edge` 因 allowed 仅含 default 自动回退；集中定义在 `browser_service.py` 的 `BROWSER_STREAM_ENV`，无管理界面配置项）、`HARDEN_DESKTOP=true`（禁用终端/sudo/命令通道）、`START_DOCKER=false`、
 `SELKIES_MODE=websockets`、`SUBFOLDER=/agent-browser`、`NO_DECOR=true`（LinuxServer 入口转为 `SELKIES_WM_DECORATIONS=false`，去掉窗口标题栏与边框）、`SELKIES_DESKTOP=true` + `SELKIES_WM=true` + `SELKIES_SESSION_SWITCH=false|locked` + `SELKIES_WM_BUTTONS=none` + `SELKIES_WM_MENUS=false` + `SELKIES_WM_KEYBINDS=true`（Selkies 2.3.1 内建窗口管理器桌面壳提供顶部 26px 任务栏，仅保留已打开目标窗口标题按钮且左键切换，无最小化/关闭按钮；`BROWSER_DESKTOP_ENV` 隐藏时钟/音量/显示桌面按钮/托盘/分页器并固定顶部不自动隐藏，位置为 `SELKIES_DESKTOP_PANEL_POSITION=top`（Selkies 2.3.1 仅支持 bottom/top，不支持 left/right），窗口最大化后自动让出顶部 26px 工作区（1600×874），不遮挡页面；`BROWSER_DESKTOP_ENV` 与 `wm_rc_xml` 一并纳入 `config_digest`；服务将受管 `run/browser-runtimes/wm-rc.xml`（0644，目录 0700，内容纳入 `config_digest`）只读挂载到 `/etc/xdg/labwc/rc.xml` 与 `/etc/xdg/openbox/rc.xml`（Selkies WM 只读取系统 XDG 配置，不读取 `/config` 下的用户 rc.xml）：所有窗口 `<maximized>yes</maximized>`，保留 `Alt+Tab`/`Alt+Shift+Tab` 切换（`NextWindow`/`PreviousWindow`），并把 `C-w`、`C-S-w`、`C-F4`、`A-F4`、`C-S-q`、`C-t`、`C-S-t`、`C-S-n` 绑定到 `Execute /usr/bin/true` 由 WM 吞掉，禁止误关窗口/新增标签；已知限制：右键任务栏按钮仍有桌面壳窗口菜单（含关闭）与左端开始菜单（文件/设置），`SELKIES_MODE=websockets` 下不修改该内置行为；服务端 `stop_user_session` 仍通过容器 CLI 清理。桌面壳任务栏兼容 1600×900 手动分辨率，无需恢复地址栏/标题栏）、`CHROME_CLI=<启动参数> --app=<引导 URL>`
 （chromeless 应用窗口：无地址栏/标签栏/标题栏，页面占满 Selkies 画面（默认固定 1600×900，自适应随客户端窗口）；固定含 `--disable-session-crashed-bubble --hide-crash-restore-bubble --no-first-run --lang=zh-CN --accept-lang=zh-CN,zh`，https
 模式下追加 `--ignore-certificate-errors-spki-list=<叶子证书公钥 SPKI SHA-256 Base64>`，http 模式下自身访问地址为非回环 HTTP 时追加 `--unsafely-treat-insecure-origin-as-secure=<纯 origin>`（hostname 为 `localhost`/`127.0.0.1`/`::1` 或 HTTPS 不追加；origin 拒绝空白/凭据以防参数拆分，使容器内 Chromium 打开工作台页面仍保持 `window.isSecureContext === true`）：镜像 `autostart` 以未加引号的 `${CHROME_CLI}` 展开多个参数，wrapper 自带
@@ -687,9 +644,7 @@ CUDA 驱动 `libcuda.so`，不申请 `display`/`graphics`/`ngx`），禁止 `--p
 （指定用户最新持久化运行态：实际生效、回退标记与原因；路由按当前登录身份读取，不跨用户），
 `/api/v1/agent-workspace/browser/status` 与设置页展示二者（设置页明确标注为当前账号最新实例，
 全量实例仍走 `/api/v1/agent-workspace/browser/runtimes`）；GPU 不可用不影响入口可用性；`BROWSER_MANAGED_CONFIG_REVISION` 递增使
-存量容器重建一次。远程容器运行时（另一台机器运行容器）目前仅有设计文档
-`docs/design/remote-browser-remote-runtime-and-gpu.html`，尚未实现，需 owner 决策连接方式、
-home 同步与端口拓扑。
+存量容器重建一次。
 
 容器内自动登录使用进程内 `BrowserBootstrapTicketRegistry` 签发的一次性引导票据（5 分钟
 TTL、绑定业务用户与允许的工作台前缀，禁止开放重定向）；`GET /agent-browser/bootstrap`

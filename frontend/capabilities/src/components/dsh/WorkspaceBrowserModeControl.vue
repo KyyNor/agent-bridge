@@ -2,19 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Settings } from '@lucide/vue'
 import { api } from '@/api/client'
-import type { WorkspaceBrowserResolution, WorkspaceBrowserRuntimeLocation } from '@/api/types'
+import type { WorkspaceBrowserResolution } from '@/api/types'
 import {
   BROWSER_RESOLUTION_OPTIONS,
   DEFAULT_BROWSER_RESOLUTION,
   browserResolutionLabel,
   normalizeBrowserResolution,
 } from '@/lib/workspaceBrowserResolution'
-import {
-  BROWSER_RUNTIME_LOCATION_OPTIONS,
-  DEFAULT_BROWSER_RUNTIME_LOCATION,
-  browserRuntimeLocationLabel,
-  normalizeBrowserRuntimeLocation,
-} from '@/lib/workspaceBrowserLocation'
 
 const props = defineProps<{
   label: string
@@ -29,31 +23,17 @@ const root = ref<HTMLElement | null>(null)
 const open = ref(false)
 const dialogPosition = ref({ top: 0, left: 0 })
 const resolution = ref<WorkspaceBrowserResolution>(DEFAULT_BROWSER_RESOLUTION)
-const runtimeLocation = ref<WorkspaceBrowserRuntimeLocation>(DEFAULT_BROWSER_RUNTIME_LOCATION)
-const remoteConfigured = ref(false)
-const remoteUnavailableReason = ref('')
 const saving = ref(false)
 const message = ref('')
 const error = ref('')
 
 const currentLabel = computed(() => browserResolutionLabel(resolution.value))
-const currentLocationLabel = computed(() => browserRuntimeLocationLabel(runtimeLocation.value))
-const remoteReasonText = computed(
-  () => remoteUnavailableReason.value || '管理员尚未配置远程容器运行时',
-)
-
 async function loadPreferences() {
   try {
     const preferences = await api.getBrowserPreferences()
     resolution.value = normalizeBrowserResolution(preferences.resolution)
-    runtimeLocation.value = normalizeBrowserRuntimeLocation(preferences.runtime_location)
-    remoteConfigured.value = Boolean(preferences.remote_configured)
-    remoteUnavailableReason.value = preferences.remote_unavailable_reason || ''
   } catch {
     resolution.value = DEFAULT_BROWSER_RESOLUTION
-    runtimeLocation.value = DEFAULT_BROWSER_RUNTIME_LOCATION
-    remoteConfigured.value = false
-    remoteUnavailableReason.value = ''
   }
 }
 
@@ -71,28 +51,6 @@ async function selectResolution(value: WorkspaceBrowserResolution) {
   } catch (e: any) {
     resolution.value = previous
     error.value = e?.message || '保存分辨率偏好失败'
-  } finally {
-    saving.value = false
-  }
-}
-
-async function selectRuntimeLocation(value: WorkspaceBrowserRuntimeLocation) {
-  if (saving.value || value === runtimeLocation.value) return
-  if (value === 'remote' && !remoteConfigured.value) return
-  const previous = runtimeLocation.value
-  runtimeLocation.value = value
-  saving.value = true
-  message.value = ''
-  error.value = ''
-  try {
-    const saved = await api.saveBrowserPreferences({ runtime_location: value })
-    runtimeLocation.value = normalizeBrowserRuntimeLocation(saved.runtime_location)
-    remoteConfigured.value = Boolean(saved.remote_configured)
-    remoteUnavailableReason.value = saved.remote_unavailable_reason || ''
-    message.value = '已保存，下次启动远程浏览器时生效（将停止旧容器并按新运行位置重建，不迁移容器数据）'
-  } catch (e: any) {
-    runtimeLocation.value = previous
-    error.value = e?.message || '保存运行位置偏好失败'
   } finally {
     saving.value = false
   }
@@ -160,7 +118,7 @@ onBeforeUnmount(() => {
         aria-label="远程浏览器设置"
         aria-haspopup="dialog"
         :aria-expanded="open"
-        :title="`远程浏览器设置 · 当前运行位置：${currentLocationLabel} · 分辨率：${currentLabel}`"
+        :title="`远程浏览器设置 · 分辨率：${currentLabel}`"
         @click="toggleOpen"
       >
         <Settings :size="14" aria-hidden="true" />
@@ -175,47 +133,6 @@ onBeforeUnmount(() => {
       :style="{ top: `${dialogPosition.top}px`, left: `${dialogPosition.left}px` }"
     >
       <div class="flex items-center justify-between gap-2">
-        <p class="text-sm font-medium">运行位置</p>
-        <span class="rounded-full bg-muted px-2 py-px text-[11px] text-muted-foreground">{{ currentLocationLabel }}</span>
-      </div>
-      <p class="mt-0.5 text-xs text-muted-foreground">按当前账号保存，跨设备生效；只影响你自己的浏览器容器。</p>
-
-      <div role="radiogroup" aria-label="运行位置" class="mt-2 space-y-1.5">
-        <label
-          v-for="option in BROWSER_RUNTIME_LOCATION_OPTIONS"
-          :key="option.value"
-          class="flex items-start gap-2 rounded-md border px-2.5 py-2 transition-colors"
-          :class="[
-            runtimeLocation === option.value
-              ? 'border-primary/40 bg-primary/5'
-              : 'border-border hover:bg-muted/50',
-            option.value === 'remote' && !remoteConfigured ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
-          ]"
-        >
-          <input
-            type="radio"
-            name="workspace-browser-runtime-location"
-            class="mt-0.5 h-4 w-4 accent-primary"
-            :value="option.value"
-            :checked="runtimeLocation === option.value"
-            :disabled="saving || (option.value === 'remote' && !remoteConfigured)"
-            @change="selectRuntimeLocation(option.value)"
-          >
-          <span class="min-w-0">
-            <span class="flex items-center gap-1.5 text-sm font-medium">
-              {{ option.label }}
-              <span v-if="option.isDefault" class="rounded-full bg-muted px-1.5 py-px text-[10px] font-normal text-muted-foreground">默认</span>
-            </span>
-            <span class="mt-0.5 block text-xs text-muted-foreground">{{ option.description }}</span>
-            <span
-              v-if="option.value === 'remote' && !remoteConfigured"
-              class="mt-1 block text-xs text-warning-soft-fg"
-            >{{ remoteReasonText }}</span>
-          </span>
-        </label>
-      </div>
-
-      <div class="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3">
         <p class="text-sm font-medium">分辨率</p>
         <span class="rounded-full bg-muted px-2 py-px text-[11px] text-muted-foreground">{{ currentLabel }}</span>
       </div>
@@ -248,12 +165,6 @@ onBeforeUnmount(() => {
         </label>
       </div>
 
-      <p v-if="runtimeLocation === 'remote' && !remoteConfigured" class="mt-2 text-xs text-warning-soft-fg">
-        远程容器运行时配置不完整，当前保持本地运行；请让管理员补全远程配置或改回本地。
-      </p>
-      <p class="mt-2 text-xs leading-relaxed text-muted-foreground">
-        运行位置与分辨率均在下次启动远程浏览器时生效；若容器正在运行，会先停止旧容器并按新配置重建，不迁移容器数据（/config 按运行位置独立保存）。远程运行时阶段 A 仅支持 CPU 软件编码。
-      </p>
       <p v-if="saving" class="mt-1 text-xs text-muted-foreground" role="status">保存中...</p>
       <p v-else-if="message" class="mt-1 text-xs text-success" role="status">{{ message }}</p>
       <p v-if="error" class="mt-1 text-xs text-destructive" role="alert">{{ error }}</p>

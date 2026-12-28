@@ -54,22 +54,6 @@ from agent_bridge.agent_workspace.browser_gpu import (
     plan_browser_gpu,
     probe_browser_gpu_host,
 )
-from agent_bridge.agent_workspace.browser_remote import (
-    BROWSER_REMOTE_KNOWN_HOSTS_NAME,
-    BROWSER_REMOTE_POLICY_SUBDIR,
-    BROWSER_REMOTE_PROFILE_SUBDIR,
-    BROWSER_REMOTE_SECRET_SUBDIR,
-    BROWSER_REMOTE_STATE_DIR_NAME,
-    RemoteBrowserConfig,
-    RemoteCommandError,
-    SSHBrowserRuntime,
-    normalize_browser_runtime_location_input,
-    remote_config_missing_fields,
-    remote_cpu_gpu_plan,
-    remote_download_host_dir,
-    remote_home_mount_source,
-    remote_managed_paths,
-)
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.core.config import load_server_config
 from agent_bridge.core.domain import BackendUnavailable, ValidationError
@@ -679,8 +663,7 @@ class BrowserBootstrapTicketRegistry:
             "expires_at": now + self._ttl_seconds,
         }
         if cookie_secure is not None:
-            # 记录签发时实际生效的内部访问地址 scheme，避免本地/远端混合
-            # scheme 或签发后配置变化导致 SSO Cookie Secure 标志错误。
+            # 按签发时的地址记录 Secure 标志，避免配置变化影响在途票据。
             entry["cookie_secure"] = bool(cookie_secure)
         with self._lock:
             self._prune(now)
@@ -1197,7 +1180,6 @@ class BrowserContainerService:
         tickets: BrowserBootstrapTicketRegistry | None = None,
         probe_http=None,
         gpu_probe=None,
-        remote_runtime_factory=None,
     ) -> None:
         self.paths = paths
         self._configs = configs
@@ -1208,14 +1190,6 @@ class BrowserContainerService:
         self._tickets = tickets or BrowserBootstrapTicketRegistry()
         self._probe_http = probe_http or self._probe_selkies_http
         self._gpu_probe = gpu_probe
-        # 远程运行时（SSH 管理操作）：默认不创建任何 SSH 连接，只有用户选择 remote
-        # 且管理员配置齐全时才懒构建；工厂可被测试替换为 fake 运行时。
-        self._remote_runtime_factory = remote_runtime_factory
-        self._remote_runtime_instances: dict[tuple, Any] = {}
-        # 远端宿主机上被外部进程占用（探测到监听）的端口，短时跳过避免持续冲突。
-        self._remote_port_conflicts: dict[tuple[str, int], float] = {}
-        self._remote_port_conflict_seconds = 60.0
-        self._remote_status_cache: dict[tuple, tuple[float, dict[str, Any]]] = {}
         self._lock = threading.RLock()
         self._user_locks: dict[str, threading.RLock] = {}
         self._user_locks_guard = threading.Lock()
@@ -1236,56 +1210,6 @@ class BrowserContainerService:
 
     def _config(self) -> dict[str, Any]:
         return self._configs.browser_config_for_runtime()
-
-    def _known_hosts_path(self) -> str:
-        directory = self.paths.run_dir / BROWSER_REMOTE_STATE_DIR_NAME
-        return str(directory / BROWSER_REMOTE_KNOWN_HOSTS_NAME)
-
-    def _remote_config(self, config: dict[str, Any] | None = None) -> RemoteBrowserConfig | None:
-        resolved = config or self._config()
-        remote = resolved.get("remote") or {}
-        return RemoteBrowserConfig.from_config(remote, known_hosts_path=self._known_hosts_path())
-
-    def _remote_runtime_for_config(self, remote_config: RemoteBrowserConfig):
-        key = remote_config.fingerprint()
-        with self._lock:
-            runtime = self._remote_runtime_instances.get(key)
-        if runtime is not None:
-            return runtime
-        if self._remote_runtime_factory is not None:
-            runtime = self._remote_runtime_factory(remote_config)
-        else:
-            runtime = SSHBrowserRuntime(remote_config)
-        with self._lock:
-            self._remote_runtime_instances[key] = runtime
-        return runtime
-
-    def _runtime_for_state(self, state: dict[str, Any]):
-        if state.get("runtime_kind") != "remote":
-            return self._docker
-        remote_config = RemoteBrowserConfig.from_state(
-            state, known_hosts_path=self._known_hosts_path()
-        )
-        return self._remote_runtime_for_config(remote_config)
-
-    def _effective_runtime_location(
-        self, user_id: str | None, config: dict[str, Any] | None = None
-    ) -> tuple[str, RemoteBrowserConfig | None]:
-        """解析当前业务用户的实际运行位置：远程未配置时回退本地，不阻断本地使用。"""
-        if not user_id:
-            return "local", None
-        try:
-            preference = normalize_browser_runtime_location_input(
-                self._configs.browser_runtime_for_user(user_id)
-            )
-        except Exception:
-            preference = "local"
-        if preference != "remote":
-            return "local", None
-        remote_config = self._remote_config(config)
-        if remote_config is None:
-            return "local", None
-        return "remote", remote_config
 
     def _runtime_kind(self) -> str:
         getter = getattr(self._docker, "runtime_kind", None)
@@ -1336,7 +1260,6 @@ class BrowserContainerService:
             self._status_cache = None
             self._image_cache.clear()
             self._gpu_caps_cache.clear()
-            self._remote_status_cache.clear()
 
     def _gpu_capabilities(self, mode: Any) -> dict[str, Any]:
         """按 GPU 模式懒探测并缓存 15 秒；off 模式不执行任何宿主探测。"""
@@ -1414,13 +1337,8 @@ class BrowserContainerService:
         self,
         config: dict[str, Any],
         user_id: str | None,
-        *,
-        runtime_location: str = "local",
     ) -> dict[str, Any]:
-        if runtime_location == "remote":
-            # 阶段 A 远端只走 CPU 软件编码：不探测本地或远端 GPU。
-            plan = remote_cpu_gpu_plan()
-        elif not config.get("enabled", True):
+        if not config.get("enabled", True):
             plan = gpu_plan_without_probe(
                 config, reason="远程浏览器已关闭，未执行 GPU 探测"
             )
@@ -1431,98 +1349,15 @@ class BrowserContainerService:
             "runtime": self._gpu_runtime_summary(user_id),
         }
 
-    def _remote_availability(
-        self, config: dict[str, Any] | None = None, *, refresh: bool = False
-    ) -> dict[str, Any]:
-        """远程容器运行时可用性摘要（不含 SSH 私钥路径）。"""
-        resolved = config or self._config()
-        image = str(resolved.get("image") or DEFAULT_BROWSER_IMAGE)
-        remote_config = self._remote_config(resolved)
-        summary: dict[str, Any] = {}
-        if remote_config is not None:
-            summary = {
-                "ssh_target": remote_config.ssh_target,
-                "ssh_port": remote_config.ssh_port,
-                "proxy_host": remote_config.proxy_host,
-                "data_root": remote_config.data_root,
-                "home_root": remote_config.home_root,
-                "port_pool": remote_config.port_pool_text(),
-                "cpus": remote_config.cpus,
-                "memory_mb": remote_config.memory_mb,
-                "internal_base_url": remote_config.internal_base_url,
-            }
-        if remote_config is None:
-            missing = remote_config_missing_fields(resolved.get("remote") or {})
-            detail = f"（缺少：{'、'.join(missing)}）" if missing else ""
-            return {
-                "configured": False,
-                "available": False,
-                "reason": f"远程容器运行时尚未配置{detail}",
-                "image": image,
-                "image_present": False,
-                "runtime": None,
-                **summary,
-            }
-        cache_key = (remote_config.fingerprint(), image)
-        now = time.monotonic()
-        if not refresh:
-            with self._status_cache_lock:
-                cached = self._remote_status_cache.get(cache_key)
-            if cached is not None and now - cached[0] < 15.0:
-                return dict(cached[1])
-        runtime = self._remote_runtime_for_config(remote_config)
-        try:
-            status = dict(runtime.status())
-        except Exception as exc:
-            status = {
-                "available": False,
-                "runtime": "docker",
-                "message": f"远程容器运行时不可用：{sanitize_browser_text(str(exc), max_chars=300)}",
-            }
-        payload: dict[str, Any] = {
-            "configured": True,
-            "available": False,
-            "reason": "",
-            "image": image,
-            "image_present": False,
-            "runtime": status,
-            **summary,
-        }
-        if not status.get("available"):
-            payload["reason"] = str(status.get("message") or "远程容器运行时不可用")
-        else:
-            try:
-                present = bool(runtime.image_exists(image))
-            except Exception:
-                present = False
-            payload["image_present"] = present
-            if not present:
-                pull_cli = "podman" if str(status.get("runtime") or "docker") == "podman" else "docker"
-                payload["reason"] = f"远程浏览器镜像未就绪，请在远程主机执行 {pull_cli} pull {image}"
-            else:
-                payload["available"] = True
-        with self._status_cache_lock:
-            self._remote_status_cache[cache_key] = (now, dict(payload))
-        return payload
-
-    def remote_availability(self, actor: str, *, refresh: bool = True) -> dict[str, Any]:
-        """管理端远程容器运行时状态摘要；仅管理员可读。"""
-        from agent_bridge.core.domain import require_admin_user
-
-        require_admin_user(actor, self.admins)
-        return self._remote_availability(refresh=refresh)
-
     def availability(self, *, user_id: str | None = None) -> dict[str, Any]:
         """入口降级判断：配置开关、容器运行时与镜像是否就绪。
 
         ``gpu.plan`` 是下次启动计划摘要；传入 ``user_id`` 时 ``gpu.runtime``
         返回该用户最新持久化运行态（实际生效模式、回退标记与原因）。
-        用户选择远程且管理员配置完整时按远程运行时判断；远程未配置时回退本地。
         """
         config = self._config()
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
-        location, remote_config = self._effective_runtime_location(user_id, config)
-        gpu = self._gpu_availability(config, user_id, runtime_location=location)
+        gpu = self._gpu_availability(config, user_id)
         if not config.get("enabled", True):
             return {
                 "available": False,
@@ -1531,41 +1366,6 @@ class BrowserContainerService:
                 "image": image,
                 "docker": self.docker_status(),
                 "gpu": gpu,
-                "runtime_location": location,
-                "remote": {"configured": remote_config is not None},
-            }
-        if location == "remote":
-            remote = self._remote_availability(config)
-            if not remote.get("available"):
-                return {
-                    "available": False,
-                    "enabled": True,
-                    "reason": str(remote.get("reason") or "远程容器运行时不可用"),
-                    "image": image,
-                    "image_present": bool(remote.get("image_present")),
-                    "docker": remote.get("runtime") or {"available": False},
-                    "gpu": gpu,
-                    "runtime_location": "remote",
-                    "remote": {
-                        key: value
-                        for key, value in remote.items()
-                        if key != "runtime"
-                    },
-                }
-            return {
-                "available": True,
-                "enabled": True,
-                "reason": "",
-                "image": image,
-                "image_present": True,
-                "docker": remote.get("runtime") or {"available": True},
-                "gpu": gpu,
-                "runtime_location": "remote",
-                "remote": {
-                    key: value
-                    for key, value in remote.items()
-                    if key != "runtime"
-                },
             }
         docker = self.docker_status()
         kind = "podman" if str(docker.get("runtime") or "docker") == "podman" else "docker"
@@ -1574,8 +1374,6 @@ class BrowserContainerService:
             "enabled": True,
             "image": image,
             "gpu": gpu,
-            "runtime_location": "local",
-            "remote": {"configured": self._remote_config(config) is not None},
         }
         if not docker.get("available"):
             return {
@@ -1610,195 +1408,6 @@ class BrowserContainerService:
             raise ValidationError(str(availability.get("reason") or "远程浏览器已在系统管理中关闭"))
         raise BackendUnavailable(str(availability.get("reason") or "远程浏览器不可用"))
 
-    # -- 远程运行时存储与代理目标 --
-
-    def _remote_user_paths(
-        self, user_id: str, remote_config: RemoteBrowserConfig, linux_user: str
-    ) -> dict[str, str]:
-        user_key = _user_path_key(user_id)
-        managed = remote_managed_paths(remote_config.data_root, user_key)
-        return {
-            **managed,
-            "user_key": user_key,
-            "home_mount_source": remote_home_mount_source(remote_config.home_root, linux_user),
-            "download_host_dir": remote_download_host_dir(
-                remote_config.home_root, linux_user, user_id
-            ),
-        }
-
-    def _prepare_remote_storage(
-        self,
-        user_id: str,
-        remote_config: RemoteBrowserConfig,
-        runtime,
-        identity,
-        *,
-        linux_user: str,
-        download_dir: Path,
-        secret_password: str | None = None,
-    ) -> dict[str, str]:
-        """在远端创建受管目录并写入下载策略、wm-rc.xml 与可选密钥文件。"""
-        paths = self._remote_user_paths(user_id, remote_config, linux_user)
-        try:
-            runtime.ensure_root_dir(remote_config.data_root, create=True, mode=0o755)
-            runtime.ensure_subdir(
-                remote_config.data_root,
-                [BROWSER_REMOTE_PROFILE_SUBDIR],
-                uid=identity.uid,
-                gid=identity.gid,
-                mode=0o700,
-            )
-            runtime.ensure_subdir(
-                remote_config.data_root,
-                [BROWSER_REMOTE_PROFILE_SUBDIR, paths["user_key"]],
-                uid=identity.uid,
-                gid=identity.gid,
-                mode=0o700,
-            )
-            runtime.ensure_subdir(
-                remote_config.data_root,
-                [BROWSER_REMOTE_POLICY_SUBDIR],
-                uid=identity.uid,
-                gid=identity.gid,
-                mode=0o700,
-            )
-            runtime.ensure_subdir(
-                remote_config.data_root,
-                [BROWSER_REMOTE_POLICY_SUBDIR, paths["user_key"]],
-                uid=identity.uid,
-                gid=identity.gid,
-                mode=0o700,
-            )
-            runtime.ensure_root_dir(remote_config.home_root, create=False)
-            for segments in (
-                [linux_user],
-                [linux_user, user_id],
-                [linux_user, user_id, BROWSER_DOWNLOAD_DIRNAME],
-            ):
-                runtime.ensure_subdir(
-                    remote_config.home_root,
-                    segments,
-                    uid=identity.uid,
-                    gid=identity.gid,
-                    mode=0o700,
-                )
-            policy_payload = json.dumps(
-                browser_download_policy(download_dir), ensure_ascii=False, sort_keys=True
-            )
-            runtime.write_managed_file(
-                f"{paths['policy_dir']}/{BROWSER_DOWNLOAD_POLICY_FILENAME}",
-                policy_payload,
-                root=remote_config.data_root,
-                uid=identity.uid,
-                gid=identity.gid,
-                mode=0o600,
-                action="写入远端下载策略",
-            )
-            runtime.write_managed_file(
-                paths["wm_rc_file"],
-                browser_wm_rc_xml(),
-                root=remote_config.data_root,
-                uid=identity.uid,
-                gid=identity.gid,
-                mode=0o644,
-                action="写入远端窗口管理器配置",
-            )
-            runtime.write_managed_file(
-                paths["ua_launch_file"],
-                browser_ua_launch_script(),
-                root=remote_config.data_root,
-                uid=identity.uid,
-                gid=identity.gid,
-                mode=0o644,
-                action="写入远端 Chromium UA 启动脚本",
-            )
-            if secret_password is not None:
-                runtime.ensure_subdir(
-                    remote_config.data_root,
-                    [BROWSER_REMOTE_SECRET_SUBDIR],
-                    uid=identity.uid,
-                    gid=identity.gid,
-                    mode=0o700,
-                )
-                runtime.write_managed_file(
-                    paths["secret_file"],
-                    secret_password,
-                    root=remote_config.data_root,
-                    uid=identity.uid,
-                    gid=identity.gid,
-                    mode=0o600,
-                    action="写入远端 Selkies 密钥",
-                )
-        except RemoteCommandError as exc:
-            if exc.unsafe:
-                raise ValidationError(f"远程浏览器{exc.message}") from exc
-            raise BackendUnavailable(f"准备远程浏览器存储失败：{exc.message}") from exc
-        except ValidationError:
-            raise
-        return paths
-
-    def _remove_remote_managed_files(self, runtime, state: dict[str, Any]) -> None:
-        """尽力清理远端 Selkies 密钥与下载策略目录；/config 持久目录保留。"""
-        data_root = str(state.get("remote_data_root") or "")
-        if not data_root:
-            return
-        policy_dir = str(state.get("download_policy_dir") or "")
-        secret_file = str(state.get("secret_file") or "")
-        for path, recursive in ((secret_file, False), (policy_dir, True)):
-            if not path:
-                continue
-            try:
-                runtime.remove_managed_path(path, root=data_root, recursive=recursive)
-            except Exception as exc:
-                logger.warning(
-                    "清理远端浏览器受管文件失败 user=%s path=%s 原因=%s",
-                    state.get("user_id"),
-                    path,
-                    sanitize_browser_text(str(exc), max_chars=200),
-                )
-
-    @staticmethod
-    def _state_service_port(state: dict[str, Any]) -> int:
-        """取状态的 Selkies 服务端口；远端优先 remote_port 以兼容旧隧道状态。"""
-        if state.get("runtime_kind") == "remote":
-            return int(state.get("remote_port") or state.get("port") or 0)
-        return int(state.get("port") or 0)
-
-    def _state_proxy_target(
-        self, state: dict[str, Any], *, remote_config: RemoteBrowserConfig | None = None
-    ) -> str:
-        """解析代理/探测 target：本地回环，远端为直连的远端主机端口。"""
-        if state.get("runtime_kind") != "remote":
-            port = int(state.get("port") or 0)
-            return f"http://127.0.0.1:{port}" if port > 0 else ""
-        stored = str(state.get("remote_proxy_target") or "").strip()
-        if stored:
-            return stored
-        port = self._state_service_port(state)
-        if port <= 0:
-            return ""
-        host = str(state.get("remote_proxy_host") or "").strip()
-        if not host:
-            try:
-                config = remote_config or RemoteBrowserConfig.from_state(
-                    state, known_hosts_path=self._known_hosts_path()
-                )
-                host = config.proxy_host
-            except Exception:
-                host = ""
-        if not host:
-            return ""
-        return f"http://{host}:{port}"
-
-    @staticmethod
-    def _drop_legacy_state_fields(state: dict[str, Any]) -> dict[str, Any]:
-        """读取旧状态时忽略已移除的 SSH 本地转发字段（不终止任何进程）。"""
-        if state.pop("tunnel_pid", None) is not None:
-            logger.debug(
-                "忽略旧版远程浏览器状态中的 SSH 隧道字段 user=%s", state.get("user_id")
-            )
-        return state
-
     # -- 会话入口 --
 
     def ensure_session(
@@ -1819,13 +1428,6 @@ class BrowserContainerService:
         target_path = _validate_next_path(target_path)
         config = self._config()
         self.require_available(normalized_user)
-        location, remote_config = self._effective_runtime_location(normalized_user, config)
-        is_remote = location == "remote" and remote_config is not None
-        runtime = (
-            self._remote_runtime_for_config(remote_config)
-            if is_remote and remote_config is not None
-            else self._docker
-        )
         group_key = self._access.actor_group_key(normalized_user, required=True)
         group_config = self._configs.group_config_for_runtime(group_key)
         if group_config is None:
@@ -1833,20 +1435,12 @@ class BrowserContainerService:
         linux_user = str(group_config.get("linux_user") or group_key)
         identity = resolve_linux_identity(linux_user, self._passwd_lookup)
         home = identity.home
-        if is_remote:
-            if not home.is_absolute():
-                raise ValidationError(f"Linux 用户 {linux_user} 的 home 目录路径不合法：{home}")
-        elif not home.exists() or not home.is_dir():
+        if not home.exists() or not home.is_dir():
             raise ValidationError(f"Linux 用户 {linux_user} 的 home 目录不存在：{home}")
-        # download_dir 始终是容器内路径；远程模式下挂载源由远端 home 根路径拼接。
         download_dir = browser_download_dir(home, normalized_user)
         target_key = f"{agent}:{scope}:{profile_key or ''}:{runtime_started_at or ''}"
-        if is_remote and remote_config is not None:
-            internal_base = remote_config.internal_base_url
-            gpu_plan = remote_cpu_gpu_plan()
-        else:
-            internal_base = self._internal_base_url(config)
-            gpu_plan = self._gpu_plan(config)
+        internal_base = self._internal_base_url(config)
+        gpu_plan = self._gpu_plan(config)
         chrome_spki = self._chrome_cert_spki(internal_base)
         insecure_origin = chromium_insecure_secure_origin(internal_base)
         resolution = self._configs.browser_resolution_for_user(normalized_user)
@@ -1858,8 +1452,6 @@ class BrowserContainerService:
             download_dir=download_dir,
             gpu_plan=gpu_plan,
             resolution=resolution,
-            runtime_location=location,
-            remote_config=remote_config,
         )
 
         user_lock = self._user_lock(normalized_user)
@@ -1880,24 +1472,13 @@ class BrowserContainerService:
                     linux_user=linux_user,
                     config_digest=config_digest,
                     gpu_plan=gpu_plan,
-                    runtime_location=location,
                 )
                 if compatible and not self.is_stopping(normalized_user):
-                    if is_remote and remote_config is not None:
-                        self._prepare_remote_storage(
-                            normalized_user,
-                            remote_config,
-                            runtime,
-                            identity,
-                            linux_user=linux_user,
-                            download_dir=download_dir,
-                        )
-                    else:
-                        self._prepare_browser_storage(
-                            normalized_user,
-                            download_dir=download_dir,
-                            identity=identity,
-                        )
+                    self._prepare_browser_storage(
+                        normalized_user,
+                        download_dir=download_dir,
+                        identity=identity,
+                    )
                     if (
                         state.get("target_key") == target_key
                         and state.get("target_path") == target_path
@@ -1905,11 +1486,10 @@ class BrowserContainerService:
                         with self._lock:
                             self._touch_state_locked(normalized_user, state)
                         logger.info(
-                            "远程浏览器复用存量容器 user=%s container=%s port=%s runtime=%s target=%s",
+                            "远程浏览器复用存量容器 user=%s container=%s port=%s target=%s",
                             normalized_user,
                             state.get("container_id"),
                             state.get("port"),
-                            location,
                             target_key,
                         )
                         return self._session_payload(state)
@@ -1939,14 +1519,11 @@ class BrowserContainerService:
                 if state is not None:
                     self._stop_user_container(normalized_user, strict=True)
                     self._tickets.revoke_for_user(normalized_user)
-                if is_remote and remote_config is not None:
-                    policy_dir = None
-                else:
-                    policy_dir = self._prepare_browser_storage(
-                        normalized_user,
-                        download_dir=download_dir,
-                        identity=identity,
-                    )
+                policy_dir = self._prepare_browser_storage(
+                    normalized_user,
+                    download_dir=download_dir,
+                    identity=identity,
+                )
                 try:
                     state = self._start_container(
                         normalized_user,
@@ -1969,13 +1546,9 @@ class BrowserContainerService:
                         insecure_origin=insecure_origin,
                         gpu_plan=gpu_plan,
                         resolution=resolution,
-                        runtime_location=location,
-                        remote_config=remote_config,
-                        runtime=runtime,
                     )
                 except Exception:
-                    if not is_remote:
-                        self._remove_download_policy(normalized_user)
+                    self._remove_download_policy(normalized_user)
                     raise
                 return self._session_payload(state)
 
@@ -2019,7 +1592,7 @@ class BrowserContainerService:
             return None
 
         ref = str(state.get("container_id") or state.get("container_name") or "")
-        port = self._state_service_port(state)
+        port = int(state.get("port") or 0)
         if not ref or port <= 0:
             self._stop_user_container(normalized_user, strict=False)
             return None
@@ -2042,60 +1615,15 @@ class BrowserContainerService:
                 return None
             state = current
             ref = str(state.get("container_id") or state.get("container_name") or "")
-            port = self._state_service_port(state)
+            port = int(state.get("port") or 0)
             if not ref or port <= 0:
                 self._stop_user_container(normalized_user, strict=False)
                 return None
-            state_runtime = str(state.get("runtime_kind") or "local")
-            runtime = self._runtime_for_state(state)
-            alive = self._container_alive(state)
-            if state_runtime == "remote":
-                if not alive:
-                    # 远端不可达与容器确实不存在要区分：SSH/远端运行时不可达时保留
-                    # 本地状态，避免瞬时网络故障误删状态或其他用户容器。
-                    try:
-                        remote_status = runtime.status()
-                    except Exception as exc:
-                        remote_status = {
-                            "available": False,
-                            "message": sanitize_browser_text(str(exc), max_chars=200),
-                        }
-                    if not remote_status.get("available"):
-                        logger.warning(
-                            "远程浏览器远端运行时不可达，保留状态不清理 user=%s container=%s 原因=%s",
-                            normalized_user,
-                            ref,
-                            str(remote_status.get("message") or "远程运行时不可用")[:200],
-                        )
-                        return None
-                    logger.info(
-                        "远程浏览器远端容器不可用，清理状态 user=%s container=%s",
-                        normalized_user,
-                        ref,
-                    )
-                    self._stop_user_container(normalized_user, strict=False)
-                    return None
-                if not self._probe(port, state):
-                    logger.info(
-                        "远程浏览器远端容器探测失败，清理状态 user=%s container=%s",
-                        normalized_user,
-                        ref,
-                    )
-                    self._stop_user_container(normalized_user, strict=False)
-                    return None
-            elif not alive or not self._probe(port, state):
+            if not self._container_alive(state) or not self._probe(port, state):
                 logger.info("远程浏览器容器不可用，清理状态 user=%s container=%s", normalized_user, ref)
                 self._stop_user_container(normalized_user, strict=False)
                 return None
-            target = self._state_proxy_target(state)
-            if not target:
-                logger.warning(
-                    "远程浏览器缺少可用代理目标，清理状态 user=%s container=%s",
-                    normalized_user,
-                    ref,
-                )
-                self._stop_user_container(normalized_user, strict=False)
-                return None
+            target = f"http://127.0.0.1:{port}"
             password = str(state.get("selkies_password") or "")
             authorization = _basic_auth_header(password) if password else ""
             info = {"target": target, "authorization": authorization}
@@ -2127,8 +1655,9 @@ class BrowserContainerService:
             return None
         if cached.get("password") != state.get("selkies_password"):
             return None
-        target = self._state_proxy_target(state)
-        if not target or cached.get("target") != target:
+        port = int(state.get("port") or 0)
+        target = f"http://127.0.0.1:{port}"
+        if port <= 0 or cached.get("target") != target:
             return None
         return {"target": target, "authorization": str(cached.get("authorization") or "")}
 
@@ -2185,12 +1714,11 @@ class BrowserContainerService:
             "last_access_at": None,
             "idle_minutes": None,
             "browser_url": BROWSER_PROXY_PREFIX + "/",
-            "runtime_location": self._effective_runtime_location(normalized_user)[0],
         }
         if not state:
             return payload
         alive = self._container_alive(state)
-        port = self._state_service_port(state)
+        port = int(state.get("port") or 0)
         started_at = float(state.get("started_at") or 0.0)
         last_access_at = float(state.get("last_access_at") or started_at)
         if alive and self._probe(port, state):
@@ -2210,7 +1738,6 @@ class BrowserContainerService:
             "started_at": utc_iso_from_epoch(started_at),
             "last_access_at": utc_iso_from_epoch(last_access_at),
             "idle_minutes": round(max(0.0, time.time() - last_access_at) / 60.0, 1),
-            "runtime_location": str(state.get("runtime_kind") or "local"),
         })
         return payload
 
@@ -2220,26 +1747,16 @@ class BrowserContainerService:
     def consume_bootstrap_ticket(self, token: str) -> dict[str, Any] | None:
         return self._tickets.consume(token)
 
-    def _bootstrap_internal_base(self, user_id: str | None = None) -> str:
-        """解析引导页实际使用的内部访问地址：远程用户用其远端 internal_base_url。"""
-        config = self._config()
-        if user_id:
-            location, remote_config = self._effective_runtime_location(user_id, config)
-            if location == "remote" and remote_config is not None:
-                return remote_config.internal_base_url
-        return self._internal_base_url(config)
-
-    def session_cookie_secure(self, user_id: str | None = None) -> bool:
+    def session_cookie_secure(self) -> bool:
         """容器内浏览器访问 Agent Bridge 的实际地址为 HTTPS 时，SSO Cookie 才加 Secure。"""
-        return self._bootstrap_internal_base(user_id).strip().lower().startswith("https://")
+        return self._internal_base_url(self._config()).strip().lower().startswith("https://")
 
     def bootstrap_cookie_secure(self, entry: dict[str, Any]) -> bool:
         """引导票据优先使用签发时记录的 Secure 标志；旧票据按用户实际地址推导。"""
         recorded = entry.get("cookie_secure")
         if recorded is not None:
             return bool(recorded)
-        user_id = str(entry.get("user_id") or "") or None
-        return self.session_cookie_secure(user_id)
+        return self.session_cookie_secure()
 
     # -- 容器启动与停止 --
 
@@ -2278,36 +1795,24 @@ class BrowserContainerService:
         download_dir: Path,
         gpu_plan: dict[str, Any] | None = None,
         resolution: str | None = None,
-        runtime_location: str = "local",
-        remote_config: RemoteBrowserConfig | None = None,
     ) -> str:
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
         normalized_resolution = normalize_browser_resolution(
             resolution or DEFAULT_BROWSER_RESOLUTION
         )
-        is_remote = runtime_location == "remote" and remote_config is not None
-        if is_remote and remote_config is not None:
-            # 阶段 A 远端固定 CPU：GPU 配置变化不影响远端容器；远程连接/路径/资源
-            # 或内部地址变化会进入 digest 并触发重建。
-            gpu = {"mode": "off", "method": "auto", "device": ""}
-            memory_mb = int(remote_config.memory_mb)
-            cpus = int(remote_config.cpus)
-            remote_digest = remote_config.digest_fields()
-        else:
-            gpu = (
-                gpu_requested_fields(config)
-                if gpu_plan is None
-                else {
-                    "mode": str(gpu_plan.get("requested_mode") or DEFAULT_BROWSER_GPU_MODE),
-                    "method": str(gpu_plan.get("requested_method") or DEFAULT_BROWSER_GPU_METHOD),
-                    "device": str(gpu_plan.get("requested_device") or ""),
-                }
-            )
-            memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
-            cpus = int(config.get("cpus") or DEFAULT_BROWSER_CPUS)
-            remote_digest = None
+        gpu = (
+            gpu_requested_fields(config)
+            if gpu_plan is None
+            else {
+                "mode": str(gpu_plan.get("requested_mode") or DEFAULT_BROWSER_GPU_MODE),
+                "method": str(gpu_plan.get("requested_method") or DEFAULT_BROWSER_GPU_METHOD),
+                "device": str(gpu_plan.get("requested_device") or ""),
+            }
+        )
+        memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
+        cpus = int(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         payload = {
-            "runtime_kind": "remote" if is_remote else "local",
+            "runtime_kind": "local",
             "image": image,
             "memory_mb": memory_mb,
             "cpus": cpus,
@@ -2329,9 +1834,6 @@ class BrowserContainerService:
             # 用户分辨率偏好纳入 digest：偏好变化后下次进入必须重建容器，
             # 容器运行期间不热改分辨率。
             "resolution": normalized_resolution,
-            # 远程连接、远端路径与资源参数纳入 digest；切换运行位置或远端配置
-            # 变化后旧容器不再兼容，按新运行时重建。
-            "remote": remote_digest,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -2353,17 +1855,14 @@ class BrowserContainerService:
         linux_user: str,
         config_digest: str,
         gpu_plan: dict[str, Any] | None = None,
-        runtime_location: str = "local",
     ) -> bool:
         """容器本身是否仍可复用（不含工作台目标）。
 
         目标（agent/scope/profile/runtime_started_at/target_path）变化只切换页面，
-        不重建容器；group_key、linux_user、运行位置、镜像/资源/内部地址/证书 SPKI/
+        不重建容器；group_key、linux_user、镜像/资源/内部地址/证书 SPKI/
         GPU 生效状态变化或容器不存活/不健康时仍需重建。
         """
         if not state:
-            return False
-        if str(state.get("runtime_kind") or "local") != runtime_location:
             return False
         if state.get("group_key") != group_key or state.get("linux_user") != linux_user:
             return False
@@ -2373,7 +1872,7 @@ class BrowserContainerService:
             return False
         if not state.get("selkies_password") or not state.get("secret_file"):
             return False
-        port = self._state_service_port(state)
+        port = int(state.get("port") or 0)
         if port <= 0:
             return False
         return self._container_alive(state) and self._probe(port, state)
@@ -2439,10 +1938,9 @@ class BrowserContainerService:
         bootstrap_url = (
             f"{internal_base}{BROWSER_BOOTSTRAP_PATH}?ticket={quote(ticket, safe='')}"
         )
-        runtime = self._runtime_for_state(state)
         try:
             opened = bool(
-                runtime.open_url(
+                self._docker.open_url(
                     ref,
                     bootstrap_url,
                     uid=identity.uid,
@@ -2519,56 +2017,23 @@ class BrowserContainerService:
         insecure_origin: str | None = None,
         gpu_plan: dict[str, Any] | None = None,
         resolution: str = DEFAULT_BROWSER_RESOLUTION,
-        runtime_location: str = "local",
-        remote_config: RemoteBrowserConfig | None = None,
-        runtime=None,
     ) -> dict[str, Any]:
         total_started = time.monotonic()
-        is_remote = runtime_location == "remote" and remote_config is not None
-        if is_remote and remote_config is not None:
-            runtime = runtime or self._remote_runtime_for_config(remote_config)
-            effective_config = {
-                **config,
-                "memory_mb": remote_config.memory_mb,
-                "cpus": remote_config.cpus,
-                "internal_base_url": remote_config.internal_base_url,
-            }
-            gpu_plan = remote_cpu_gpu_plan()
-            runtime_kind = runtime.runtime_kind()
-        else:
-            runtime = runtime or self._docker
-            effective_config = config
-            gpu_mode = config.get("gpu_mode") or DEFAULT_BROWSER_GPU_MODE
-            gpu_plan = gpu_plan or plan_browser_gpu(
-                mode=gpu_mode,
-                device=config.get("gpu_device") or "",
-                method=config.get("gpu_method") or DEFAULT_BROWSER_GPU_METHOD,
-                runtime_kind=self._runtime_kind(),
-                capabilities=self._gpu_capabilities(gpu_mode),
-            )
-            runtime_kind = self._runtime_kind()
+        gpu_mode = config.get("gpu_mode") or DEFAULT_BROWSER_GPU_MODE
+        gpu_plan = gpu_plan or plan_browser_gpu(
+            mode=gpu_mode,
+            device=config.get("gpu_device") or "",
+            method=config.get("gpu_method") or DEFAULT_BROWSER_GPU_METHOD,
+            runtime_kind=self._runtime_kind(),
+            capabilities=self._gpu_capabilities(gpu_mode),
+        )
+        runtime_kind = self._runtime_kind()
         image = str(config.get("image") or DEFAULT_BROWSER_IMAGE)
-        memory_mb = int(effective_config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
-        cpus = int(effective_config.get("cpus") or DEFAULT_BROWSER_CPUS)
+        memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
+        cpus = int(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         password = secrets.token_urlsafe(32)
-        remote_paths: dict[str, str] = {}
-        if is_remote and remote_config is not None:
-            remote_paths = self._remote_user_paths(user_id, remote_config, linux_user)
-            config_dir_value = remote_paths["profile_dir"]
-            secret_path_value = remote_paths["secret_file"]
-            policy_dir_value = remote_paths["policy_dir"]
-            wm_rc_value: str | Path = remote_paths["wm_rc_file"]
-            ua_launch_value: str | Path = remote_paths["ua_launch_file"]
-            home_mount_source: str | Path = remote_paths["home_mount_source"]
-        else:
-            config_dir = self._profile_dir(user_id)
-            secret_path = self._secret_path(user_id)
-            config_dir_value = config_dir
-            secret_path_value = secret_path
-            policy_dir_value = policy_dir
-            wm_rc_value = None
-            ua_launch_value = None
-            home_mount_source = identity.home
+        config_dir = self._profile_dir(user_id)
+        secret_path = self._secret_path(user_id)
         with self._lock:
             self._autostart_suppressed_until.pop(user_id, None)
         container_name = self._container_name(user_id)
@@ -2585,7 +2050,7 @@ class BrowserContainerService:
             "target_path": target_path,
             "target_key": target_key,
             "image": image,
-            "runtime_kind": "remote" if is_remote else "local",
+            "runtime_kind": "local",
             "container_runtime": runtime_kind,
             "memory_mb": memory_mb,
             "cpus": cpus,
@@ -2595,10 +2060,10 @@ class BrowserContainerService:
             "container_name": container_name,
             "container_id": None,
             "port": None,
-            "config_dir": str(config_dir_value),
-            "secret_file": str(secret_path_value),
+            "config_dir": str(config_dir),
+            "secret_file": str(secret_path),
             "download_dir": str(download_dir),
-            "download_policy_dir": str(policy_dir_value),
+            "download_policy_dir": str(policy_dir),
             "file_manager_path": str(download_dir),
             "resolution": normalize_browser_resolution(resolution),
             "selkies_password": password,
@@ -2607,14 +2072,6 @@ class BrowserContainerService:
             "last_access_at": now,
             **self._gpu_state_fields(gpu_plan),
         }
-        if is_remote and remote_config is not None:
-            state.update(remote_config.state_fields())
-            state.update({
-                "home_mount_source": str(home_mount_source),
-                "wm_rc_file": str(wm_rc_value),
-                "remote_port": None,
-                "remote_proxy_target": "",
-            })
         # 端口选择、并发槽位预留与初始状态写入必须在同一把服务锁内完成：
         # 不同用户并发首次进入时不会选到同一端口，状态文件也先占住端口。
         with self._lock:
@@ -2630,55 +2087,19 @@ class BrowserContainerService:
                 raise ValidationError(
                     f"远程浏览器并发实例已达上限（{limit}），请稍后重试或等待空闲实例回收"
                 )
-            if is_remote and remote_config is not None:
-                # 远程模式：直连远端发布端口，只从远端端口池分配一个端口；
-                # 代理、探测与容器 SELKIES_ALLOWED_ORIGINS 共用同一个远端 target。
-                port = self._available_remote_port_locked(remote_config)
-                state["port"] = port
-                state["remote_port"] = port
-                state["remote_proxy_target"] = remote_config.proxy_target(port)
-                publish_port = port
-            else:
-                port = self._available_port_locked()
-                state["port"] = port
-                publish_port = port
-            state["publish_port"] = publish_port
-            self._starting.add(user_id)
+            port = self._available_port_locked()
+            state["port"] = port
+            self._archive_retired_remote_state(user_id)
             self._write_state(user_id, state)
+            self._starting.add(user_id)
             self._mark_managed()
         container_id: str | None = None
         try:
-            if is_remote and remote_config is not None:
-                if remote_config is not None and self._remote_publish_port_busy(
-                    runtime, publish_port
-                ):
-                    port = self._reallocate_remote_publish_port(
-                        user_id, state, remote_config, runtime, busy_port=publish_port
-                    )
-                    publish_port = port
-                remote_paths = self._prepare_remote_storage(
-                    user_id,
-                    remote_config,
-                    runtime,
-                    identity,
-                    linux_user=linux_user,
-                    download_dir=download_dir,
-                    secret_password=password,
-                )
-                config_dir_value = remote_paths["profile_dir"]
-                secret_path_value = remote_paths["secret_file"]
-                policy_dir_value = remote_paths["policy_dir"]
-                wm_rc_value = remote_paths["wm_rc_file"]
-                ua_launch_value = remote_paths["ua_launch_file"]
-                home_mount_source = remote_paths["home_mount_source"]
-                self._safe_remove(container_name, runtime=runtime)
-                runtime.ensure_network(network_name, labels=self._network_labels())
-            else:
-                self._prepare_profile_dir(config_dir, identity)
-                self._write_secret_file(user_id, password, identity)
-                # 同名遗留容器（例如状态文件丢失）先移除，避免 docker run 名称冲突。
-                self._safe_remove(container_name)
-                self._docker.ensure_network(network_name, labels=self._network_labels())
+            self._prepare_profile_dir(config_dir, identity)
+            self._write_secret_file(user_id, password, identity)
+            # 同名遗留容器（例如状态文件丢失）先移除，避免 docker run 名称冲突。
+            self._safe_remove(container_name)
+            self._docker.ensure_network(network_name, labels=self._network_labels())
             # 把「启动容器 + 等待就绪」作为一个整体重试单元：GPU 参数下无论
             # run 抛错、容器启动后退出还是就绪超时，都清理后以纯 CPU 参数重试一次。
             attempt_plan = gpu_plan
@@ -2698,39 +2119,26 @@ class BrowserContainerService:
                     image=image,
                     port=port,
                     identity=identity,
-                    config_dir=config_dir_value,
-                    secret_file=secret_path_value,
-                    policy_dir=policy_dir_value,
+                    config_dir=config_dir,
+                    secret_file=secret_path,
+                    policy_dir=policy_dir,
                     download_dir=download_dir,
                     network_name=network_name,
                     bootstrap_url=bootstrap_url,
                     user_id=user_id,
-                    config=effective_config,
+                    config=config,
                     chrome_spki=chrome_spki,
                     insecure_origin=insecure_origin,
                     gpu_plan=attempt_plan,
                     resolution=resolution,
-                    runtime_location="remote" if is_remote else "local",
-                    home_mount_source=home_mount_source,
-                    publish_port=publish_port,
-                    target_port=port,
-                    wm_rc_path=wm_rc_value,
-                    ua_launch_path=ua_launch_value,
-                    remote_proxy_host=(
-                        remote_config.proxy_host
-                        if is_remote and remote_config is not None
-                        else None
-                    ),
                 )
                 logger.info(
-                    "远程浏览器容器开始启动 user=%s runtime=%s location=%s image=%s port=%s remote_port=%s config_dir=%s linux_user=%s network=%s download_dir=%s gpu_mode=%s gpu_effective=%s gpu_method=%s gpu_device=%s",
+                    "远程浏览器容器开始启动 user=%s runtime=%s image=%s port=%s config_dir=%s linux_user=%s network=%s download_dir=%s gpu_mode=%s gpu_effective=%s gpu_method=%s gpu_device=%s",
                     user_id,
                     runtime_kind,
-                    "remote" if is_remote else "local",
                     image,
                     port,
-                    state.get("remote_port") or "-",
-                    config_dir_value,
+                    config_dir,
                     linux_user,
                     network_name,
                     download_dir,
@@ -2740,13 +2148,11 @@ class BrowserContainerService:
                     attempt_plan.get("device") or "-",
                 )
                 try:
-                    container_id = runtime.run_detached(args, timeout=120.0)
-                except (BrowserContainerError, RemoteCommandError) as exc:
+                    container_id = self._docker.run_detached(args, timeout=120.0)
+                except BrowserContainerError as exc:
                     container_id = None
                     if not attempt_plan.get("hardware") or fallback_used:
                         self._tickets.revoke(ticket)
-                        if isinstance(exc, RemoteCommandError):
-                            raise BrowserContainerError(str(exc)) from exc
                         raise
                     failure = sanitize_browser_text(str(exc), max_chars=240)
                     fallback_reason = f"GPU 容器启动失败，已回退 CPU 编码：{failure}"
@@ -2761,7 +2167,7 @@ class BrowserContainerService:
                     )
                     # 失败尝试的引导票据立即作废，不留在内存注册表等待 TTL。
                     self._tickets.revoke(ticket)
-                    self._discard_attempt_container(None, container_name, runtime=runtime)
+                    self._discard_attempt_container(None, container_name)
                     attempt_plan = cpu_fallback_gpu_plan(attempt_plan, fallback_reason)
                     state.update(self._gpu_state_fields(attempt_plan, fallback=True))
                     fallback_used = True
@@ -2774,7 +2180,7 @@ class BrowserContainerService:
                     self._write_state(user_id, state)
                 if self._wait_until_ready(port, state):
                     break
-                tail = runtime.logs(container_id, lines=30) if hasattr(runtime, "logs") else ""
+                tail = self._docker.logs(container_id, lines=30) if hasattr(self._docker, "logs") else ""
                 detail = f"，日志尾部：{tail}" if tail else ""
                 if not attempt_plan.get("hardware") or fallback_used:
                     # 最终失败交给外层清理当前容器与状态；未消费票据同时作废。
@@ -2796,7 +2202,7 @@ class BrowserContainerService:
                 )
                 # 未就绪 GPU 尝试的引导票据立即作废，回退重试再签发新票据。
                 self._tickets.revoke(ticket)
-                self._discard_attempt_container(container_id, container_name, runtime=runtime)
+                self._discard_attempt_container(container_id, container_name)
                 container_id = None
                 attempt_plan = cpu_fallback_gpu_plan(attempt_plan, fallback_reason)
                 state.update(self._gpu_state_fields(attempt_plan, fallback=True))
@@ -2810,18 +2216,17 @@ class BrowserContainerService:
                 self._write_state(user_id, state)
                 self._target_cache.pop(user_id, None)
             logger.info(
-                "远程浏览器容器已就绪 user=%s container=%s port=%s location=%s 耗时=%.1fs",
+                "远程浏览器容器已就绪 user=%s container=%s port=%s 耗时=%.1fs",
                 user_id,
                 container_id,
                 port,
-                "remote" if is_remote else "local",
                 time.monotonic() - total_started,
             )
             return state
         except (BackendUnavailable, ValidationError):
             self._cleanup_failed_start(user_id, container_id)
             raise
-        except (BrowserContainerError, RemoteCommandError) as exc:
+        except BrowserContainerError as exc:
             self._cleanup_failed_start(user_id, container_id)
             logger.error("远程浏览器容器启动失败 user=%s 原因=%s", user_id, exc)
             raise BackendUnavailable(str(exc)) from exc
@@ -2835,26 +2240,6 @@ class BrowserContainerService:
                 self._starting.discard(user_id)
 
     def _cleanup_failed_start(self, user_id: str, container_id: str | None) -> None:
-        state = self._read_state(user_id)
-        if state and state.get("runtime_kind") == "remote":
-            runtime = self._runtime_for_state(state)
-            ref = container_id or self._container_name(user_id)
-            if ref:
-                try:
-                    runtime.remove(ref)
-                except Exception:
-                    logger.warning(
-                        "清理启动失败的远程浏览器容器失败 user=%s container=%s",
-                        user_id,
-                        ref,
-                        exc_info=True,
-                    )
-            self._remove_remote_managed_files(runtime, state)
-            with self._lock:
-                self._target_cache.pop(user_id, None)
-                self._remove_state(user_id)
-            self._tickets.revoke_for_user(user_id)
-            return
         if container_id:
             try:
                 self._docker.remove(container_id)
@@ -2870,20 +2255,19 @@ class BrowserContainerService:
         self._tickets.revoke_for_user(user_id)
 
     def _discard_attempt_container(
-        self, container_id: str | None, container_name: str, *, runtime=None
+        self, container_id: str | None, container_name: str
     ) -> None:
         """清理本轮未就绪的启动尝试，确保重试前容器与名称已释放。"""
-        runtime = runtime or self._docker
         if container_id:
             try:
-                runtime.remove(container_id)
+                self._docker.remove(container_id)
             except Exception:
                 logger.warning(
                     "清理未就绪远程浏览器容器失败 container=%s",
                     container_id,
                     exc_info=True,
                 )
-        self._safe_remove(container_name, runtime=runtime)
+        self._safe_remove(container_name)
 
     def _build_run_args(
         self,
@@ -2904,20 +2288,12 @@ class BrowserContainerService:
         insecure_origin: str | None = None,
         gpu_plan: dict[str, Any] | None = None,
         resolution: str = DEFAULT_BROWSER_RESOLUTION,
-        runtime_location: str = "local",
-        home_mount_source: str | Path | None = None,
-        publish_port: int | None = None,
-        target_port: int | None = None,
-        wm_rc_path: str | Path | None = None,
-        ua_launch_path: str | Path | None = None,
-        remote_proxy_host: str | None = None,
     ) -> list[str]:
-        is_remote = runtime_location == "remote"
         memory_mb = int(config.get("memory_mb") or DEFAULT_BROWSER_MEMORY_MB)
         cpus = int(config.get("cpus") or DEFAULT_BROWSER_CPUS)
         root_label = self._root_label()
-        gpu_run_args = [] if is_remote else (list(gpu_plan.get("run_args") or []) if gpu_plan else [])
-        gpu_env = [] if is_remote else [
+        gpu_run_args = list(gpu_plan.get("run_args") or []) if gpu_plan else []
+        gpu_env = [
             (str(name), str(value))
             for name, value in (gpu_plan.get("env") or [])
         ] if gpu_plan else []
@@ -2929,13 +2305,6 @@ class BrowserContainerService:
                 bootstrap_url, chrome_spki=chrome_spki, insecure_origin=insecure_origin
             )
         )
-        resolved_wm_rc = wm_rc_path if wm_rc_path is not None else self._write_wm_rc_file()
-        resolved_ua_launch = (
-            ua_launch_path if ua_launch_path is not None else self._write_ua_launch_file()
-        )
-        home_source = home_mount_source if home_mount_source is not None else identity.home
-        resolved_publish_port = port if publish_port is None else publish_port
-        resolved_target_port = port if target_port is None else target_port
         args = [
             "--name", container_name,
             "--label", "com.agent-bridge.managed=true",
@@ -2949,18 +2318,12 @@ class BrowserContainerService:
             "--pids-limit", str(BROWSER_PIDS_LIMIT),
             "--security-opt", "no-new-privileges",
         ]
-        if not is_remote:
-            # 远端模式必须显式配置远端可达的 internal base URL，不回落 host.docker.internal。
-            args.extend(["--add-host", "host.docker.internal:host-gateway"])
         args.extend([
+            "--add-host", "host.docker.internal:host-gateway",
             "--network", network_name,
-            # 本地模式只发布到回环；远端模式发布到远端宿主机 0.0.0.0，
-            # 由 Agent Bridge 代理与探测经内网直连（仍受随机 Basic Auth 与
-            # SELKIES_ALLOWED_ORIGINS 保护，防火墙仅放行 Agent Bridge 主机）。
-            "-p",
-            f"{'0.0.0.0' if is_remote else '127.0.0.1'}:{resolved_publish_port}:3000",
+            "-p", f"127.0.0.1:{port}:3000",
             *gpu_run_args,
-            "--mount", f"type=bind,src={home_source},dst={identity.home}",
+            "--mount", f"type=bind,src={identity.home},dst={identity.home}",
             "--mount", f"type=bind,src={config_dir},dst=/config",
             "--mount", f"type=bind,src={secret_file},dst={SELKIES_AUTH_PASSWORD_FILE},readonly",
             # Chromium managed policy（DownloadDirectory）按业务用户生成并只读挂载。
@@ -2969,12 +2332,12 @@ class BrowserContainerService:
             *[
                 token
                 for target in BROWSER_WM_RC_MOUNTS
-                for token in ("--mount", f"type=bind,src={resolved_wm_rc},dst={target},readonly")
+                for token in ("--mount", f"type=bind,src={self._write_wm_rc_file()},dst={target},readonly")
             ],
             # 隔离客户端 UA：一行脚本挂入 /etc/chromium.d，由镜像 /usr/bin/chromium
             # 在解析参数前 source，使容器内 Chromium 带 AgentBridgeClient/1.0 标识。
             "--mount",
-            f"type=bind,src={resolved_ua_launch},dst={BROWSER_CHROMIUM_D_UA_FILE},readonly",
+            f"type=bind,src={self._write_ua_launch_file()},dst={BROWSER_CHROMIUM_D_UA_FILE},readonly",
             "--env", f"PUID={identity.uid}",
             "--env", f"PGID={identity.gid}",
             "--env", f"LANG={BROWSER_LOCALE}",
@@ -3003,14 +2366,7 @@ class BrowserContainerService:
             "--env", "SELKIES_ENABLE_BASIC_AUTH=true",
             "--env", f"CUSTOM_USER={SELKIES_AUTH_USER}",
             "--env", f"SELKIES_BASIC_AUTH_PASSWORD_FILE={SELKIES_AUTH_PASSWORD_FILE}",
-            # 远端模式代理直连 http://<远端可达主机>:<远端端口>，Origin 必须与该
-            # target origin 一致；本地模式仍使用回环目标。
-            "--env",
-            (
-                f"SELKIES_ALLOWED_ORIGINS=http://{remote_proxy_host}:{resolved_publish_port}"
-                if is_remote and remote_proxy_host
-                else f"SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:{resolved_target_port}"
-            ),
+            "--env", f"SELKIES_ALLOWED_ORIGINS=http://127.0.0.1:{port}",
             # 镜像在 HARDEN_DESKTOP=true 下默认关闭 Selkies 文件传输与文件侧栏；
             # 仅显式恢复上传/下载和文件侧栏，不打开应用侧栏、终端或 sudo。
             "--env", "SELKIES_FILE_TRANSFERS=upload,download",
@@ -3054,20 +2410,14 @@ class BrowserContainerService:
     def _probe_selkies_http(self, port: int, state: dict[str, Any] | None = None) -> bool:
         if port <= 0:
             return False
-        base = ""
-        if state is not None:
-            base = self._state_proxy_target(state)
-            if not base and state.get("runtime_kind") == "remote":
-                return False
-        if not base:
-            base = f"http://127.0.0.1:{int(port)}"
+        base = f"http://127.0.0.1:{port}"
         headers: dict[str, str] = {}
         password = str((state or {}).get("selkies_password") or "")
         if password:
             headers["Authorization"] = _basic_auth_header(password)
         try:
             response = httpx.get(
-                f"{base.rstrip('/')}{BROWSER_PROXY_PREFIX}/",
+                f"{base}{BROWSER_PROXY_PREFIX}/",
                 timeout=2.0,
                 follow_redirects=False,
                 headers=headers or None,
@@ -3092,20 +2442,15 @@ class BrowserContainerService:
         ref = str(state.get("container_id") or state.get("container_name") or "")
         if not ref:
             return False
-        runtime = self._runtime_for_state(state)
         try:
-            return bool(runtime.inspect_running(ref))
+            return bool(self._docker.inspect_running(ref))
         except Exception:
             return False
 
     def _stop_user_container(
         self, user_id: str, *, strict: bool
     ) -> bool:
-        """停删当前用户的容器；容器 CLI / SSH I/O 在全局锁外执行。
-
-        本地模式保持先移除状态再删除容器；远程模式在无法确认远端删除成功时
-        保留状态文件（例如远端暂时不可达），避免误删状态或失去冷却保护。
-        """
+        """停删当前用户的容器，容器 CLI 调用在全局锁外执行。"""
         with self._user_lock(user_id):
             with self._lock:
                 state = self._read_state(user_id)
@@ -3116,46 +2461,7 @@ class BrowserContainerService:
                     return False
                 ref = str(state.get("container_id") or state.get("container_name") or "")
                 self._target_cache.pop(user_id, None)
-                if state.get("runtime_kind") != "remote":
-                    self._remove_state(user_id)
-            if state.get("runtime_kind") == "remote":
-                runtime = self._runtime_for_state(state)
-                removed = True
-                if ref:
-                    try:
-                        removed = bool(runtime.remove(ref))
-                    except Exception as exc:
-                        removed = False
-                        logger.warning(
-                            "远程浏览器容器停止失败 user=%s container=%s 原因=%s",
-                            user_id,
-                            ref,
-                            sanitize_browser_text(str(exc), max_chars=200),
-                        )
-                if removed:
-                    self._remove_remote_managed_files(runtime, state)
-                    with self._lock:
-                        self._remove_state(user_id)
-                    if state.get("container_id"):
-                        logger.info(
-                            "远程浏览器容器已停止 user=%s container=%s location=remote",
-                            user_id,
-                            state.get("container_id"),
-                        )
-                else:
-                    with self._lock:
-                        # 状态已剔除旧版 tunnel_pid 等字段；写回以完成兼容清理。
-                        self._write_state(user_id, state)
-                    if strict:
-                        raise BackendUnavailable(
-                            "无法停止远程运行时中的远程浏览器容器（远端不可达或删除失败），请稍后重试"
-                        )
-                    logger.warning(
-                        "远程浏览器容器未能确认停止，保留本地状态 user=%s container=%s",
-                        user_id,
-                        ref,
-                    )
-                return removed
+                self._remove_state(user_id)
             self._remove_secret_file(user_id)
             self._remove_download_policy(user_id)
             removed = True
@@ -3176,10 +2482,9 @@ class BrowserContainerService:
                 logger.info("远程浏览器容器已停止 user=%s container=%s", user_id, state.get("container_id"))
             return removed
 
-    def _safe_remove(self, ref: str, *, runtime=None) -> None:
-        runtime = runtime or self._docker
+    def _safe_remove(self, ref: str) -> None:
         try:
-            runtime.remove(ref)
+            self._docker.remove(ref)
         except Exception:
             logger.debug("预清理远程浏览器同名容器失败 ref=%s", ref)
 
@@ -3472,8 +2777,20 @@ class BrowserContainerService:
             logger.warning("远程浏览器状态文件损坏，已忽略 path=%s", path)
             return None
         if isinstance(payload, dict):
-            return self._drop_legacy_state_fields(payload)
+            return payload if payload.get("runtime_kind") != "remote" else None
         return None
+
+    def _archive_retired_remote_state(self, user_id: str) -> None:
+        """首次启动本机容器前，归档同一用户的旧远端状态文件。"""
+        path = self._state_path(user_id)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return
+        if not isinstance(payload, dict) or payload.get("runtime_kind") != "remote":
+            return
+        archive = Path(tempfile.mkdtemp(prefix="retired-remote-", dir=path.parent))
+        path.rename(archive / path.name)
 
     def _write_state(self, user_id: str, state: dict[str, Any]) -> None:
         directory = self._state_dir()
@@ -3517,8 +2834,12 @@ class BrowserContainerService:
                 logger.warning("远程浏览器状态文件损坏，已移除 path=%s", path)
                 path.unlink(missing_ok=True)
                 continue
-            if isinstance(payload, dict) and payload.get("user_id"):
-                states.append(self._drop_legacy_state_fields(payload))
+            if (
+                isinstance(payload, dict)
+                and payload.get("user_id")
+                and payload.get("runtime_kind") != "remote"
+            ):
+                states.append(payload)
         return states
 
     def _available_port_locked(
@@ -3538,83 +2859,6 @@ class BrowserContainerService:
             return candidate
         raise ValidationError(
             f"远程浏览器本地端口池已耗尽（{base}-{base + size - 1}）"
-        )
-
-    def _remote_port_conflict_active(self, ssh_target: str, port: int) -> bool:
-        key = (str(ssh_target), int(port))
-        marked = self._remote_port_conflicts.get(key)
-        if marked is None:
-            return False
-        if time.monotonic() - marked >= self._remote_port_conflict_seconds:
-            self._remote_port_conflicts.pop(key, None)
-            return False
-        return True
-
-    def _mark_remote_port_conflict(self, ssh_target: str, port: int) -> None:
-        self._remote_port_conflicts[(str(ssh_target), int(port))] = time.monotonic()
-
-    def _remote_publish_port_busy(self, runtime, port: int) -> bool:
-        """远端宿主机端口是否已被监听；探测不可用时按空闲处理。"""
-        probe = getattr(runtime, "port_in_use", None)
-        if not callable(probe):
-            return False
-        try:
-            return bool(probe(int(port)))
-        except Exception as exc:
-            logger.debug("探测远端浏览器端口失败 port=%s 原因=%s", port, exc)
-            return False
-
-    def _reallocate_remote_publish_port(
-        self,
-        user_id: str,
-        state: dict[str, Any],
-        remote_config: RemoteBrowserConfig,
-        runtime,
-        *,
-        busy_port: int,
-    ) -> int:
-        """远端端口在宿主机已被占用时改选下一个空闲端口并更新预写状态。"""
-        pool_size = remote_config.port_pool_end - remote_config.port_pool_start + 1
-        self._mark_remote_port_conflict(remote_config.ssh_target, busy_port)
-        for _ in range(max(1, pool_size)):
-            with self._lock:
-                candidate = self._available_remote_port_locked(remote_config)
-                state["port"] = candidate
-                state["remote_port"] = candidate
-                state["remote_proxy_target"] = remote_config.proxy_target(candidate)
-                state["publish_port"] = candidate
-                self._write_state(user_id, state)
-            if not self._remote_publish_port_busy(runtime, candidate):
-                logger.info(
-                    "远端浏览器改用可用端口 user=%s host=%s busy_port=%s new_port=%s",
-                    user_id,
-                    remote_config.proxy_host,
-                    busy_port,
-                    candidate,
-                )
-                return candidate
-            self._mark_remote_port_conflict(remote_config.ssh_target, candidate)
-        raise BackendUnavailable(
-            "远端浏览器端口池中没有可用端口，请检查远端主机端口占用或扩大远端端口池"
-        )
-
-    def _available_remote_port_locked(self, remote_config: RemoteBrowserConfig) -> int:
-        occupied = set()
-        for state in self._all_states():
-            if state.get("runtime_kind") != "remote":
-                continue
-            port = self._state_service_port(state)
-            if port > 0:
-                occupied.add(port)
-        for candidate in range(remote_config.port_pool_start, remote_config.port_pool_end + 1):
-            if candidate in occupied:
-                continue
-            if self._remote_port_conflict_active(remote_config.ssh_target, candidate):
-                continue
-            return candidate
-        raise ValidationError(
-            "远端浏览器端口池已耗尽（"
-            f"{remote_config.port_pool_start}-{remote_config.port_pool_end}）"
         )
 
     @staticmethod
@@ -3666,7 +2910,6 @@ class BrowserContainerService:
             "started_at": utc_iso_from_epoch(started_at),
             "last_access_at": utc_iso_from_epoch(last_access_at),
             "idle_minutes": round(max(0.0, time.time() - last_access_at) / 60.0, 1),
-            "runtime_location": str(state.get("runtime_kind") or "local"),
         }
 
     def _user_lock(self, user_id: str) -> threading.RLock:
@@ -3783,51 +3026,14 @@ class BrowserContainerService:
                 logger.debug("清理远程浏览器遗留密钥文件失败 path=%s", path)
 
     def _cleanup_managed_states(self, states: list[dict[str, Any]], *, action: str) -> tuple[int, int]:
-        """回收遗留状态：本地按原逻辑清理，远端保留不可达用户的状态。"""
+        """回收本机容器与运行状态。"""
         local_refs: list[str] = []
-        remote_runtimes: dict[tuple, Any] = {}
         cleaned = 0
-        stopped_remote = 0
         with self._lock:
             self._target_cache.clear()
         for state in states:
             user_id = str(state.get("user_id") or "")
             ref = str(state.get("container_id") or state.get("container_name") or "")
-            if state.get("runtime_kind") == "remote":
-                runtime = self._runtime_for_state(state)
-                remote_runtimes[tuple(RemoteBrowserConfig.from_state(
-                    state, known_hosts_path=self._known_hosts_path()
-                ).fingerprint())] = runtime
-                removed = True
-                if ref:
-                    try:
-                        removed = bool(runtime.remove(ref))
-                    except Exception as exc:
-                        removed = False
-                        logger.warning(
-                            "远端浏览器容器清理失败（保留状态） user=%s container=%s 原因=%s",
-                            user_id,
-                            ref,
-                            sanitize_browser_text(str(exc), max_chars=200),
-                        )
-                if removed:
-                    self._remove_remote_managed_files(runtime, state)
-                    with self._lock:
-                        if user_id:
-                            self._remove_state(user_id)
-                    cleaned += 1
-                    stopped_remote += 1
-                else:
-                    with self._lock:
-                        if user_id:
-                            # 状态已剔除旧版 tunnel_pid 等字段；写回以完成兼容清理。
-                            self._write_state(user_id, state)
-                    logger.warning(
-                        "远端容器清理未确认，保留状态待下次处理 user=%s container=%s",
-                        user_id,
-                        ref,
-                    )
-                continue
             if ref:
                 local_refs.append(ref)
             if user_id:
@@ -3838,7 +3044,7 @@ class BrowserContainerService:
                 cleaned += 1
         self._remove_secret_leftovers()
         self._remove_policy_leftovers()
-        stopped = stopped_remote + self._remove_refs_parallel(local_refs)
+        stopped = self._remove_refs_parallel(local_refs)
         if self._state_dir().joinpath(".managed").exists():
             # 兜底清理带本数据根标签的孤儿容器（状态文件可能已丢失）。
             try:
@@ -3849,22 +3055,6 @@ class BrowserContainerService:
                 extra = []
                 logger.warning("远程浏览器%s遗留容器按标签清理失败", action, exc_info=True)
             stopped += self._remove_refs_parallel(extra)
-            for runtime in remote_runtimes.values():
-                try:
-                    extra_remote = runtime.list_ids(
-                        {"com.agent-bridge.browser.root": self._root_label()}
-                    )
-                except Exception:
-                    extra_remote = []
-                    logger.warning("远端浏览器%s遗留容器按标签清理失败", action, exc_info=True)
-                for ref in extra_remote:
-                    try:
-                        if runtime.remove(ref):
-                            stopped += 1
-                    except Exception:
-                        logger.warning(
-                            "远端浏览器%s按标签清理容器失败 ref=%s", action, ref, exc_info=True
-                        )
         return stopped, cleaned
 
     def recover(self) -> dict[str, int]:

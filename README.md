@@ -298,66 +298,11 @@ podman pull lscr.io/linuxserver/chromium:version-4e17f678
   入口整体不可用。
   需安装 `nvidia-container-toolkit`（Docker）或生成 NVIDIA CDI 规格（Podman），VAAPI 需
   透传 `/dev/dri` 渲染节点且宿主机渲染节点对容器运行用户（映射的 PUID/PGID 或附加渲染组）
-  可访问、容器内驱动支持。实测参考（`docs/design/remote-browser-remote-runtime-and-gpu.html`）：
+  可访问、容器内驱动支持。实测参考（`docs/design/remote-browser-gpu.html`）：
   同机 NVENC 把编码进程 CPU 从约 19.4% 降到 4.7%（DSH 场景总 CPU 23.3% → 17.1%），显存增量
   约 299 MB；同卡大模型推理影响为低个位数百分比～噪声级，但仍建议每会话预留约 0.5 GB
-  显存并优先核显 VAAPI/第二块 GPU，同时留意 GeForce 并发 NVENC 会话上限。GPU 透传只作用于
-  本地运行时；远程运行时阶段 A 仅支持 CPU 软件编码，不传 GPU 参数也不探测远端 GPU。
-- **远程容器运行时（阶段 A：CPU 软件编码 + SSH 仅管理操作 + 直连远端端口）**：默认所有用户
-  运行位置为 `local`（本地运行时行为不变）。管理员在「系统设置 › Agent 工作台 › 远程浏览器」的
-  「远程运行时」分组配置 `browser_remote_ssh_target`（`root@host`）、`browser_remote_ssh_port`
-  （默认 22）、`browser_remote_ssh_key_path`（仅保存路径，只写不回显；API 仅返回
-  `browser_remote_ssh_key_path_set`，不进入日志/前端/实例列表）、`browser_remote_proxy_host`
-  （可选，Agent Bridge 直连远端 Selkies 端口的主机名或 IP，留空沿用 SSH 目标主机；IPv6 规范为
-  `[addr]`）、`browser_remote_data_root`
-  （默认 `/var/lib/agent-bridge/browser`）、`browser_remote_home_root`、
-  `browser_remote_port_pool`（默认 `58900-58949`）、`browser_remote_cpus`（默认 4，整数）、
-  `browser_remote_memory_mb`（界面按 GB 小数展示/输入，默认 8192 MB）与
-  `browser_remote_internal_base_url`（远端必填，绝不回落 `host.docker.internal`）；写入
-  严格校验并纳入编辑令牌快照，读取对非法旧值宽松回落。远程配置不完整时用户端「远程」选项
-  禁用并显示原因，保持本地；`GET /api/v1/agent-workspace/browser/remote-status`（仅管理员）
-  返回远程配置/运行时/镜像状态摘要（不含私钥路径）。
-  用户级运行位置偏好保存在 `browser_user_preferences.runtime_location`（默认 `local`），与
-  分辨率共用 `GET/PUT /api/v1/agent-workspace/browser/preferences`；入口浏览器按钮右侧设置
-  面板提供「运行位置：本地 / 远程」与分辨率，保存后下次启动生效；远程未配置时拒绝保存
-  `remote`，已保存但管理员后来移除配置时自动回落本地且不阻断本地使用。运行位置、远程配置、
-  分辨率、资源与内部访问地址纳入 `config_digest`；切换运行位置会停止旧运行时中的容器并在
-  目标运行时重建，不迁移容器数据（本地 `/config` 与远端数据根分别持久化）；不同运行位置
-  状态互不混用。远端不可达时明确报错（会话启动/状态返回原因，代理返回不可用）并保留本地
-  状态文件与其他用户容器；`recover()` / `stop_all()` 仅在确认远端删除成功后移除对应状态。
-  SSH 连接使用 `BatchMode=yes`、`StrictHostKeyChecking=accept-new`、持久
-  `run/browser-remote/known_hosts`（首次记录 host key，之后严格校验）、`IdentitiesOnly=yes`、
-  私钥路径、端口与连接/命令超时；**SSH 只用于管理操作**：远端 `docker`/`podman` 生命周期
-  （run/inspect/rm/ps/list/logs/exec/network/image）、受管文件写入、清理与列表全部经 SSH 执行。
-  容器挂载源为 `<remote_home_root>/<linux_user>` 映射到容器内本机 `identity.home`；远端数据根下按用户
-  路径键保存 `profiles/<key>`（`/config`）、`policies/<key>`（目录 0700、策略文件 0600）、
-  `secrets/<key>.selkies-password`（0600，仅本次启动有效）与 `wm-rc.xml`（0644），均以映射
-  uid/gid 原子写入。写入、建目录与删除都在单次远端脚本内逐段用 `-L`/`-d` 校验全部祖先
-  （拒绝软链、越界与非目录），并在 `chown`/`chmod`/`mv`/`rm` 前重新校验祖先及目标类型，
-  临时文件通过 `mktemp` 同目录创建后原子改名；这些仍是基于路径的 shell 操作，不是内核
-  `openat`/`O_NOFOLLOW` 目录 fd 原子操作，同 uid 进程在检查与操作之间的并发替换 TOCTOU
-  窗口无法完全消除，远端主机管理员、同 uid 用户与共享文件系统仍属受信边界。
-  **浏览器流量不走 SSH 隧道**：远端容器把 Selkies 端口发布到远端宿主机
-  `0.0.0.0:<远端端口池端口>:3000`（远端端口池在远端宿主机分配并做占用探测，冲突时改选，
-  启动失败清理并报错）；Agent Bridge 的 `/agent-browser/**` HTTP/WS 代理与就绪探测直接连接
-  `http://<远端代理主机>:<远端端口>`（内网直连，仍是 Agent Bridge 代理目标；目标只来自状态
-  与管理员配置，不接受客户端输入）。远端主机默认取 SSH 目标中的 host/IP，可用
-  `browser_remote_proxy_host` 覆盖。状态记录
-  `runtime_kind`/`remote_endpoint`/`remote_proxy_host`/`remote_proxy_target`/`port`
-  （`port` 与 `remote_port` 均为远端发布端口）；旧版本状态中的 `tunnel_pid` 等本地转发字段在
-  读取时直接忽略并清理，不会尝试终止任何进程。现有 `/agent-browser/` 代理、同源校验与
-  Selkies Basic Auth（每次启动随机密钥）保持不变，容器 `SELKIES_ALLOWED_ORIGINS` 与代理
-  改写后的 Host/Origin 一致，均使用远端 target origin `http://<proxy_host>:<remote_port>`
-  （本地模式仍为回环 `http://127.0.0.1:<port>`）。由于远端端口监听在远端 `0.0.0.0`，部署
-  时**必须用防火墙只允许 Agent Bridge 管理机访问远端端口池**（默认 `58900-58949`），不得
-  暴露到公网；远端端口仍受随机 Selkies Basic Auth 与 origin 允许列表保护。引导票据记录
-  实际生效内部地址的 scheme，SSO Cookie 的 `Secure` 标志以远端用户实际使用的远端内部地址
-  （或旧票据按用户运行位置推导）为准，而非只看本机配置，混合 http/https 组合下仍与容器
-  访问地址一致。远端模式不添加 `--add-host host.docker.internal`，容器引导 URL 使用远端内部
-  访问地址；禁止 `--privileged`、`--network host`、挂载 docker.sock、放宽 TLS 校验或仅按
-  根标签之外的条件清理远端容器。已知未覆盖：未在真实远端 SSH 主机/Docker/Podman 上端到端
-  实测，当前离线测试使用 fake SSH 传输层覆盖管理命令、受管文件、直连代理目标、端口发布、
-  探测、切换与降级；远端 GPU 透传留待阶段 B。
+  显存，并优先核显 VAAPI/第二块 GPU，同时留意 GeForce 并发 NVENC 会话上限。
+- 升级后使用本机容器运行时。旧 SSH 配置和运行位置偏好仍留在数据库中，读取时忽略。旧远端状态不参与代理或回收，同一用户首次启动本机容器时，旧状态移入 `run/browser-runtimes/retired-remote-*/`。旧容器及其数据留在原来的主机。
 - 容器参数固定为 `--shm-size=1gb`、无 `--privileged`、不挂载 Docker/Podman socket，发布
   Selkies 端口到 `127.0.0.1:48900-48949` 动态端口；启用 `HARDEN_DESKTOP=true` /
   `START_DOCKER=false` / `SELKIES_MODE=websockets` / `SUBFOLDER=/agent-browser`，并带
