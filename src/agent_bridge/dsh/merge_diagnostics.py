@@ -34,7 +34,7 @@ NODE_CODES = frozenset({
 })
 WORKER_CODES = CONFLICT_CODES | NODE_CODES | {
     "directory_access_failed", "profile_read_failed", "profile_write_failed",
-    "profile_io_failed", "invalid_profile_structure", "node_launch_failed",
+    "profile_io_failed", "invalid_profile_structure", "node_launch_failed", "node_timeout",
     "worker_diagnostic_unavailable",
 }
 WORKER_STAGES = frozenset({
@@ -113,11 +113,16 @@ class MergeTrace:
         self.worker_result = None
 
     def failed(self, exc: BaseException) -> None:
+        from agent_bridge.agent_workspace.service import WorkspaceStartupError
+
         fields = diagnostic(self.reason, stage=self.stage, error=safe_errno(exc) or safe_errno(exc.__cause__))
         result = self.worker_result
         status = node_status = None
         timed_out = False
-        if result is not None:
+        if isinstance(exc, WorkspaceStartupError):
+            fields["reason"] = exc.reason
+            status, timed_out = exc.returncode, exc.timed_out
+        elif result is not None:
             status = result.returncode
             timed_out = result.timed_out
             if timed_out:
@@ -125,6 +130,7 @@ class MergeTrace:
             elif self.stage == "worker" and not result.stderr_truncated:
                 fields = parse_diagnostic(result.stderr, worker=True) or fields
             node_status = fields.get("node_returncode")
+            timed_out = timed_out or fields["reason"] == "node_timeout"
         logger.warning(
             "dsh_merge_failed migration_id=%s stage=%s reason=%s errno=%s "
             "exit_code=%s signal=%s node_exit_code=%s node_signal=%s timed_out=%s node_version=%s",

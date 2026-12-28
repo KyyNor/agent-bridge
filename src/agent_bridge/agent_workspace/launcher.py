@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import logging
 import os
+import selectors
+import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -167,6 +170,7 @@ class DshCommandRunner(Protocol):
         identity: LinuxIdentity,
         timeout_seconds: float,
         stdin_text: str | None = None,
+        isolated_process_group: bool = False,
     ) -> RunCommandResult: ...
 
 
@@ -236,6 +240,7 @@ class PopenDshLauncher:
         identity: LinuxIdentity,
         timeout_seconds: float,
         stdin_text: str | None = None,
+        isolated_process_group: bool = False,
     ) -> RunCommandResult:
         """同步执行一次性命令并等待结束，返回完整 stdout/stderr 与退出码。
 
@@ -245,7 +250,10 @@ class PopenDshLauncher:
         ``*_truncated`` 并继续排空管道，绝不再静默截掉表头后当作完整数据。
         ``stdin_text`` 非空时经 stdin 传入（例如 ``aiv auth login --password-stdin``），
         不经命令行参数或环境变量，避免密码出现在进程列表或日志中。
+        无 stdin 的受管任务可启用独立进程组，使子进程与输出排空共用截止时间。
         """
+        if isolated_process_group and stdin_text is not None:
+            raise ValueError("isolated commands do not accept stdin")
         demotion = self._demotion_kwargs(identity)
         stdin_target = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
         process = subprocess.Popen(
@@ -255,8 +263,11 @@ class PopenDshLauncher:
             stdin=stdin_target,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            start_new_session=isolated_process_group,
             **demotion,
         )
+        if isolated_process_group:
+            return _collect_isolated_command(process, timeout_seconds)
         stdout_box: list[tuple[bytes, bool]] = []
         stderr_box: list[tuple[bytes, bool]] = []
         stdout_thread = threading.Thread(
@@ -325,6 +336,58 @@ class PopenDshLauncher:
     @staticmethod
     def _demotion_kwargs(identity: LinuxIdentity) -> dict[str, object]:
         return demotion_kwargs(identity)
+
+
+
+def _collect_isolated_command(process, timeout_seconds: float) -> RunCommandResult:
+    """Drain a private process group's output within one wall-clock deadline."""
+    deadline = time.monotonic() + timeout_seconds
+    output = {process.stdout: bytearray(), process.stderr: bytearray()}
+    truncated = {stream: False for stream in output}
+    timed_out = False
+    try:
+        with selectors.DefaultSelector() as selector:
+            for stream in output:
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(process.args, timeout_seconds)
+                for key, _ in selector.select(remaining):
+                    stream = key.fileobj
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        selector.unregister(stream)
+                        continue
+                    room = MAX_RUN_ONCE_OUTPUT_BYTES - len(output[stream])
+                    output[stream].extend(chunk[:room])
+                    truncated[stream] |= len(chunk) > room
+        returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        returncode = 124
+    finally:
+        # Until wait() has reaped the leader, its PID and group ID cannot be
+        # recycled. Signal only the private group created by start_new_session.
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in output:
+            stream.close()
+    return RunCommandResult(
+        returncode=returncode,
+        stdout=output[process.stdout].decode("utf-8", errors="replace"),
+        stderr=output[process.stderr].decode("utf-8", errors="replace"),
+        stdout_truncated=truncated[process.stdout],
+        stderr_truncated=truncated[process.stderr],
+        timed_out=timed_out,
+    )
 
 
 def _read_bounded(stream, limit_bytes: int) -> tuple[bytes, bool]:

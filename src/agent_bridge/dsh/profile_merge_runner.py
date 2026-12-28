@@ -25,6 +25,7 @@ def run_profile_merge(
     def run(command, timeout):
         return launcher.run_once(
             command=command, env=env, cwd=identity.home, identity=identity, timeout_seconds=timeout,
+            isolated_process_group=True,
         )
 
     # Verify accessibility as the target UID. A base interpreter may also live

@@ -15,6 +15,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.agent_workspace.safe_files import write_managed_json_atomic
+from agent_bridge.agent_workspace.service import WorkspaceStartupError
 from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh.merge_diagnostics import CONFLICT_CODES, MergeTrace, logger
 from agent_bridge.dsh.profile_merge_runner import run_profile_merge
@@ -194,7 +195,12 @@ class DshWorkspaceMerge:
             token = self.candidate.set((identity.uid, user, stage))
             try:
                 trace.enter("candidate_start", "candidate_start_failed")
-                self.dsh.ensure_running(user)
+                try:
+                    self.dsh.ensure_running(user, redact_startup_failure=True)
+                except WorkspaceStartupError:
+                    raise
+                except Exception as exc:
+                    raise WorkspaceStartupError("candidate_start_failed") from exc
                 if not self.runtime_matches_profile(self.dsh, user, "personal"):
                     raise ValidationError("合并后的 DSH 工作台未就绪")
                 trace.enter("candidate_verify", "candidate_verify_failed")

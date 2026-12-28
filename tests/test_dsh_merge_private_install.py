@@ -48,7 +48,7 @@ class CandidateRuntime:
         path = self._state_path(scope, user)
         return json.loads(path.read_text()) if path.exists() else None
 
-    def ensure_running(self, user, *, scope="personal"):
+    def ensure_running(self, user, *, scope="personal", redact_startup_failure=False):
         identity = self.service._identity(user)
         root = self.service.profile_override(identity, user) or self.service._profile(identity, "dsh", user)
         self._state_path(scope, user).write_text(json.dumps({
@@ -243,3 +243,152 @@ def test_confirm_logs_safe_failure_and_retries(candidate_setup, monkeypatch, cap
     assert "dsh_merge_completed" in caplog.text
     assert started.split("migration_id=")[1] not in caplog.text
     assert (old / "fixture").is_file()
+
+
+@pytest.mark.parametrize(("command_end", "reason", "outcome"), [
+    ("exit 23", "candidate_exited", "exit_code=23 signal=None"),
+    ("exec /bin/sleep 10", "candidate_start_timeout", "timed_out=True"),
+])
+def test_candidate_start_failure_has_safe_http_response(
+    candidate_setup, monkeypatch, caplog, command_end, reason, outcome,
+):
+    from fastapi.responses import JSONResponse
+
+    from agent_bridge.agent_workspace.service import WorkspaceRuntimeService
+    from agent_bridge.core.domain import AgentBridgeError
+
+    build, old, _ = candidate_setup
+    service = build(VerifiedMerge)
+    secret = "synthetic-candidate-private-output"
+    candidate = service.dsh
+    script = service._identity("alice").home / "candidate.sh"
+    script.write_text(f"echo {secret}; {command_end}\n")
+    config = {"linux_user": "nobody"}
+    runtime = WorkspaceRuntimeService(
+        adapter=SimpleNamespace(
+            mark_env="AGENT_BRIDGE_TEST_CANDIDATE",
+            display_name="Synthetic workspace",
+            slug="dsh",
+            config_dir=lambda identity, owner: service.profile_override(identity, owner),
+            build_launch_plan=lambda **_: SimpleNamespace(
+                env={}, command=["/bin/sh", str(script)],
+                auth_secret=None, startup_timeout_seconds=0.7,
+            ),
+            stop_grace_seconds=0.25,
+        ),
+        paths=SimpleNamespace(run_dir=service.root.parent / "run", logs_dir=service.root.parent / "logs"),
+        configs=SimpleNamespace(model_binding_for=lambda _: None),
+        access=service.access, admins=set(),
+        launcher=candidate._launcher, passwd_lookup=candidate._passwd_lookup,
+    )
+    monkeypatch.setattr(runtime, "_available_port", lambda: 1)
+    monkeypatch.setattr(runtime, "_probe_port", lambda *_: False)
+    app = FastAPI()
+
+    @app.exception_handler(AgentBridgeError)
+    async def domain_error(request, exc):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+    app.include_router(create_agent_workspace_routes(
+        SimpleNamespace(dsh_workspace_merge=service), lambda: "alice",
+    ))
+    with monkeypatch.context() as changes:
+        def start(user, *, redact_startup_failure=False):
+            runtime._start_runtime(user, "fixture", config, redact_startup_failure=redact_startup_failure)
+
+        changes.setattr(candidate, "ensure_running", start)
+        with TestClient(app) as client, caplog.at_level("INFO"):
+            response = client.post("/agent-workspace/dsh-merge", json={"confirm": True})
+    assert response.status_code == 400
+    assert response.json() == {"detail": f"工作台启动失败（{reason}）"}
+    assert secret not in response.text and secret not in caplog.text
+    failed = next(record.message for record in caplog.records if record.message.startswith("dsh_merge_failed "))
+    assert f"stage=candidate_start reason={reason}" in failed and outcome in failed
+    assert not runtime._state_path("personal", "alice").exists()
+    assert not service._receipt(service._identity("alice"), "alice").exists()
+    assert (old / "fixture").is_file()
+    assert service.confirm("alice") == {"state": "merged"}
+
+    # Direct startup callers retain the original log-tail diagnostic.
+    with pytest.raises(ValidationError, match=secret):
+        runtime._start_runtime("alice", "fixture", config)
+
+
+def test_merge_timeout_reaps_worker_group_and_releases_lock(candidate_setup, monkeypatch, caplog):
+    import shlex
+    import subprocess
+    import time
+
+    from agent_bridge.agent_workspace.process_tree import process_is_zombie
+
+    build, old, account = candidate_setup
+    service = build(VerifiedMerge)
+    sid = "synthetic-timeout"
+    folder = old / "sessions" / profile_merge.project_key(str(old)) / sid
+    folder.mkdir(parents=True)
+    log = folder / "session.v4.jsonl"
+    original = json.dumps({"type": "session", "version": 4, "id": sid, "cwd": str(old)}) + "\n"
+    log.write_text(original)
+    for path in (log, folder, folder.parent, folder.parent.parent):
+        os.chown(path, account.pw_uid, account.pw_gid)
+
+    home = service._identity("alice").home
+    scripts = home / "bin"
+    scripts.mkdir()
+    pid_file = home / "node-pid"
+    node = scripts / "node"
+    real_node = shlex.quote(shutil.which("node"))
+    node.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$$" > "$HOME/node-pid"\n'
+        f'exec {real_node} -e "setInterval(() => {{}}, 1000)"\n'
+    )
+    node.chmod(0o755)
+
+    class ShortDeadlineLauncher(PopenDshLauncher):
+        def run_once(self, **kwargs):
+            if "-ISB" in kwargs["command"]:
+                kwargs["timeout_seconds"] = 0.8
+            return super().run_once(**kwargs)
+
+    with subprocess.Popen(
+        ["/bin/sleep", "20"], user=account.pw_uid, group=account.pw_gid, start_new_session=True,
+    ) as unrelated:
+        try:
+            with monkeypatch.context() as changes:
+                changes.setenv("PATH", str(scripts))
+                changes.setattr(service.dsh, "_launcher", ShortDeadlineLauncher())
+                start = time.monotonic()
+                with pytest.raises(ValidationError, match="invalid_profile"):
+                    service.confirm("alice")
+                assert time.monotonic() - start < 4
+                assert "reason=worker_timeout" in caplog.text
+                child = int(pid_file.read_text())
+                for _ in range(30):
+                    if not Path(f"/proc/{child}").exists() or process_is_zombie(child):
+                        break
+                    time.sleep(0.05)
+                else:
+                    pytest.fail("migration-owned Node subprocess survived timeout")
+                assert unrelated.poll() is None
+        finally:
+            unrelated.terminate()
+    assert log.read_text() == original
+    assert not service._receipt(service._identity("alice"), "alice").exists()
+    assert service.confirm("alice") == {"state": "merged"}
+    assert log.read_text() == original
+
+
+def test_isolated_launcher_has_deadline_when_exited_worker_leaves_pipe_open(candidate_setup):
+    import time
+
+    build, _, _ = candidate_setup
+    identity = build(VerifiedMerge)._identity("alice")
+    started = time.monotonic()
+    result = PopenDshLauncher().run_once(
+        command=["/bin/sh", "-c", "/bin/sleep 30 & printf ready"],
+        env={}, cwd=identity.home, identity=identity, timeout_seconds=0.3,
+        isolated_process_group=True,
+    )
+    assert time.monotonic() - started < 3
+    assert result.timed_out and result.returncode == 124
+    assert result.stdout == "ready"

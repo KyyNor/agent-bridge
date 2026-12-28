@@ -20,6 +20,9 @@ else:
     from merge_diagnostics import CONFLICT_CODES, diagnostic, parse_diagnostic, safe_errno
 
 
+NODE_TIMEOUT_SECONDS = 120
+
+
 class WorkerFailure(Exception):
     def __init__(self, reason, *, error=None, node_returncode=None, node_version=None):
         self.reason = reason
@@ -122,7 +125,10 @@ def _log(command: Path, path: Path, sid: str, *move: str) -> dict:
         result = subprocess.run(
             ["node", str(command), str(path), sid, *move],
             capture_output=True,
+            timeout=NODE_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkerFailure("node_timeout") from exc
     except OSError as exc:
         raise WorkerFailure("node_launch_failed", error=safe_errno(exc)) from exc
     if result.returncode:
