@@ -66,6 +66,8 @@ from agent_bridge.agent_workspace.adapters.pi import (
     exchange_session_cookie,
 )
 from agent_bridge.agent_workspace.cookies import dsh_session_cookie_name
+from agent_bridge.agent_workspace.completion_sources import HTTP_SOURCES, WEBSOCKET_SOURCES
+from agent_bridge.agent_workspace.completions import CompletionInbox
 from agent_bridge.agent_workspace.web_mode import (
     WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
     is_isolated_client_user_agent,
@@ -506,10 +508,11 @@ class AgentWorkspaceProxyMiddleware:
     _CLAIM_TTL_SECONDS = 6 * 60 * 60
     _CLAIM_MAX_ENTRIES = 4096
 
-    def __init__(self, app: ASGIApp, *, service, identity_resolver) -> None:
+    def __init__(self, app: ASGIApp, *, service, identity_resolver, completions: CompletionInbox | None = None) -> None:
         self.app = app
         self.service = service
         self.identity_resolver = identity_resolver
+        self.completions = completions
         self._claimed_scopes: dict[tuple[str, str], tuple[tuple[str, str], float]] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -588,7 +591,8 @@ class AgentWorkspaceProxyMiddleware:
         from fastapi import Request
 
         try:
-            user_id = self.identity_resolver.resolve(Request(scope)).user_id
+            identity = self.identity_resolver.resolve(Request(scope))
+            user_id = identity.user_id
             target = await self._resolve_target(user_id, workspace_scope, agent)
         except AgentBridgeError as exc:
             await _send_plain(send, exc.status_code, exc.message.encode("utf-8"))
@@ -647,6 +651,18 @@ class AgentWorkspaceProxyMiddleware:
                 workspace_scope=workspace_scope,
                 browser_cookie=browser_cookie,
             )
+            upstream_cookie = cookie or browser_cookie
+            observer = None
+            source = HTTP_SOURCES.get(agent)
+            if (self.completions is not None and source and upstream_cookie
+                    and workspace_scope == WORKSPACE_SCOPE_PERSONAL and scope.get("method") == "GET"):
+                matcher, factory = source
+                match = matcher.fullmatch(upstream_path)
+                publish = self._completion_publisher(identity, agent, target) if match else None
+                if match and publish:
+                    observer = factory(
+                        match[1], target, upstream_cookie, publish,
+                    ).feed
             await _proxy_stream_response(
                 scope,
                 receive,
@@ -661,8 +677,10 @@ class AgentWorkspaceProxyMiddleware:
                 ),
                 request_header_overrides={
                     **_request_overrides(scope, target, adapter),
-                    "cookie": cookie or browser_cookie,
+                    "cookie": upstream_cookie,
+                    **({"accept-encoding": "identity"} if observer else {}),
                 },
+                sse_observer=observer,
             )
             return
 
@@ -714,6 +732,20 @@ class AgentWorkspaceProxyMiddleware:
         if adapter_cls is None:
             raise BackendUnavailable(f"未知的工作台 Agent：{agent}")
         return adapter_cls(configs=getattr(self.service, "dsh_configs", None), mcp_url="")
+
+    def _completion_publisher(self, identity, agent: str, target: str):
+        inbox = self.completions
+        if inbox is None or getattr(identity, "source", None) != "web_sso":
+            return None
+        try:
+            runtime = _resolve_runtime_service(self.service, agent)
+            active = runtime.authorize_personal_runtime_target(identity.user_id, target)
+        except AgentBridgeError:
+            return None
+        if active is None:
+            return None
+        generation, _ = active
+        return lambda result: inbox.publish(identity.user_id, agent, target, generation, result)
 
     def _current_user_id(self, scope: Scope) -> str:
         """解析当前业务用户（认领隔离维度）；解析失败返回空串，仅影响记忆键。"""
@@ -1052,7 +1084,8 @@ class AgentWorkspaceProxyMiddleware:
 
         adapter = self._adapter_for(agent)
         try:
-            user_id = self.identity_resolver.resolve(HTTPConnection(scope)).user_id
+            identity = self.identity_resolver.resolve(HTTPConnection(scope))
+            user_id = identity.user_id
             target = await self._resolve_target(user_id, workspace_scope, agent)
         except AgentBridgeError as exc:
             await send({"type": "websocket.close", "code": 1008, "reason": exc.message})
@@ -1087,7 +1120,13 @@ class AgentWorkspaceProxyMiddleware:
                     "subprotocol": negotiated,
                     "headers": [],
                 })
-                await self._pump_websocket(upstream, receive, send)
+                observer = None
+                source = WEBSOCKET_SOURCES.get((agent, upstream_path))
+                if self.completions is not None and source and workspace_scope == WORKSPACE_SCOPE_PERSONAL:
+                    publish = self._completion_publisher(identity, agent, target)
+                    if publish:
+                        observer = source(publish)
+                await self._pump_websocket(upstream, receive, send, observer)
         except (WebSocketException, OSError, asyncio.TimeoutError) as exc:
             logger.warning(
                 "%s Workspace WebSocket 上游连接失败 user=%s url=%s 原因=%s",
@@ -1103,11 +1142,13 @@ class AgentWorkspaceProxyMiddleware:
                     "reason": f"无法连接 {adapter.display_name} 工作台",
                 })
 
-    async def _pump_websocket(self, upstream, receive: Receive, send: Send) -> None:
+    async def _pump_websocket(self, upstream, receive: Receive, send: Send, observer=None) -> None:
         """双向转发：任一方向结束即收尾，双向异常都关闭对端。"""
 
         async def upstream_to_client() -> None:
             async for message in upstream:
+                if observer is not None and isinstance(message, str):
+                    observer.server_frame(message)
                 if isinstance(message, str):
                     await send({"type": "websocket.send", "text": message})
                 else:
@@ -1121,7 +1162,10 @@ class AgentWorkspaceProxyMiddleware:
                 if message["type"] == "websocket.receive":
                     data = message.get("bytes")
                     if data is None:
-                        await upstream.send(str(message.get("text") or ""))
+                        text = str(message.get("text") or "")
+                        if observer is not None:
+                            observer.client_frame(text)
+                        await upstream.send(text)
                     else:
                         await upstream.send(data)
                 elif message["type"] == "websocket.disconnect":

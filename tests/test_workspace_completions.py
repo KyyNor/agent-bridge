@@ -1,0 +1,174 @@
+import json
+
+from fastapi import FastAPI, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+import pytest
+
+from agent_bridge.access_control.identity import ActorIdentity
+from agent_bridge.agent_workspace.completion_sources import DshCompletionSource, PiCompletionSource
+from agent_bridge.agent_workspace.completions import Completion, CompletionInbox
+from agent_bridge.api.routes.workspace_completion import create_completion_routes
+from agent_bridge.core.domain import AccessDenied, AgentBridgeError
+
+
+def test_dsh_only_pairs_live_turn_with_visible_content_of_same_session():
+    results = []
+    source = DshCompletionSource(results.append)
+
+    def follow(stream, session):
+        source.client_frame(json.dumps({
+            "type": "open", "endpoint": "session/follow", "streamId": stream,
+            "payload": {"args": {"request": {"address": {"kind": "session", "sessionId": session}}}},
+        }))
+        send(stream, {"type": "snapshot", "header": {"id": session}, "records": [], "cursor": 0})
+
+    def send(stream, value):
+        source.server_frame(json.dumps({"type": "item", "streamId": stream, "value": value}))
+
+    def event(stream, seq, kind, turn, **data):
+        send(stream, {"type": "event", "event": {"seq": seq, "type": kind, "data": {"turn": turn, **data}}})
+
+    follow("stream-one", "session-one")
+    follow("stream-two", "session-two")
+    text = {"role": "assistant", "content": [{"type": "text", "text": "正文"}]}
+    event("stream-one", 1, "turn/start", 1)
+    event("stream-two", 1, "turn/start", 1)
+    event("stream-one", 2, "assistant/message", 1, message=text)
+    event("stream-two", 2, "turn/end", 1, reason={"kind": "completed"})
+    event("stream-one", 3, "assistant/message", 1, message=text)
+    event("stream-one", 4, "assistant/attempt", 1, message=text)
+    event("stream-one", 5, "turn/end", 1, reason={"kind": "completed"})
+    event("stream-one", 5, "turn/end", 1, reason={"kind": "completed"})
+    event("stream-one", 6, "turn/start", 2)
+    event("stream-one", 7, "assistant/message", 2, message=text, interrupted=True)
+    event("stream-one", 8, "turn/end", 2, reason={"kind": "aborted", "reason": "诊断"})
+    event("stream-one", 9, "turn/start", 3)
+    event("stream-one", 10, "turn/end", 3, reason={"kind": "error", "error": {"message": "诊断"}})
+    assert results == [
+        Completion("session-one", "1", "success", "3"),
+        Completion("session-one", "2", "cancelled"),
+        Completion("session-one", "3", "failure"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pi_requires_settled_and_matches_the_committed_branch(monkeypatch):
+    results = []
+    source = PiCompletionSource("session", "http://127.0.0.1:1234", "pi_web_session=fixture", results.append)
+    history = {"context": {"entryIds": [], "messages": []}}
+
+    async def settle(turn, aborted):
+        result = source._match_history(history, turn, aborted)
+        if result:
+            results.append(result)
+
+    monkeypatch.setattr(source, "_settle", settle)
+    await source.event({"type": "connected", "sessionId": "session"})
+    for turn in (1, 2):
+        user = {"role": "user", "timestamp": turn * 2}
+        assistant = {"role": "assistant", "timestamp": turn * 2 + 1,
+                     "stopReason": "stop", "content": [{"type": "text", "text": "正文"}]}
+        await source.event({"type": "agent_start"})
+        await source.event({"type": "message_end", "message": user})
+        await source.event({"type": "user_message_entry", "timestamp": user["timestamp"], "entryId": f"user-{turn}"})
+        await source.event({"type": "message_end", "message": assistant})
+        history["context"]["entryIds"].extend((f"user-{turn}", f"reply-{turn}"))
+        history["context"]["messages"].extend((user, assistant))
+        await source.event({"type": "agent_end"})
+        await source.event({"type": "prompt_done"})
+        assert len(results) == turn - 1
+        await source.event({"type": "agent_settled", "subagentsActive": True})
+        assert len(results) == turn - 1
+        event = b'data: {"type":"agent_settled"}\n\n'
+        await source.feed(event[:18])
+        await source.feed(event[18:])
+        await source.event({"type": "agent_settled"})
+    assert results == [
+        Completion("session", "user-1", "success", "reply-1"),
+        Completion("session", "user-2", "success", "reply-2"),
+    ]
+
+
+def test_feed_binds_reader_cursor_destination_and_runtime_generation():
+    inbox = CompletionInbox()
+
+    class Identity:
+        def resolve_base(self, request):
+            return ActorIdentity(request.headers.get("fixture-actor", "owner"), "", "web_sso")
+
+        resolve = resolve_base
+
+    class Service:
+        generation = "generation"
+        allowed = True
+
+        def workspace_runtime(self, agent):
+            assert agent == "dsh"
+            return self
+
+        def authorize_personal_runtime_target(self, actor, target):
+            assert actor == "owner" and target == "registered-target"
+            if not self.allowed:
+                raise AccessDenied("拒绝")
+            return self.generation, "active-profile"
+
+    app = FastAPI()
+
+    @app.exception_handler(AgentBridgeError)
+    async def domain_error(_request, exc):
+        return JSONResponse({"detail": exc.message}, status_code=exc.status_code)
+
+    service = Service()
+    app.include_router(create_completion_routes(service, Identity(), inbox))
+    client = TestClient(app, headers={"user-agent": "AgentBridgeClient/1.0"})
+    route = "/api/v1/agent-workspace/client/completions"
+    first = client.get(route).json()["cursor"]
+    result = Completion("session", "1", "success", "3")
+    inbox.publish("owner", "dsh", "registered-target", "generation", result)
+    inbox.publish("owner", "dsh", "registered-target", "generation", result)
+    feed = client.get(route, params={"cursor": first}).json()
+    event, = feed["events"]
+    assert event["reply"] == "3"
+    assert client.get(route, params={"cursor": feed["cursor"]}).json()["events"] == []
+    assert client.get(route, params={"cursor": first}, headers={"fixture-actor": "other"}).json()["events"] == []
+    click = f"{route}/{event['id']}"
+    assert client.get(click).json() == {"agent": "dsh", "session": "session", "profile": "active-profile"}
+    assert client.get(click, headers={"fixture-actor": "other"}).status_code == 404
+    assert client.get(click, headers={"user-agent": "ordinary-browser"}).status_code == 403
+    assert client.get(click, headers={"origin": "http://other.example"}).status_code == 403
+    same_origin = {"origin": "http://testserver"}
+    with client.websocket_connect(f"{route}?cursor={first}", headers=same_origin) as socket:
+        assert socket.receive_json() == {"status": 200, "data": feed}
+    with client.websocket_connect(click, headers=same_origin) as socket:
+        assert socket.receive_json() == {"status": 200, "data": client.get(click).json()}
+    for headers in ({}, {"origin": "https://testserver"}, {"origin": "http://other.example"},
+                    {**same_origin, "user-agent": "ordinary-browser"}):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(route, headers=headers):
+                pytest.fail("拒绝的握手不应建立连接")
+    service.generation = "new-generation"
+    assert client.get(route, params={"cursor": first}).json()["events"] == []
+    assert client.get(click).status_code == 404
+    service.generation = "generation"
+    service.allowed = False
+    assert client.get(click).status_code == 404
+    with client.websocket_connect(click, headers=same_origin) as socket:
+        assert socket.receive_json() == {"status": 404}
+
+
+def test_inbox_drops_expired_receipts_and_bounds_replay():
+    result = Completion("session", "1", "failure")
+    expired = CompletionInbox(ttl=0)
+    cursor, _ = expired.since("owner", "")
+    expired.publish("owner", "dsh", "target", "generation", result)
+    assert expired.since("owner", cursor)[1] == []
+
+    inbox = CompletionInbox(capacity=1)
+    cursor, _ = inbox.since("owner", "")
+    inbox.publish("owner", "dsh", "target", "generation", result)
+    first, = inbox.since("owner", cursor)[1]
+    inbox.publish("owner", "dsh", "target", "generation", Completion("session", "2", "cancelled"))
+    last, = inbox.since("owner", cursor)[1]
+    assert inbox.get("owner", first.id) is None
+    assert last.completion.turn == "2"

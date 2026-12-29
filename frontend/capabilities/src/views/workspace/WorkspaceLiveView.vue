@@ -170,6 +170,12 @@ async function enterWorkspace(directory?: string) {
     if (mode.value === 'terminal') workingDirectory.value = result.working_directory || workingDirectory.value
     activeProfile.value = result.profile_key
     iframeSrc.value = result.workspace_url || workspaceEntryUrl(agent.value, scope.value)
+    const session = route.query.session
+    if (mode.value === 'web' && scope.value === 'personal' && typeof session === 'string'
+        && /^[A-Za-z0-9_-]{1,128}$/.test(session)) {
+      if (iframeSrc.value === '/agent-workspace/') iframeSrc.value += `#agent-bridge-open=${session}`
+      if (iframeSrc.value === '/agent-workspace-pi/') iframeSrc.value += `?session=${session}`
+    }
     phase.value = 'active'
     iframeKey.value += 1
     startKeepAlive()

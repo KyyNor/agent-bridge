@@ -19,6 +19,7 @@ from agent_bridge.api.dashboard_proxy import DashboardProxyMiddleware, MemoryDas
 from agent_bridge.api.shutdown import ShutdownStep, run_shutdown_steps
 from agent_bridge.api.workspace_proxy import AgentWorkspaceProxyMiddleware
 from agent_bridge.access_control.identity import RequestIdentityResolver
+from agent_bridge.agent_workspace.completions import CompletionInbox
 from agent_bridge.access_control.admin_access import AdminAccessService
 from agent_bridge.api.schemas import AdminLoginRequest, ChangeAdminPasswordRequest
 from agent_bridge.capability_hub.sources.mcp.sync_errors import McpToolSyncError
@@ -178,10 +179,12 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
         target_resolver=service.memory.dashboard_proxy_target,
         access_checker=require_memory_dashboard,
     )
+    completions = CompletionInbox()
     app.add_middleware(
         AgentWorkspaceProxyMiddleware,
         service=service,
         identity_resolver=identity_resolver,
+        completions=completions,
     )
     static_dir = Path(__file__).parent.parent / "static" / "capabilities"
     app.mount("/static/capabilities", StaticFiles(directory=static_dir, check_dir=False), name="capabilities-static")
@@ -447,7 +450,9 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     from agent_bridge.api.routes.workspace_terminal import create_terminal_routes
     app.include_router(create_terminal_routes(service, identity_resolver), prefix="/api/v1")
     from agent_bridge.api.routes.workspace_client import create_client_routes
+    from agent_bridge.api.routes.workspace_completion import create_completion_routes
     app.include_router(create_client_routes(service, identity_resolver))
+    app.include_router(create_completion_routes(service, identity_resolver, completions))
     setup_mcp_route(app, service, identity_resolver)
 
     @app.get("/agent-browser", include_in_schema=False)

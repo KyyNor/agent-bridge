@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 from agent_bridge.agent_workspace import ai_vision, process_tree
 from agent_bridge.agent_workspace.adapter import WorkspaceLaunchPlan
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
+from agent_bridge.agent_workspace.scopes import WORKSPACE_SCOPE_PERSONAL
 from agent_bridge.agent_workspace.launcher import (
     LinuxIdentity,
     RunCommandResult,
@@ -187,6 +188,14 @@ class DshWorkspaceAdapter:
         if trace is not None:
             trace.enter("candidate_start", "candidate_start_failed")
         relocation_overlay = merge.prepare_projection(config_dir, identity) if unified else None
+        completion_overlay = None
+        if self.slug == "dsh" and scope == WORKSPACE_SCOPE_PERSONAL:
+            module = Path(injection.__file__).with_name("completion_client") / "host.mjs"
+            completion_overlay = injection.write_overlay(
+                config_dir / "agent-bridge-completion.patch.yml",
+                [{"insert": [{"id": "agent-bridge-completion", "name": module.as_uri()}]}],
+                uid=identity.uid, gid=identity.gid,
+            )
         # 模型覆盖必须在插件安装之后读取生效配置：首装会初始化 web profile。
         model_overlay_path = self._write_model_overlay(
             config_dir,
@@ -211,7 +220,9 @@ class DshWorkspaceAdapter:
             str(runtime_config.get("web_command") or ""),
             port,
             patch_paths=[
-                path for path in (model_overlay_path, overlay_path, memory_overlay, relocation_overlay) if path is not None
+                path for path in (
+                    model_overlay_path, overlay_path, memory_overlay, relocation_overlay, completion_overlay,
+                ) if path is not None
             ],
         )
         return WorkspaceLaunchPlan(

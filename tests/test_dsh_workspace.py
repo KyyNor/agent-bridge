@@ -218,7 +218,11 @@ def test_authorize_injects_mcp_overlay_and_switching_profile_restarts(
 
     # 启动命令带上该覆盖文件
     command = launcher.starts[0]["command"]
-    assert _patch_args(command) == [str(model_overlay_path(config_dir)), str(overlay_path)]
+    completion_patch = config_dir / "agent-bridge-completion.patch.yml"
+    assert _patch_args(command) == [str(model_overlay_path(config_dir)), str(overlay_path), str(completion_patch)]
+    completion_entry = yaml.safe_load(completion_patch.read_text(encoding="utf-8"))[0]["insert"][0]
+    assert completion_entry["id"] == "agent-bridge-completion"
+    assert completion_entry["name"].endswith("/completion_client/host.mjs")
     state = service.dsh._read_state("personal", "user1")
     assert state["profile_key"] == "safe"
     assert state["config_dir"] == str(config_dir)
@@ -289,12 +293,15 @@ def test_authorize_without_profile_enters_plain_workspace(service, home, passwd_
     overlay_path = mcp_overlay_path(config_dir)
     assert overlay_path.exists()
 
-    # 不带平面进入：清除 MCP 注入并重启（只保留模型覆盖）
+    # 不带平面进入：重启并清除 MCP 注入，保留模型和完成提醒覆盖。
     plain = service.dsh.authorize_workspace("user1", profile_key=None)
     assert plain["status"] == "running"
     assert plain["profile_key"] is None
     assert len(launcher.starts) == 2
-    assert _patch_args(launcher.starts[1]["command"]) == [str(model_overlay_path(config_dir))]
+    assert _patch_args(launcher.starts[1]["command"]) == [
+        str(model_overlay_path(config_dir)),
+        str(config_dir / "agent-bridge-completion.patch.yml"),
+    ]
     assert not overlay_path.exists()
     assert service.dsh._read_state("personal", "user1")["profile_key"] is None
 
