@@ -19,6 +19,7 @@ function orcaRefreshTarget(workbenchUrl, origin) {
     if (scope !== 'personal' && scope !== 'shared') return null;
     const prefix = ORCA_PREFIXES[scope];
     return {
+      scope,
       workbenchUrl: url.href,
       documentUrl: new URL(prefix + '/web-index.html', origin).href,
       socketUrl: new URL(prefix + '/ws', origin).href.replace(/^http/, 'ws'),

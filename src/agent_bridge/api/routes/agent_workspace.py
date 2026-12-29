@@ -17,7 +17,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
 from agent_bridge.api.routes.workspace_terminal import require_same_origin
@@ -241,6 +241,18 @@ def create_agent_workspace_routes(service, actor, personal_actor=None) -> APIRou
     """统一路由 ``/api/v1/agent-workspace/*``（带 ``agent`` 参数）。"""
     handlers = create_agent_workspace_handlers(service, actor)
     router = APIRouter(prefix="/agent-workspace", tags=["agent-workspace"])
+
+    @router.post("/orca/refresh-access", status_code=204)
+    def check_orca_refresh_access(
+        request: Request,
+        scope: Literal["personal", "shared"],
+        current_actor: str = Depends(actor),
+    ) -> Response:
+        require_same_origin(request)
+        require_web_workspace_enabled("web", user_agent=request.headers.get("user-agent"))
+        target = service.orca.require_runtime_target(current_actor, scope=scope, touch=False)
+        return Response(status_code=204 if target is not None else 409, headers={"Cache-Control": "no-store"})
+
     router.add_api_route("/agents", handlers.list_agents, methods=["GET"])
     router.add_api_route("/runtime", handlers.get_runtime, methods=["GET"])
     router.add_api_route("/workspace/authorize", handlers.authorize_workspace, methods=["POST"])

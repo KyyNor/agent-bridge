@@ -33,8 +33,13 @@ from agent_bridge.agent_workspace.orca_versions import (
     normalize_orca_command,
     redact_orca_secrets,
 )
+from agent_bridge.agent_workspace.scopes import (
+    WORKSPACE_SCOPE_PERSONAL,
+    WORKSPACE_SCOPE_SHARED,
+    normalize_workspace_scope,
+)
 from agent_bridge.agent_workspace.service import WorkspaceRuntimeService
-from agent_bridge.core.domain import ValidationError
+from agent_bridge.core.domain import AccessDenied, NotFound, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +50,8 @@ ORCA_PAIRING_CAPTURE_TIMEOUT_SECONDS = 10.0
 
 class OrcaRuntimeService(WorkspaceRuntimeService):
     """Orca Web 工作台 Runtime：通用 runtime + Orca adapter + 配对入口捕获。"""
+
+    require_current_personal_linux_mapping = True
 
     def __init__(
         self,
@@ -77,6 +84,42 @@ class OrcaRuntimeService(WorkspaceRuntimeService):
             mcp_url=resolved_mcp_url,
             state_dir_name=ORCA_STATE_DIR_NAME,
         )
+
+    def _require_profile_read(self, user_id: str, profile_key: str | None) -> dict[str, Any] | None:
+        try:
+            profile = super()._require_profile_read(user_id, profile_key)
+        except NotFound as exc:
+            raise AccessDenied("当前工作台的能力平面已不可访问") from exc
+        if profile is not None and profile.get("status") != "active":
+            raise AccessDenied("当前工作台的能力平面已停用")
+        return profile
+
+    def require_runtime_target(
+        self, user_id: str, *, scope: str = WORKSPACE_SCOPE_PERSONAL, touch: bool = True
+    ) -> str | None:
+        """按当前有效归属和 active Profile 授权，预检与 HTTP/WS 代理共用。"""
+        user_id = self._require_user_id(user_id)
+        scope = normalize_workspace_scope(scope)
+        self._require_scope_supported(scope)
+        with self._lock:
+            group_key = self._access.actor_group_key(user_id, required=True)
+            linux_user = self._linux_user(self._group_config(group_key), group_key)
+            runtime_key = self._runtime_key(scope, user_id, linux_user)
+            state = self._read_state(scope, runtime_key)
+            if state is None:
+                return None
+            if (
+                state.get("user_id") != runtime_key
+                or state.get("scope") != scope
+                or state.get("linux_user") != linux_user
+                or (scope != WORKSPACE_SCOPE_SHARED and state.get("group_key") != group_key)
+            ):
+                raise AccessDenied("当前工作台归属或映射已变更，请从工作台入口重新进入")
+            self._require_profile_read(user_id, state.get("profile_key"))
+            target = self._running_target(state)
+            if target is not None and touch:
+                self._touch_state(scope, runtime_key)
+            return target
 
     def _start_runtime(
         self,
@@ -204,8 +247,6 @@ class OrcaRuntimeService(WorkspaceRuntimeService):
         状态文件缺少 ``pairing_url`` 时按启动偏移重扫运行日志自愈；仍不可得时
         返回 None，由代理回落到上游页面并记录告警。
         """
-        from agent_bridge.agent_workspace.scopes import normalize_workspace_scope
-
         normalized_user = self._require_user_id(user_id)
         normalized_scope = normalize_workspace_scope(scope)
         with self._lock:

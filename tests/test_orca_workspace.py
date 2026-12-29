@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pytest
+from fastapi import Request
 
 from agent_bridge.access_control.identity import IdentityConfig, RequestIdentityResolver
 from agent_bridge.agent_workspace.adapters.orca import (
@@ -1413,3 +1414,99 @@ def test_workspace_launcher_missing_executable_raises_validation_error(
             log_path=tmp_path / "orca.log",
             identity=identity,
         )
+
+
+@pytest.mark.parametrize("scope", ["personal", "shared"])
+def test_orca_refresh_and_proxy_reject_disabled_runtime_profile(
+    service, home, passwd_lookup, monkeypatch, scope
+):
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from agent_bridge.api.routes.agent_workspace import create_agent_workspace_routes
+    from agent_bridge.core.domain import AgentBridgeError
+
+    configure_runtime(service)
+    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+    resolver = _identity_resolver()
+    app = FastAPI()
+    app.add_middleware(AgentWorkspaceProxyMiddleware, service=service, identity_resolver=resolver)
+
+    def actor(request: Request) -> str:
+        return resolver.resolve(request).user_id
+
+    @app.exception_handler(AgentBridgeError)
+    async def agent_error(request: Request, exc: AgentBridgeError):
+        return JSONResponse({"detail": exc.message}, status_code=exc.status_code)
+
+    app.include_router(create_agent_workspace_routes(service, actor), prefix="/api/v1")
+    client = TestClient(app)
+    headers = {"User-Agent": _CLIENT_UA, "X-Agent-Bridge-User": "user1", "Origin": "http://testserver"}
+    preflight = f"/api/v1/agent-workspace/orca/refresh-access?scope={scope}"
+    assert client.post(preflight, headers=headers).status_code == 409
+    assert launcher.starts == []
+
+    service.orca.authorize_workspace("user1", scope=scope, profile_key="safe")
+    state_path = next((service.paths.run_dir / "orca-runtimes").rglob("*.json"))
+    before = state_path.read_bytes()
+    result = client.post(preflight, headers=headers)
+    assert result.status_code == 204
+    assert result.content == b""
+    assert result.headers["Cache-Control"] == "no-store"
+    assert state_path.read_bytes() == before
+
+    if scope == "shared":
+        service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+        service.dsh_configs.save_group_config("root", group_key="groupb", linux_user="groupa")
+        service.access.set_user_group(actor="root", user_id="user2", group_key="groupb")
+        other_member = {**headers, "X-Agent-Bridge-User": "user2"}
+        assert client.post(preflight, headers=other_member).status_code == 403
+
+    service.governance.upsert_profile("user1", "safe", "安全平面", "", "disabled")
+    rejected = client.post(preflight, headers=headers)
+    assert rejected.status_code == 403
+    assert "能力平面已停用" in rejected.json()["detail"]
+
+    prefix = service.orca.workspace_url(scope)
+    response = client.get(prefix + "web-index.html", headers=headers)
+    assert response.status_code == 403
+    assert "能力平面已停用" in response.text
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(prefix + "ws", headers=headers):
+            pytest.fail("已停用能力平面的 Orca WebSocket 不应接受连接")
+    assert exc_info.value.code == 1008
+    assert "能力平面已停用" in exc_info.value.reason
+    assert len(launcher.starts) == 1
+    assert state_path.read_bytes() == before
+
+
+def test_orca_running_target_requires_current_group_and_linux_mapping(
+    service, home, passwd_lookup, monkeypatch
+):
+    from agent_bridge.core.domain import AccessDenied
+
+    configure_runtime(service)
+    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+    service.orca.authorize_workspace("user1", scope="personal", profile_key=None)
+    service.orca.authorize_workspace("user1", scope="shared", profile_key=None)
+    personal = service.orca.require_runtime_target("user1", scope="personal", touch=False)
+    shared = service.orca.require_runtime_target("user2", scope="shared", touch=False)
+    assert personal and shared and personal != shared
+
+    service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+    service.dsh_configs.save_group_config("root", group_key="groupb", linux_user="groupb")
+    service.access.set_user_group(actor="root", user_id="user1", group_key="groupb")
+    assert service.orca.require_runtime_target("user1", scope="shared", touch=False) is None
+    with pytest.raises(AccessDenied, match="归属或映射已变更"):
+        service.orca.require_runtime_target("user1", scope="personal", touch=False)
+
+    # 共享实例按当前小组映射的 Linux 用户解析，多个小组映射同一用户时仍可共享。
+    service.dsh_configs.save_group_config("root", group_key="groupb", linux_user="groupa")
+    assert service.orca.require_runtime_target("user1", scope="shared", touch=False) == shared
+    service.access.set_user_group(actor="root", user_id="user1", group_key=None)
+    for scope in ("personal", "shared"):
+        with pytest.raises(AccessDenied, match="尚未分配小组"):
+            service.orca.require_runtime_target("user1", scope=scope, touch=False)
+    assert len(launcher.starts) == 2

@@ -331,6 +331,8 @@ function createTabManager(options) {
     onStateChange,
     onShortcut,
     checkSession,
+    checkOrcaRefreshAccess,
+    onRefreshDenied,
   } = options;
 
   const tabs = [];
@@ -838,7 +840,16 @@ function createTabManager(options) {
       if (target) {
         const status = await checkSession();
         if (activeTab() !== tab || tabUrl(tab) !== url || !ensureGuardActive(tab)) return;
-        if (status === 'valid' && await refreshPairedOrca(webContents, target)) return;
+        if (status === 'valid') {
+          const access = await checkOrcaRefreshAccess(target.scope);
+          if (activeTab() !== tab || tabUrl(tab) !== url || !ensureGuardActive(tab)) return;
+          if (access === 'allowed') {
+            if (await refreshPairedOrca(webContents, target)) return;
+          } else if (access !== 'reenter') {
+            onRefreshDenied(access);
+            return;
+          }
+        }
       }
       if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) webContents.reload();
     } catch {

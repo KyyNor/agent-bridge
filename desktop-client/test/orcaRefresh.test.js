@@ -10,7 +10,7 @@ const workbenchUrl = (agent, scope) => origin + `/agent-bridge/workspace/live?ag
 const prefix = scope => '/agent-workspace-orca' + (scope === 'shared' ? '-shared' : '');
 
 function setup({ scope = 'personal', agent = 'orca', status = 'valid', frameScope = scope,
-  endpointScope = scope, frameSuffix = '', activeDevice = true } = {}) {
+  endpointScope = scope, frameSuffix = '', activeDevice = true, access = 'allowed' } = {}) {
   const calls = [];
   const url = workbenchUrl(agent, scope);
   const frameUrl = origin + prefix(frameScope) + '/web-index.html' + frameSuffix;
@@ -77,6 +77,11 @@ function setup({ scope = 'personal', agent = 'orca', status = 'valid', frameScop
       calls.push('me');
       return status;
     },
+    async checkOrcaRefreshAccess(targetScope) {
+      calls.push(`access:${targetScope}`);
+      return access;
+    },
+    onRefreshDenied: result => calls.push(result),
   });
   tabs.tabs.push({ id: 1, webRtcGuardInstalled: true, guard: { isAttached: () => true }, view: { webContents } });
   tabs.activateTab(1);
@@ -87,7 +92,7 @@ for (const scope of ['personal', 'shared']) {
   test(`已配对 Orca 在校验登录后只重载当前 ${scope} 子帧`, async () => {
     const { calls, reload } = setup({ scope });
     await reload();
-    assert.deepEqual(calls, ['me', 'inspect', 'child']);
+    assert.deepEqual(calls, ['me', `access:${scope}`, 'inspect', 'child']);
   });
 }
 
@@ -103,7 +108,7 @@ test('不在其他范围的文档或带配对片段的文档中执行重载检�
   for (const options of [{ frameScope: 'shared' }, { frameSuffix: '#pairing=' }]) {
     const { calls, reload } = setup(options);
     await reload();
-    assert.deepEqual(calls, ['me', 'outer']);
+    assert.deepEqual(calls, ['me', 'access:personal', 'outer']);
   }
 });
 
@@ -111,7 +116,7 @@ test('保存的端点属于其他范围或没有有效设备时走原工作台�
   for (const options of [{ endpointScope: 'shared' }, { activeDevice: false }]) {
     const { calls, reload } = setup(options);
     await reload();
-    assert.deepEqual(calls, ['me', 'inspect', 'outer']);
+    assert.deepEqual(calls, ['me', 'access:personal', 'inspect', 'outer']);
   }
 });
 
@@ -121,4 +126,19 @@ test('DSH、DSH Bots 和 Pi 直接走原有刷新', async () => {
     await reload();
     assert.deepEqual(calls, ['outer']);
   }
+});
+
+
+test('目标授权被拒绝或无法确认时既不重载内页，也不回放启动配对', async () => {
+  for (const access of ['denied', 'unavailable']) {
+    const { calls, reload } = setup({ scope: 'shared', access });
+    await reload();
+    assert.deepEqual(calls, ['me', 'access:shared', access]);
+  }
+});
+
+test('无现役工作台时保留正常进入流程', async () => {
+  const { calls, reload } = setup({ access: 'reenter' });
+  await reload();
+  assert.deepEqual(calls, ['me', 'access:personal', 'outer']);
 });

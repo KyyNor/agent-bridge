@@ -95,6 +95,8 @@ class WorkspaceStartupError(ValidationError):
 class WorkspaceRuntimeService(RuntimeProcessController):
     """按 (agent, scope, runtime key) 托管工作台实例。"""
 
+    require_current_personal_linux_mapping = False
+
     def __init__(
         self,
         *,
@@ -149,7 +151,13 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 # 不因 group/profile 变化重启。
                 group_changed = (
                     scope != WORKSPACE_SCOPE_SHARED
-                    and str(state.get("group_key") or "") != group_key
+                    and (
+                        str(state.get("group_key") or "") != group_key
+                        or (
+                            self.require_current_personal_linux_mapping
+                            and state.get("linux_user") != linux_user
+                        )
+                    )
                 )
                 profile_changed = (
                     scope != WORKSPACE_SCOPE_SHARED
@@ -198,7 +206,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                         state.get("pid"),
                         "切换能力平面"
                         if profile_changed
-                        else ("换组" if group_changed else "启动超时或进程退出"),
+                        else ("小组或 Linux 映射变更" if group_changed else "启动超时或进程退出"),
                     )
                     self._stop_state(state, scope, runtime_key)
 
@@ -214,6 +222,15 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 **({"redact_startup_failure": True} if redact_startup_failure else {}),
             )
             return self._public_status(self._compute_status(scope, runtime_key, group_key))
+
+    def _require_profile_read(self, user_id: str, profile_key: str | None) -> dict[str, Any] | None:
+        if profile_key:
+            return self._access.require_resource_read(
+                actor=user_id,
+                resource_type=ScopedResourceType.capability_profile,
+                resource_key=profile_key,
+            )
+        return None
 
     def validate_workspace_selection(
         self,
@@ -231,12 +248,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         normalized_scope = normalize_workspace_scope(scope)
         self._require_scope_supported(normalized_scope)
         cleaned_profile = str(profile_key or "").strip()
-        if cleaned_profile:
-            self._access.require_resource_read(
-                actor=normalized_user,
-                resource_type=ScopedResourceType.capability_profile,
-                resource_key=cleaned_profile,
-            )
+        self._require_profile_read(normalized_user, cleaned_profile)
         return cleaned_profile or None
 
     def authorize_workspace(
@@ -268,11 +280,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
 
         group_key = self._access.actor_group_key(normalized_user, required=True)
         # 切换到无权限 Profile 会被拒绝：沿既有资源读取规则校验能力平面。
-        self._access.require_resource_read(
-            actor=normalized_user,
-            resource_type=ScopedResourceType.capability_profile,
-            resource_key=cleaned_profile,
-        )
+        self._require_profile_read(normalized_user, cleaned_profile)
         with self._lock:
             state = self._read_state(WORKSPACE_SCOPE_PERSONAL, normalized_user)
             capability = self.capabilities.current_for_user(normalized_user)
@@ -283,6 +291,10 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 and self._probe_port(int(state.get("port") or 0), state)
                 and state.get("profile_key") == cleaned_profile
                 and state.get("group_key") == group_key
+                and (
+                    not self.require_current_personal_linux_mapping
+                    or state.get("linux_user") == self._linux_user(self._group_config(group_key), group_key)
+                )
                 and capability.profile_key == cleaned_profile
                 and capability.owner_group_key == group_key
                 and state.get("capability_digest")
@@ -341,15 +353,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             running = bool(state) and self._pid_alive(int(state.get("pid") or 0))
             if running:
                 active_profile = (state.get("profile_key") or None) if state else None
-                if active_profile:
-                    # 共享平面是 runtime 属性：无权访问 active profile 的成员
-                    # 不得进入（capability 以 runtime/Linux 用户身份审计，成员
-                    # 权限只在进入口校验）。
-                    self._access.require_resource_read(
-                        actor=user_id,
-                        resource_type=ScopedResourceType.capability_profile,
-                        resource_key=str(active_profile),
-                    )
+                # 共享平面是 runtime 属性，始终校验成员对实际挂载平面的读取权限。
+                self._require_profile_read(user_id, active_profile)
                 status = self.ensure_running(user_id, scope=WORKSPACE_SCOPE_SHARED)
                 logger.info(
                     "%s 共享工作台复用现有 Runtime user=%s shared=%s profile=%s",
@@ -367,11 +372,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             # 未运行：本次请求（首位成员）决定下一次共享 Runtime 的 active profile。
             effective_profile = profile_key or None
             if effective_profile:
-                self._access.require_resource_read(
-                    actor=user_id,
-                    resource_type=ScopedResourceType.capability_profile,
-                    resource_key=str(effective_profile),
-                )
+                self._require_profile_read(user_id, effective_profile)
                 runtime_capability = self.capabilities.issue(
                     user_id=linux_user,
                     profile_key=str(effective_profile),
@@ -508,14 +509,19 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         with self._lock:
             runtime_key, _ = self._resolve_runtime_key(normalized_user, scope, None)
             state = self._read_state(scope, runtime_key)
-            if not state:
-                return None
-            pid = int(state.get("pid") or 0)
-            port = int(state.get("port") or 0)
-            if not (pid and port and self._pid_alive(pid) and self._probe_port(port, state)):
-                return None
-            self._touch_state(scope, runtime_key)
-            return self._base_url_for_port(port)
+            target = self._running_target(state)
+            if target is not None:
+                self._touch_state(scope, runtime_key)
+            return target
+
+    def _running_target(self, state: dict[str, Any] | None) -> str | None:
+        if state is None:
+            return None
+        pid = int(state.get("pid") or 0)
+        port = int(state.get("port") or 0)
+        if not (pid and port and self._pid_alive(pid) and self._probe_port(port, state)):
+            return None
+        return self._base_url_for_port(port)
 
     def workspace_url(self, scope: str) -> str:
         """该范围的浏览器入口前缀（代理前缀 + 尾斜杠）。"""
