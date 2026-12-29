@@ -170,13 +170,13 @@ SSO Cookie，再 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`ne
 
 ### 专用隔离客户端（`desktop-client/`）
 
-个人 DSH 和 Pi Web 的一轮回复结算后，正在运行的 Windows 隔离客户端可在你切到别处时显示系统通知。合并后的 DSH Bots 普通对话沿用 DSH 的提醒。点击回原会话查看回复。通知只显示结果提示。提醒查询和点击授权走独立于页面长连接的 WebSocket，沿用工作台登录态。
+个人 DSH 和 Pi Web 的一轮回复结算后，正在运行的 Windows 隔离客户端可在你切到别处时显示系统通知。合并后的 DSH Bots 普通对话沿用 DSH 的提醒。成功通知显示最多 160 个字符的纯文本回复预览，截断保留完整字符组合。折叠区仅预览摘要，弹窗内容留在原会话。缺少可显示正文、失败或取消时显示状态。点击会重新校验权限，并优先回到已打开的原会话标签。提醒查询和点击授权走独立于页面长连接的 WebSocket，沿用工作台登录态。
 
 仓库内置基于 Electron 的独立隔离客户端（`desktop-client/`，不影响根 Python 与管理后台构建）：
 
 - **四层单点死锁与零 DNS**：仅允许访问同目录 `config.json` 中配置的单个 `http://<IPv4/IPv6>:<端口>`（拒绝一切域名、`localhost`、`https://`、凭据与路径）。通过 L1 `host-resolver-rules`（屏蔽全部域名解析）、`force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `unsafely-treat-insecure-origin-as-secure`（纯 HTTP 内网 IP 下保持 `window.isSecureContext === true`），叠加 L2 本机 403 阻断代理（`<-loopback>;<IP>:<端口>`）与 `webRequest` 白名单，以及 L3 导航/重定向/弹窗/权限/下载锁（同源 `window.open` 转为新标签页，非同源拦截，禁止 `shell.openExternal`）。
 - **剪贴板自动识别与顶栏多标签**：窗口获得焦点时自动识别剪贴板中的 `/agent-client/bootstrap?ticket=...` 一次性链接，立即清空该条票据并新开/复用标签页直达工作台；顶栏保留「粘贴直达」（`Ctrl+Alt+V` / `Ctrl+Shift+L`）与右侧隔离状态胶囊/拦截明细弹层。
-- **开发测试与 Windows x64 绿色版交叉构建**（无需 Wine，便携 EXE 使用亮色应用图标，详见 `desktop-client/README.md`）：
+- **开发测试与 Windows x64 绿色版交叉构建**（无需 Wine，便携启动器与内置 Electron EXE 均使用亮色应用图标，详见 `desktop-client/README.md`）：
 
 ```bash
 cd desktop-client

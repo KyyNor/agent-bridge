@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { downloadArtifact } from '@electron/get';
 import { extract } from '@electron-internal/extract-zip';
 import { build, Platform } from 'electron-builder';
+import { convertIcon } from 'app-builder-lib/out/util/iconConverter.js';
+import { Data, NtExecutable, NtExecutableResource, Resource } from 'resedit';
 
 import { verifyProductionPackage } from './package-verify.mjs';
 
@@ -18,6 +20,51 @@ const { DEFAULT_PLACEHOLDER_URL, validateServerUrl } = require('../src/config');
 
 const ARTIFACT_NAME = 'AgentBridgeClient-win32-x64.exe';
 const EXE_NAME = 'AgentBridgeClient.exe';
+
+function readExecutableIcons(file) {
+  const executable = NtExecutable.from(fs.readFileSync(file));
+  const resources = NtExecutableResource.from(executable);
+  return { executable, resources, groups: Resource.IconGroupEntry.fromEntries(resources.entries) };
+}
+
+function iconFrames(items) {
+  return items.map((item) => {
+    const data = Buffer.from(item.isRaw() ? item.bin : item.generate());
+    return `${item.width || 256}x${item.height || 256}:${data.toString('base64')}`;
+  }).sort().join('\n');
+}
+
+function verifyExecutableIcon(file, expected) {
+  const { groups, resources } = readExecutableIcons(file);
+  if (!groups.length || groups.some((group) => iconFrames(group.getIconItemsFromEntries(resources.entries)) !== expected)) {
+    throw new Error(`EXE 图标资源与品牌源图标不一致：${file}`);
+  }
+}
+
+async function prepareBrandIcon(staging, sourceSrcDir, exePath) {
+  // prepackaged 输入会跳过 electron-builder 的应用 EXE 资源编辑。
+  const { icons, isFallback } = await convertIcon({
+    sources: [path.join(sourceSrcDir, 'assets', 'icon-light.png')],
+    fallbackSources: [],
+    roots: [sourceSrcDir],
+    format: 'ico',
+    outDir: path.join(staging, 'brand-icon'),
+  });
+  if (isFallback || icons.length !== 1) throw new Error('无法从亮色品牌图标生成 ICO');
+  const iconPath = icons[0].file;
+  const items = Data.IconFile.from(fs.readFileSync(iconPath)).icons.map(({ data }) => data);
+  if (!items.length) throw new Error('亮色品牌 ICO 缺少图像');
+  const { executable, resources, groups } = readExecutableIcons(exePath);
+  if (!groups.length) throw new Error('Electron EXE 缺少可替换的图标组');
+  for (const group of groups) {
+    Resource.IconGroupEntry.replaceIconsForResource(resources.entries, group.id, group.lang, items);
+  }
+  resources.outputResource(executable);
+  fs.writeFileSync(exePath, Buffer.from(executable.generate()));
+  const expected = iconFrames(items);
+  verifyExecutableIcon(exePath, expected);
+  return { iconPath, expected };
+}
 
 function parseArgs(argv) {
   const result = { serverUrl: null, fromServerToml: undefined, outputDir: null, help: false };
@@ -155,6 +202,7 @@ async function main() {
 
     const appDir = path.join(unpackedDir, 'resources', 'app');
     const sourceSrcDir = path.join(desktopRoot, 'src');
+    const brand = await prepareBrandIcon(staging, sourceSrcDir, path.join(unpackedDir, EXE_NAME));
     fs.mkdirSync(appDir);
     const { name, version, description, main, author, license } = pkg;
     fs.writeFileSync(
@@ -182,7 +230,7 @@ async function main() {
         electronVersion,
         directories: { output: outputDir },
         win: {
-          icon: path.join(sourceSrcDir, 'assets', 'icon-light.png'),
+          icon: brand.iconPath,
           signAndEditExecutable: false,
         },
         // electron-builder 26.18 omits UNPACK_DIR_NAME for true, so each launch uses $PLUGINSDIR.
@@ -191,6 +239,7 @@ async function main() {
     });
 
     const stagedArtifact = path.join(outputDir, ARTIFACT_NAME);
+    verifyExecutableIcon(stagedArtifact, brand.expected);
     // 同一文件系统原子发布完整文件；目标名已被另一构建占用时拒绝覆盖。
     fs.linkSync(stagedArtifact, artifactPath);
     const sizeMiB = (fs.statSync(artifactPath).size / (1024 * 1024)).toFixed(1);

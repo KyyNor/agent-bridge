@@ -221,7 +221,7 @@ Agent runtime 配置暂时强制 `slug == type`。现阶段同 type 多 slug 没
 
 Windows 隔离客户端运行期间，个人 DSH 与 Pi Web 的可信结算可进入完成提醒。合并的 Bots 普通会话走 DSH 同一来源。DSH 使用授权的 `session/follow` 日志，以同会话 `turn/start`、`assistant/message`、`turn/end` 关联轮次，历史快照只恢复仍打开的一轮。受管 Web 插件使用 DSH 会话导航服务处理跳转，用户切换会话时保留运行中会话的订阅。Pi 从会话 SSE 的 `agent_settled` 与 `user_message_entry` 定位轮次，并在已授权历史活动分支核验本轮助手消息。没有可信结算或可核验回复时不报成功。失败和取消有各自文案。
 
-完成提醒接口消费内存中的短期记录，只用现有隔离客户端分区和 SSO Cookie。桌面主进程读取列表和点击定位时分别建立同源单次 WebSocket，沿用 Chromium 网络锁和原分区 Cookie，Bridge 在每次握手重新确认权限。服务端每次校验个人归属、当前实例代次和选用的能力平面权限。客户端重连延用成功游标，首次从当前水位开始。通知只带固定文案与随机通知 ID，通过当前登录重新核验后打开原会话。期间上游连接缺失的轮次应保持未确认。关闭客户端遵守现有退出行为。共享工作台、独立 Bots 工单、网页终端和 Orca 不在本次接入范围内。
+完成提醒接口消费内存中的短期记录，只用现有隔离客户端分区和 SSO Cookie。桌面主进程读取列表和点击定位时分别建立同源单次 WebSocket，沿用 Chromium 网络锁和原分区 Cookie，Bridge 在每次握手重新确认权限。服务端每次校验个人归属、当前实例代次和选用的能力平面权限。客户端重连延用成功游标，首次从当前水位开始。成功通知可附带最终助手消息的纯文本预览，排除隐藏内容及链接目标。生 HTML 只提取已识别的正文结构，折叠区仅保留首个直接摘要，弹窗及未识别组件整体省略。预览最多 160 个 Unicode 字符并按完整字素簇截断。无可见正文时只显示状态。轮询同时核验尚存的通知 ID，切号、失效或撤权时关闭受影响的本地通知。激活参数只有随机通知 ID，点击时用当前登录重新核验。原标签仍打开时在其中定位，原标签关闭后复用仍显示该会话的标签，找不到时才新开。期间上游连接缺失的轮次应保持未确认。关闭客户端遵守现有退出行为。共享工作台、独立 Bots 工单、网页终端和 Orca 不在本次接入范围内。
 
 工作台入口使用原生单选控件选择 Agent、范围和能力平面。共享实例锁定能力平面时，
 选择组同时禁用鼠标与键盘修改。
@@ -277,7 +277,7 @@ WebSocket 以 1008 关闭。普通浏览器的个人 DSH/Pi 默认使用网页�
 注入失败、脚本校验失败或 debugger detach 立即关闭标签；壳层运行在独立无网 `agent-bridge-shell` 分区，通过 `ResizeObserver`
 同步顶栏/提示条/弹层高度；生产入口 `src/main.js` 不包含/不读取任何 E2E 测试环境变量与测试脚本，测试入口独立在
 `test/e2e-main.js`（不进入生产包）；`clipboardWatch.js` 识别 `/agent-client/bootstrap?ticket=...`（SHA-256 摘要去重，命中后清空原剪贴板），
-顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过官方 Electron 运行时与 electron-builder 的 NSIS portable 目标无 Wine 交叉构建 Windows x64 单文件 EXE，启动器文件图标复用亮色应用图标，
+顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过官方 Electron 运行时与 electron-builder 的 NSIS portable 目标无 Wine 交叉构建 Windows x64 单文件 EXE，启动器与内置 Electron EXE 的 PE 图标都从亮色应用图标生成，最终发布前逐帧核验，
 支持 `--output-dir` 输出到独立目录（避免覆盖旧包）。`scripts/package-verify.mjs` 校验源码一致、无测试入口与关键开关字符串后，打包器输出 `AgentBridgeClient-win32-x64.exe`，部署到 `<AGENT_BRIDGE_ROOT>/downloads/` 供登录用户下载。
 
 架构分两层：
