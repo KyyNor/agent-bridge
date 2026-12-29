@@ -135,7 +135,7 @@ npm run pack:win -- --output-dir release-fixed --from-server-toml
 ```
 
 默认只输出 `release/AgentBridgeClient-win32-x64.exe`。同名文件已存在时构建会退出，请为新构建指定独立的 `--output-dir`。
-便携 EXE 的文件图标使用现有亮色应用图标；客户端窗口图标随主题切换。
+便携启动器和内置 Electron EXE 的 PE 图标均由同一亮色应用图标生成，打包会核验两层的图标资源。客户端窗口图标随主题切换。
 
 下载后双击 EXE 即可启动。启动器在 Windows 临时目录内解包运行时，并在客户端正常退出后清理。用户配置、登录态和标签记录保存在系统用户目录。EXE 内置了合法地址时，可直接在客户端等待直达链接。使用默认占位符构建时，按客户端界面显示的路径创建 `config.json`，填写地址后重启。
 

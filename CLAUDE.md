@@ -277,7 +277,7 @@ WebSocket 以 1008 关闭。普通浏览器的个人 DSH/Pi 默认使用网页�
 注入失败、脚本校验失败或 debugger detach 立即关闭标签；壳层运行在独立无网 `agent-bridge-shell` 分区，通过 `ResizeObserver`
 同步顶栏/提示条/弹层高度；生产入口 `src/main.js` 不包含/不读取任何 E2E 测试环境变量与测试脚本，测试入口独立在
 `test/e2e-main.js`（不进入生产包）；`clipboardWatch.js` 识别 `/agent-client/bootstrap?ticket=...`（SHA-256 摘要去重，命中后清空原剪贴板），
-顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过官方 Electron 运行时与 electron-builder 的 NSIS portable 目标无 Wine 交叉构建 Windows x64 单文件 EXE，启动器文件图标复用亮色应用图标，
+顶栏保留手动粘贴兜底；`scripts/package-win.mjs` 通过官方 Electron 运行时与 electron-builder 的 NSIS portable 目标无 Wine 交叉构建 Windows x64 单文件 EXE，启动器与内置 Electron EXE 的 PE 图标都从亮色应用图标生成，最终发布前逐帧核验，
 支持 `--output-dir` 输出到独立目录（避免覆盖旧包）。`scripts/package-verify.mjs` 校验源码一致、无测试入口与关键开关字符串后，打包器输出 `AgentBridgeClient-win32-x64.exe`，部署到 `<AGENT_BRIDGE_ROOT>/downloads/` 供登录用户下载。
 
 架构分两层：
