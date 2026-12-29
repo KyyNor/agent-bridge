@@ -380,6 +380,7 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   校验（缺失或跨域以 1008 关闭）。引导页会在登录态 HTML 中下发配对 offer 的
   `deviceToken`/`publicKeyB64` 字段（剥离回环 endpoint 与裸配对 URL），文档不得声称
   这些字段用于客户端配对。Orca 仅提供专用隔离客户端内的 Web 工作台；按所选 Profile 和范围授权并启动或复用 runtime。
+- **隔离客户端刷新**：顶栏按钮与刷新快捷键共用入口。校验平台会话后，仅对同源当前范围、无配对片段且可读取已配对设备记录的 Orca 内页执行重载。其余情况保留原工作台入口和校验流程。
 - **托管默认设置**：Orca 启动前无论是否选择 Profile、个人/共享范围，都要把当前
   Profile 的 `settings` 文档托管为 `agentDefaultSurface: "chat"` 与
   `disabledTuiAgents` = Orca v1.4.318 全部 47 个 TuiAgent 除去 `dsh`、`pi`、

@@ -8,6 +8,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { orcaRefreshTarget, refreshPairedOrca } = require('./orcaRefresh');
 
 const {
   isUrlAllowed,
@@ -329,6 +330,7 @@ function createTabManager(options) {
     onBlock,
     onStateChange,
     onShortcut,
+    checkSession,
   } = options;
 
   const tabs = [];
@@ -825,13 +827,24 @@ function createTabManager(options) {
     activateTab(tabs[nextIndex].id);
   }
 
-  function reloadActive() {
+  async function reloadActive() {
     const tab = activeTab();
-    if (!ensureGuardActive(tab)) return;
+    if (!ensureGuardActive(tab) || tab.refreshing) return;
+    const webContents = tab.view.webContents;
+    const url = tabUrl(tab);
+    const target = orcaRefreshTarget(url, config?.origin);
+    tab.refreshing = true;
     try {
-      tab.view.webContents.reload();
+      if (target) {
+        const status = await checkSession();
+        if (activeTab() !== tab || tabUrl(tab) !== url || !ensureGuardActive(tab)) return;
+        if (status === 'valid' && await refreshPairedOrca(webContents, target)) return;
+      }
+      if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) webContents.reload();
     } catch {
-      /* ignore */
+      // 帧关闭或导航发生竞态时，保留用户当前页面。
+    } finally {
+      tab.refreshing = false;
     }
   }
 

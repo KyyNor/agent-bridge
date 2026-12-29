@@ -584,6 +584,7 @@ async function startClient(electron, loaded, options = {}) {
     onBlock: addBlock,
     onStateChange: scheduleState,
     onShortcut: handleShortcut,
+    checkSession,
   });
 
   if (config) {

@@ -522,7 +522,7 @@ DSH Web、通用插件和 `@kadaliao/dsh-bots@0.26.1`。从未使用过旧 DSH B
   用户，绝不对用户源目录执行 root chmod/chown；SQLite 主库与 `-wal`/`-shm`/
   `-journal` 均拒绝软链并以 `O_NOFOLLOW` 文件描述符收紧权限。模型接入仍沿用
   Orca 自身配置。
-- **仅 Web**：Orca 在专用隔离客户端中打开。普通浏览器可在选择页复制一次性直达链接。
+- **仅 Web**：Orca 在专用隔离客户端中打开。普通浏览器可在选择页复制一次性直达链接。 已配对标签在登录仍有效时可用顶栏或 Ctrl+R 刷新当前 Orca 内页。
 - **引导页字段说明**：Orca 根引导页为了让已登录浏览器改写配对入口并完成 WebSocket E2EE
   握手，会在登录 Cookie 鉴权后的 HTML 中下发配对 offer 的 `deviceToken`/`publicKeyB64`
   等字段（剥离内部回环 `endpoint` 与裸 `orca://pair?code=` 地址）；状态文件仍为 0600，
