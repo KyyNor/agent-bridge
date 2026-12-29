@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { test } = require('node:test');
-const { createCompletionNotifications, displaysSession } = require('../src/completionNotifications');
+const { createCompletionNotifications, createCompletionRequest, displaysSession } = require('../src/completionNotifications');
 
 const origin = 'http://127.0.0.1:8765';
 const workspace = `${origin}/agent-bridge/workspace/live?agent=dshbot&scope=personal&mode=web`;
@@ -45,13 +45,13 @@ test('同一通知只投递一次，通知中心点击重新取授权目的地',
     createTab: opened,
   };
   const win = { isDestroyed: () => false, isFocused: () => true, isMinimized: () => false, show() {}, focus() {} };
-  const session = { async fetch(url, options) {
-    requests.push({ url, options });
-    if (url.endsWith(event.id)) return Response.json({ agent: 'dsh', session: event.session, profile: 'profile' });
-    return Response.json({ cursor: 'new-cursor', events: [event, event] });
-  } };
+  const request = async (suffix) => {
+    requests.push(suffix);
+    if (suffix.endsWith(event.id)) return { status: 200, data: { agent: 'dsh', session: event.session, profile: 'profile' } };
+    return { status: 200, data: { cursor: 'new-cursor', events: [event, event] } };
+  };
   const client = createCompletionNotifications({
-    Notification, session, origin, getWindow: () => win, tabs, onUnavailable: assert.fail,
+    Notification, request, origin, getWindow: () => win, tabs, onUnavailable: assert.fail,
   });
   try {
     client.startWhenWorkspaceOpens();
@@ -69,8 +69,27 @@ test('同一通知只投递一次，通知中心点击重新取授权目的地',
     assert.equal(destination.searchParams.get('session'), event.session);
     assert.equal(destination.searchParams.get('profile'), 'profile');
     assert.equal(requests.length, 2);
-    assert.equal(requests[1].options.redirect, 'error');
+    assert.equal(requests[1], '/' + event.id);
   } finally {
     client.stop();
   }
+});
+
+test('通知握手绑定唯一 Bridge 和现有 Chromium 会话', async () => {
+  const session = {};
+  const requests = [];
+  class WebSocket extends EventTarget {
+    constructor(url, options) {
+      super();
+      requests.push({ url, options });
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: '{"status":404}' })));
+    }
+    close() {}
+  }
+  const request = createCompletionRequest({ WebSocket, session, origin });
+  assert.deepEqual(await request('/' + event.id), { status: 404 });
+  assert.deepEqual(requests, [{
+    url: 'ws://127.0.0.1:8765/api/v1/agent-workspace/client/completions/' + event.id,
+    options: { session, origin, useSessionCookies: true },
+  }]);
 });

@@ -58,22 +58,44 @@ function validEvent(event) {
     && ['dsh', 'pi'].includes(event.agent) && OUTCOMES.has(event.outcome);
 }
 
-function createCompletionNotifications({ Notification, session, origin, getWindow, tabs, icon, onUnavailable }) {
+// Chromium 的 WebSocket 连接池独立于页面的 HTTP 长连接。每次握手使用当前分区登录态。
+function createCompletionRequest({ WebSocket, session, origin }) {
+  const endpoint = new URL(COMPLETIONS_PATH, origin);
+  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+  return (suffix) => new Promise((resolve, reject) => {
+    const socket = new WebSocket(endpoint.href + suffix, { session, origin, useSessionCookies: true });
+    let settled = false;
+    const timer = setTimeout(() => finish(), 5000);
+    function finish(response) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.close();
+      if (Number.isInteger(response?.status)) resolve(response);
+      else reject(new Error('完成提醒连接不可用'));
+    }
+    socket.addEventListener('message', ({ data }) => {
+      let response;
+      try {
+        response = JSON.parse(data);
+      } catch {
+        finish();
+        return;
+      }
+      finish(response);
+    }, { once: true });
+    socket.addEventListener('error', () => finish(), { once: true });
+    socket.addEventListener('close', () => finish(), { once: true });
+  });
+}
+
+function createCompletionNotifications({ Notification, request, origin, getWindow, tabs, icon, onUnavailable }) {
   const pending = new Map();
   const seen = new Map();
   let cursor = '';
   let timer;
   let stopped = false;
   let started = false;
-
-  async function request(suffix) {
-    return session.fetch(origin + COMPLETIONS_PATH + suffix, {
-      credentials: 'include',
-      cache: 'no-store',
-      redirect: 'error',
-      signal: AbortSignal.timeout(5000),
-    });
-  }
 
   async function open(event) {
     const win = getWindow();
@@ -83,12 +105,12 @@ function createCompletionNotifications({ Notification, session, origin, getWindo
     win.focus();
     try {
       const response = await request(`/${event.id}`);
-      if (!response.ok || stopped) {
+      if (response.status !== 200 || stopped) {
         if (!stopped) onUnavailable();
         return;
       }
-      const destination = await response.json();
-      if (stopped || destination.agent !== event.agent || destination.session !== event.session) return;
+      const destination = response.data;
+      if (stopped || destination?.agent !== event.agent || destination.session !== event.session) return;
       const existing = tabs.tabs.find((tab) => displaysSession(tab, origin, event));
       if (existing) {
         tabs.activateTab(existing.id);
@@ -150,10 +172,10 @@ function createCompletionNotifications({ Notification, session, origin, getWindo
         cursor = '';
         for (const receipt of pending.values()) receipt.toast?.close();
         pending.clear();
-      } else if (response.ok) {
-        const data = await response.json();
+      } else if (response.status === 200) {
+        const data = response.data;
         if (stopped) return;
-        if (typeof data.cursor === 'string' && Array.isArray(data.events)) {
+        if (typeof data?.cursor === 'string' && Array.isArray(data.events)) {
           cursor = data.cursor;
           for (const event of data.events) notify(event);
         }
@@ -180,4 +202,4 @@ function createCompletionNotifications({ Notification, session, origin, getWindo
   };
 }
 
-module.exports = { createCompletionNotifications, displaysSession };
+module.exports = { createCompletionNotifications, createCompletionRequest, displaysSession };

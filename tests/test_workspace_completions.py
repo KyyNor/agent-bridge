@@ -1,6 +1,6 @@
 import json
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 import pytest
@@ -137,12 +137,24 @@ def test_feed_binds_reader_cursor_destination_and_runtime_generation():
     assert client.get(click, headers={"fixture-actor": "other"}).status_code == 404
     assert client.get(click, headers={"user-agent": "ordinary-browser"}).status_code == 403
     assert client.get(click, headers={"origin": "http://other.example"}).status_code == 403
+    same_origin = {"origin": "http://testserver"}
+    with client.websocket_connect(f"{route}?cursor={first}", headers=same_origin) as socket:
+        assert socket.receive_json() == {"status": 200, "data": feed}
+    with client.websocket_connect(click, headers=same_origin) as socket:
+        assert socket.receive_json() == {"status": 200, "data": client.get(click).json()}
+    for headers in ({}, {"origin": "https://testserver"}, {"origin": "http://other.example"},
+                    {**same_origin, "user-agent": "ordinary-browser"}):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(route, headers=headers):
+                pytest.fail("拒绝的握手不应建立连接")
     service.generation = "new-generation"
     assert client.get(route, params={"cursor": first}).json()["events"] == []
     assert client.get(click).status_code == 404
     service.generation = "generation"
     service.allowed = False
     assert client.get(click).status_code == 404
+    with client.websocket_connect(click, headers=same_origin) as socket:
+        assert socket.receive_json() == {"status": 404}
 
 
 def test_inbox_drops_expired_receipts_and_bounds_replay():

@@ -23,7 +23,7 @@ const {
 } = require('./networkLock');
 const { createClipboardWatcher } = require('./clipboardWatch');
 const { createTabManager } = require('./tabManager');
-const { createCompletionNotifications } = require('./completionNotifications');
+const { createCompletionNotifications, createCompletionRequest } = require('./completionNotifications');
 
 const ASSETS_DIR = path.join(__dirname, 'assets');
 const APP_ICON_PATHS = {
@@ -138,6 +138,7 @@ async function startClient(electron, loaded, options = {}) {
     ipcMain,
     nativeTheme,
     Notification,
+    net,
   } = electron;
   const clipboardApi = options.clipboard || electronClipboard;
   // 默认亮色：同步 Chromium 的 prefers-color-scheme，让「跟随系统」的工作台页面与外壳一致。
@@ -609,7 +610,8 @@ async function startClient(electron, loaded, options = {}) {
     installDownloadHandler(session.defaultSession);
     if (process.platform === 'win32') {
       completionNotifications = createCompletionNotifications({
-        Notification, session: workspaceSession, origin: config.origin,
+        Notification, origin: config.origin,
+        request: createCompletionRequest({ WebSocket: net.WebSocket, session: workspaceSession, origin: config.origin }),
         getWindow: () => shellWindow, tabs: tabManager, icon: APP_ICON_PATHS.light,
         onUnavailable: () => sendNotice('此工作台会话暂不可访问，请确认登录状态。', { kind: 'error' }),
       });
