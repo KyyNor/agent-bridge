@@ -87,6 +87,7 @@ test('实时授权后复用显示同一会话的背景标签，或在原标签�
     ['Pi 原标签切换会话', 'pi', pi, `${origin}/agent-workspace-pi/?session=another`, true, 200, 'navigate'],
     ['Pi 收到通知前原标签已切换会话', 'pi', pi, `${origin}/agent-workspace-pi/?session=another`, true, 200, 'navigate', true],
     ['两个 DSH 标签显示同一会话时复用原标签', 'dsh', dsh, dsh, true, 200, 'activate', false, true],
+    ['原标签已切走且副本仍显示时回原标签', 'dsh', dsh, `${origin}/agent-workspace/#agent-bridge-session=another`, true, 200, 'navigate', false, true],
     ['原标签关闭', 'dsh', dsh, dsh, false, 200, 'create'],
     ['权限撤销', 'dsh', dsh, dsh, true, 404, 'denied'],
   ]) {
@@ -146,6 +147,80 @@ test('实时授权后复用显示同一会话的背景标签，或在原标签�
         client.stop();
       }
     });
+  }
+});
+
+test('切号、运行权限失效和登出关闭已送达通知，同账号空列表保留通知', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requested = [];
+  const shown = [];
+  const routes = [];
+  const clicks = [];
+  let finishClick;
+  let activation;
+  class Notification extends EventEmitter {
+    static isSupported() { return true; }
+    static handleActivation(handler) { activation = handler; }
+    constructor(options) { super(); this.options = options; this.closed = false; }
+    show() { shown.push(this); }
+    close() { this.closed = true; }
+  }
+  const tabFixture = tab(workspace, origin + '/agent-workspace/');
+  const b = { ...event, id: 'b'.repeat(32) };
+  const c = { ...event, id: 'c'.repeat(32) };
+  const feed = (cursor, events = [], revoked = []) => ({ status: 200, data: { cursor, events, revoked } });
+  const replies = [
+    feed('owner.1', [event, event]), feed('owner.2'), feed('owner.3', [event]),
+    feed('other.3'), feed('other.4', [b, c]), feed('other.5', [], [b.id]), { status: 403 },
+  ];
+  const client = createCompletionNotifications({
+    Notification, origin, tabs: {
+      tabs: [tabFixture], getActiveTab: () => tabFixture, createTab: (url) => routes.push(url),
+    },
+    getWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+    onUnavailable: assert.fail,
+    async request(suffix) {
+      if (suffix.startsWith('/')) {
+        clicks.push(suffix);
+        return new Promise((resolve) => { finishClick = resolve; });
+      }
+      requested.push(new URLSearchParams(suffix));
+      return replies.shift();
+    },
+  });
+  const poll = async () => {
+    t.mock.timers.tick(2000);
+    await new Promise(setImmediate);
+  };
+  try {
+    client.startWhenWorkspaceOpens();
+    await new Promise(setImmediate);
+    assert.equal(shown.length, 1);
+    shown[0].emit('close');
+    await poll();
+    assert.equal(requested[1].get('pending'), event.id);
+    assert.equal(shown[0].closed, false);
+    await poll();
+    assert.equal(shown.length, 1);
+    await poll();
+    assert.equal(shown[0].closed, true);
+    activation({ type: 'click', arguments: event.id });
+    assert.deepEqual(clicks, []);
+    await poll();
+    assert.equal(shown.length, 3);
+    activation({ type: 'click', arguments: b.id });
+    assert.deepEqual(clicks, ['/' + b.id]);
+    await poll();
+    finishClick({ status: 200, data: { agent: b.agent, session: b.session } });
+    await new Promise(setImmediate);
+    assert.deepEqual(routes, []);
+    assert.equal(requested[5].get('pending'), [b.id, c.id].join(','));
+    assert.equal(shown[1].closed, true);
+    assert.equal(shown[2].closed, false);
+    await poll();
+    assert.equal(shown[2].closed, true);
+  } finally {
+    client.stop();
   }
 });
 

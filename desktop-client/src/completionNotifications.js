@@ -92,6 +92,7 @@ function createCompletionNotifications({ Notification, request, origin, getWindo
   const pending = new Map();
   const seen = new Map();
   const observedTabs = new WeakMap();
+  const openingTabs = new WeakMap();
   let sessionOrder = 0;
   let cursor = '';
   let timer;
@@ -133,34 +134,54 @@ function createCompletionNotifications({ Notification, request, origin, getWindo
       if (visit && (!latest || visit.selected > latest.selected
           || (visit.selected === latest.selected && visit.order > latest.order))) {
         latest = visit;
-        original = { id: tab.id, url: observed.url };
+        original = tab;
       }
     }
     return original;
   }
 
-  async function open({ event, originalTab }) {
+  function withdraw(id) {
+    const receipt = pending.get(id);
+    pending.delete(id);
+    try {
+      receipt?.toast.close();
+    } catch {
+      console.warn('[client] 无法撤回已提交的 Windows 完成通知');
+    }
+  }
+
+  function withdrawAll() {
+    for (const id of pending.keys()) withdraw(id);
+    for (const tab of tabs.tabs) observedTabs.delete(tab);
+  }
+
+  async function open(receipt) {
+    const { event, originalTab } = receipt;
     const win = getWindow();
     if (!win || win.isDestroyed()) return;
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
     try {
       const response = await request(`/${event.id}`);
-      if (response.status !== 200 || stopped) {
-        if (!stopped) onUnavailable();
+      if (stopped || pending.get(event.id) !== receipt) return;
+      if (response.status !== 200) {
+        if (response.status === 401 || response.status === 403) {
+          cursor = '';
+          withdrawAll();
+        } else {
+          withdraw(event.id);
+        }
+        if (!win.isDestroyed()) {
+          win.show();
+          win.focus();
+          onUnavailable();
+        }
         return;
       }
       const destination = response.data;
-      if (stopped || destination?.agent !== event.agent || destination.session !== event.session) return;
-      const original = originalTab && tabs.tabs.find((tab) => tab.id === originalTab.id
-        && tabWorkspace(tab, origin)?.url === originalTab.url);
-      const active = tabs.getActiveTab();
-      const existing = [original, active, ...tabs.tabs].find((tab) => displaysSession(tab, origin, event));
-      if (existing) {
-        tabs.activateTab(existing.id);
-        return;
-      }
+      withdraw(event.id);
+      if (win.isDestroyed() || destination?.agent !== event.agent || destination.session !== event.session) return;
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
       const query = new URLSearchParams({
         agent: event.agent, scope: 'personal', mode: 'web', session: event.session,
       });
@@ -168,18 +189,38 @@ function createCompletionNotifications({ Notification, request, origin, getWindo
         query.set('profile', destination.profile);
       }
       const url = `${origin}${WORKSPACE_PATH}?${query}`;
-      if (original && await tabs.navigateTab(original.id, url)) return;
-      tabs.createTab(url, { activate: true });
+      if (originalTab && !originalTab.destroyed && tabs.tabs.includes(originalTab)) {
+        if (displaysSession(originalTab, origin, event)) {
+          tabs.activateTab(originalTab.id);
+          return;
+        }
+        if (await tabs.navigateTab(originalTab.id, url)) return;
+      }
+      const active = tabs.getActiveTab();
+      const existing = [active, ...tabs.tabs].find((tab) => {
+        if (displaysSession(tab, origin, event)) return true;
+        if (!tab || tab.destroyed || !tab.loading || openingTabs.get(tab) !== url) return false;
+        const current = tab.view.webContents.getURL();
+        return current === 'about:blank' || current === '' || current === url;
+      });
+      if (existing) {
+        tabs.activateTab(existing.id);
+        return;
+      }
+      const opened = tabs.createTab(url, { activate: true });
+      if (opened && typeof opened === 'object') openingTabs.set(opened, url);
     } catch {
       if (!stopped) onUnavailable();
+    } finally {
+      receipt.opening = false;
     }
   }
 
   Notification.handleActivation((activation) => {
     if (stopped || activation.type !== 'click' || !VALID_RECEIPT.test(activation.arguments)) return;
     const receipt = pending.get(activation.arguments);
-    if (!receipt) return;
-    pending.delete(activation.arguments);
+    if (!receipt || receipt.opening) return;
+    receipt.opening = true;
     void open(receipt);
   });
 
@@ -191,9 +232,7 @@ function createCompletionNotifications({ Notification, request, origin, getWindo
     if (!win || win.isDestroyed()) return;
     if (win.isFocused() && !win.isMinimized() && displaysSession(tabs.getActiveTab(), origin, event)) return;
     if (pending.size >= 64) {
-      const [id, oldest] = pending.entries().next().value;
-      pending.delete(id);
-      oldest.toast?.close();
+      withdraw(pending.keys().next().value);
     }
     const preview = event.outcome === 'success' && typeof event.preview === 'string' && event.preview.trim();
     const toast = new Notification({
@@ -209,7 +248,6 @@ function createCompletionNotifications({ Notification, request, origin, getWindo
       toast,
     };
     pending.set(event.id, receipt);
-    toast.once('close', () => { receipt.toast = null; });
     toast.once('failed', () => {
       pending.delete(event.id);
       console.warn('[client] Windows 完成通知提交失败');
@@ -219,19 +257,23 @@ function createCompletionNotifications({ Notification, request, origin, getWindo
 
   async function poll() {
     try {
-      const response = await request(`?cursor=${encodeURIComponent(cursor)}`);
+      const requestedCursor = cursor;
+      const query = new URLSearchParams({ cursor });
+      if (pending.size) query.set('pending', [...pending.keys()].join(','));
+      const response = await request(`?${query}`);
       if (stopped) return;
-      observeTabs();
+      if (requestedCursor !== cursor) return;
       if (response.status === 401 || response.status === 403) {
         cursor = '';
-        for (const receipt of pending.values()) receipt.toast?.close();
-        pending.clear();
-        for (const tab of tabs.tabs) observedTabs.delete(tab);
+        withdrawAll();
       } else if (response.status === 200) {
         const data = response.data;
         if (stopped) return;
         if (typeof data?.cursor === 'string' && Array.isArray(data.events)) {
+          if (cursor && cursor.split('.')[0] !== data.cursor.split('.')[0]) withdrawAll();
+          if (Array.isArray(data.revoked)) for (const id of data.revoked) withdraw(id);
           cursor = data.cursor;
+          observeTabs();
           for (const event of data.events) notify(event);
         }
       }
@@ -253,8 +295,7 @@ function createCompletionNotifications({ Notification, request, origin, getWindo
     stop() {
       stopped = true;
       clearTimeout(timer);
-      for (const receipt of pending.values()) receipt.toast?.close();
-      pending.clear();
+      withdrawAll();
     },
   };
 }

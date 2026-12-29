@@ -10,13 +10,32 @@ from time import monotonic
 import unicodedata
 from uuid import uuid4
 
+import regex
+from markdown_it import MarkdownIt
+
 from agent_bridge.core.timeutil import utc_iso, utc_now
 
+class _PreviewMarkdown(MarkdownIt):
+    def validateLink(self, url: str) -> bool:
+        # 连不允许打开的地址也要识别为链接，避免其目标退回可见的原始 Markdown。
+        # 渲染结果仅供下方 HTMLParser 提取文本，不交给浏览器。
+        return True
+
+
 PREVIEW_LIMIT = 160
+_MARKDOWN = _PreviewMarkdown("commonmark")
+_MARKDOWN_TEXT = _PreviewMarkdown("commonmark", {"html": False})
+_GRAPHEME = regex.compile(r"\X")
+_LINK_TEXT = re.compile(r"(?:[a-z][a-z0-9+.-]*://|(?<![:/])//|www\.|mailto:|tel:)[^\s<>]+", re.IGNORECASE)
+_HIDDEN_STYLE = re.compile(
+    r"(?:^|;)(?:display:none|visibility:(?:hidden|collapse)|content-visibility:hidden|opacity:0(?:\.0+)?)"
+    r"(?:!important)?(?:;|$)"
+)
 
 
 class _PreviewText(HTMLParser):
-    _hidden = frozenset({"script", "style", "template", "head"})
+    _hidden = frozenset({"script", "style", "template", "head", "iframe", "noscript"})
+    _void = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
     _breaks = frozenset({"br", "div", "p", "li", "tr", "td", "pre", "hr", "section"})
 
     def __init__(self) -> None:
@@ -24,15 +43,28 @@ class _PreviewText(HTMLParser):
         self.parts: list[str] = []
         self.hidden: list[str] = []
 
-    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._hidden:
-            self.hidden.append(tag)
-        elif tag in self._breaks and not self.hidden:
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(reversed(attrs))
+        style = re.sub(r"/\*.*?\*/|\s+", "", attributes.get("style") or "", flags=re.DOTALL).lower()
+        hidden = (
+            tag in self._hidden or "hidden" in attributes
+            or (attributes.get("aria-hidden") or "").strip().lower() == "true"
+            or {"hidden", "invisible", "sr-only"}.intersection((attributes.get("class") or "").split())
+            or _HIDDEN_STYLE.search(style)
+        )
+        if self.hidden or hidden:
+            if tag not in self._void:
+                self.hidden.append(tag)
+        elif tag in self._breaks:
             self.parts.append(" ")
 
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # HTML 非 void 元素的自闭合斜线不会结束元素。
+        self.handle_starttag(tag, attrs)
+
     def handle_endtag(self, tag: str) -> None:
-        if self.hidden and tag == self.hidden[-1]:
-            self.hidden.pop()
+        if tag in self.hidden:
+            del self.hidden[len(self.hidden) - 1 - self.hidden[::-1].index(tag):]
         elif not self.hidden and tag in self._breaks:
             self.parts.append(" ")
 
@@ -42,22 +74,28 @@ class _PreviewText(HTMLParser):
 
 
 def reply_preview(blocks: tuple[str, ...]) -> str | None:
-    parts = []
-    for block in blocks:
-        parser = _PreviewText()
-        try:
-            # 丢弃未闭合的标签尾部，避免原始标记进入通知。
-            parser.feed(block + "\n")
-        except (AssertionError, ValueError):
-            continue
-        parts.append("".join(parser.parts))
+    parser = _PreviewText()
+    try:
+        # 一起解析各正文块，以便识别跨块的 Markdown 链接定义和隐藏子树。
+        parser.feed(_MARKDOWN.render("\n\n".join(blocks).replace("\x00", "")))
+        # HTML 块和代码可以含原样 Markdown。预览仍只收可读标签。
+        text_parser = _PreviewText()
+        text_parser.feed(_MARKDOWN_TEXT.render("".join(parser.parts)))
+    except (AssertionError, ValueError):
+        return None
     normalized = " ".join("".join(
-        ch for ch in " ".join(parts)
+        ch for ch in "".join(text_parser.parts)
         if ch not in {"\ufffe", "\uffff"}
         and (ch.isspace() or ch in {"\u200c", "\u200d"} or unicodedata.category(ch) not in {"Cc", "Cf", "Cs"})
     ).split())
+    normalized = " ".join(_LINK_TEXT.sub("", normalized).split())
     if len(normalized) > PREVIEW_LIMIT:
-        return normalized[:PREVIEW_LIMIT - 1].rstrip().rstrip("\u200c\u200d") + "…"
+        end = 0
+        for cluster in _GRAPHEME.finditer(normalized):
+            if cluster.end() >= PREVIEW_LIMIT:
+                break
+            end = cluster.end()
+        return normalized[:end].rstrip() + "…"
     return normalized or None
 
 

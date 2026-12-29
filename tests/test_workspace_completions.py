@@ -110,6 +110,31 @@ def test_preview_strips_html_and_limits_unicode_text():
     assert reply_preview(("🙂" * (PREVIEW_LIMIT + 1),)) == "🙂" * (PREVIEW_LIMIT - 1) + "…"
 
 
+@pytest.mark.parametrize("cluster", ["e\u0301", "🇨🇳", "👍🏽", "👩‍💻"])
+def test_preview_truncates_without_splitting_graphemes(cluster):
+    prefix = "字" * (PREVIEW_LIMIT - len(cluster))
+    assert reply_preview((prefix + cluster,)) == prefix + cluster
+    assert reply_preview((prefix + cluster + "尾",)) == prefix + "…"
+    prefix = prefix[:-1]
+    assert reply_preview((prefix + cluster + "末尾",)) == prefix + cluster + "…"
+
+
+def test_preview_excludes_hidden_content_and_markdown_destinations():
+    assert reply_preview((
+        '正文 <span HIDDEN="until-found"><span>secret-hidden</span></span>'
+        '<i aria-hidden="true">secret-aria</i>'
+        '<span style="display: /* comment */ none !important">secret-css</span>'
+        '<i class="invisible">secret-class</i>'
+        '<a href="/download?token=secret-html">HTML 标签</a>',
+        '[查看](/download?token=secret-inline "(附带标题)") '
+        '[文档][ref] ![图像](/download?token=secret-image) '
+        '<https://example.org?token=secret-autolink> https://example.org?token=secret-bare',
+        '[ref]: /download?token=secret-reference',
+        '[受限](javascript:secret-scheme)',
+        '<div>[内部链接](/download?token=secret-raw-block)</div>',
+    )) == "正文 HTML 标签 查看 文档 受限 内部链接"
+
+
 def test_feed_binds_reader_cursor_destination_and_runtime_generation():
     inbox = CompletionInbox()
 
@@ -153,6 +178,10 @@ def test_feed_binds_reader_cursor_destination_and_runtime_generation():
     assert event["preview"] == "受权限保护的正文"
     assert client.get(route, params={"cursor": feed["cursor"]}).json()["events"] == []
     assert client.get(route, params={"cursor": first}, headers={"fixture-actor": "other"}).json()["events"] == []
+    active = {"cursor": feed["cursor"], "pending": event["id"]}
+    assert client.get(route, params=active).json()["revoked"] == []
+    other = client.get(route, params=active, headers={"fixture-actor": "other"}).json()
+    assert other["events"] == [] and other["revoked"] == [event["id"]]
     click = f"{route}/{event['id']}"
     assert client.get(click).json() == {"agent": "dsh", "session": "session", "profile": "active-profile"}
     assert client.get(click, headers={"fixture-actor": "other"}).status_code == 404
@@ -168,11 +197,15 @@ def test_feed_binds_reader_cursor_destination_and_runtime_generation():
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(route, headers=headers):
                 pytest.fail("拒绝的握手不应建立连接")
+    with client.websocket_connect(f"{route}?cursor={feed['cursor']}&pending={event['id']}", headers=same_origin) as socket:
+        assert socket.receive_json()["data"]["revoked"] == []
     service.generation = "new-generation"
+    assert client.get(route, params=active).json()["revoked"] == [event["id"]]
     assert client.get(route, params={"cursor": first}).json()["events"] == []
     assert client.get(click).status_code == 404
     service.generation = "generation"
     service.allowed = False
+    assert client.get(route, params=active).json()["revoked"] == [event["id"]]
     assert client.get(click).status_code == 404
     with client.websocket_connect(click, headers=same_origin) as socket:
         assert socket.receive_json() == {"status": 404}
