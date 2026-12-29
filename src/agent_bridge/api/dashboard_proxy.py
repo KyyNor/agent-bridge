@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 from urllib.parse import parse_qs, urlsplit, urlunsplit
@@ -268,6 +268,7 @@ async def _proxy_stream_response(
     query_override: str | None = None,
     request_header_overrides: dict[str, str | None] | None = None,
     extra_response_headers: list[tuple[bytes, bytes]] | None = None,
+    sse_observer: Callable[[bytes], Awaitable[None]] | None = None,
 ) -> None:
     """Forward a request to a dashboard upstream, streaming the response back.
 
@@ -345,6 +346,10 @@ async def _proxy_stream_response(
                         if disconnected.is_set():
                             break
                         await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                        if (sse_observer is not None and response.status_code == 200
+                                and response.headers.get("content-type", "").startswith("text/event-stream")
+                                and response.headers.get("content-encoding", "identity") == "identity"):
+                            await sse_observer(chunk)
                 finally:
                     drain_task.cancel()
                     with suppress(asyncio.CancelledError):

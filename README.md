@@ -170,6 +170,8 @@ SSO Cookie，再 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`ne
 
 ### 专用隔离客户端（`desktop-client/`）
 
+个人 DSH 和 Pi Web 的一轮回复结算后，正在运行的 Windows 隔离客户端可在你切到别处时显示系统通知。合并后的 DSH Bots 普通对话沿用 DSH 的提醒。点击回原会话查看回复。通知只显示结果提示。
+
 仓库内置基于 Electron 的独立隔离客户端（`desktop-client/`，不影响根 Python 与管理后台构建）：
 
 - **四层单点死锁与零 DNS**：仅允许访问同目录 `config.json` 中配置的单个 `http://<IPv4/IPv6>:<端口>`（拒绝一切域名、`localhost`、`https://`、凭据与路径）。通过 L1 `host-resolver-rules`（屏蔽全部域名解析）、`force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `unsafely-treat-insecure-origin-as-secure`（纯 HTTP 内网 IP 下保持 `window.isSecureContext === true`），叠加 L2 本机 403 阻断代理（`<-loopback>;<IP>:<端口>`）与 `webRequest` 白名单，以及 L3 导航/重定向/弹窗/权限/下载锁（同源 `window.open` 转为新标签页，非同源拦截，禁止 `shell.openExternal`）。

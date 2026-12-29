@@ -517,6 +517,27 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             self._touch_state(scope, runtime_key)
             return self._base_url_for_port(port)
 
+    def authorize_personal_runtime_target(self, user_id: str, target: str) -> tuple[str, str | None] | None:
+        """校验通知来源仍归属当前登录人和权限范围。轮询不保活。"""
+        user_id = self._require_user_id(user_id)
+        group_key = self._access.actor_group_key(user_id, required=True)
+        linux_user = self._linux_user(self._group_config(group_key), group_key)
+        with self._lock:
+            state = self._read_state(WORKSPACE_SCOPE_PERSONAL, user_id)
+            if not state or state.get("group_key") != group_key or state.get("linux_user") != linux_user:
+                return None
+            profile = state.get("profile_key")
+            if profile:
+                self._access.require_resource_read(
+                    actor=user_id, resource_type=ScopedResourceType.capability_profile,
+                    resource_key=profile,
+                )
+            pid = int(state.get("pid") or 0)
+            port = int(state.get("port") or 0)
+            if pid and port and target == self._base_url_for_port(port) and self._pid_alive(pid):
+                return f"{pid}:{state.get('started_at')}", profile or None
+            return None
+
     def workspace_url(self, scope: str) -> str:
         """该范围的浏览器入口前缀（代理前缀 + 尾斜杠）。"""
         if scope == WORKSPACE_SCOPE_SHARED:

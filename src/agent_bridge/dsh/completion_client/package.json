@@ -1,0 +1,19 @@
+{
+  "name": "agent-bridge-dsh-completion-client",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./host.mjs",
+    "./client": "./client.js"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}

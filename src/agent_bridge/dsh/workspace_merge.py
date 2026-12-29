@@ -15,6 +15,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from agent_bridge.agent_workspace.launcher import resolve_linux_identity
 from agent_bridge.agent_workspace.safe_files import write_managed_json_atomic
+from agent_bridge.agent_workspace.scopes import WORKSPACE_SCOPE_PERSONAL
 from agent_bridge.agent_workspace.service import WorkspaceStartupError
 from agent_bridge.core.domain import ValidationError
 from agent_bridge.dsh.merge_diagnostics import CONFLICT_CODES, MergeTrace, logger
@@ -314,6 +315,13 @@ class PersonalDshRuntime:
         if not self.merge.runtime_matches_profile(runtime, user, scope):
             return None
         return runtime.require_runtime_target(user, scope=scope)
+
+    def authorize_personal_runtime_target(self, user, target):
+        scope = WORKSPACE_SCOPE_PERSONAL
+        runtime = self._runtime(user, scope)
+        if not self.merge.runtime_matches_profile(runtime, user, scope):
+            return None
+        return runtime.authorize_personal_runtime_target(user, target)
 
     def touch_runtime(self, user, *, scope):
         return self._runtime(user, scope).touch_runtime(user, scope=scope)

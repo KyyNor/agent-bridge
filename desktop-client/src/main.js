@@ -26,6 +26,7 @@ function sanitizeNetworkEnv(env = process.env) {
 /** 应用启动前准备：L1 开关与全局 WebContents 会话策略（必须在 app ready 前调用）。 */
 function prepareApplication(electronApi, loaded) {
   const appApi = electronApi && electronApi.app ? electronApi.app : app;
+  if (process.platform === 'win32') appApi.setAppUserModelId('io.agentbridge.desktopclient');
   applySwitches(appApi, loaded && loaded.ok ? loaded.config : null);
   verifyRuntimeSwitches(appApi, loaded && loaded.ok ? loaded.config : null);
   appApi.on('web-contents-created', (_event, contents) => {
