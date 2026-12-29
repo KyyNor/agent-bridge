@@ -604,6 +604,7 @@ async function startClient(electron, loaded, options = {}) {
     getContentTop: () => shellContentTop,
     onBlock: addBlock,
     onStateChange: scheduleState,
+    onWorkspaceFrameNavigation: () => completionNotifications?.startWhenWorkspaceOpens(),
     onShortcut: handleShortcut,
     checkSession,
     checkOrcaRefreshAccess,

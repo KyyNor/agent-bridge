@@ -7,7 +7,7 @@ import pytest
 
 from agent_bridge.access_control.identity import ActorIdentity
 from agent_bridge.agent_workspace.completion_sources import DshCompletionSource, PiCompletionSource
-from agent_bridge.agent_workspace.completions import Completion, CompletionInbox
+from agent_bridge.agent_workspace.completions import Completion, CompletionInbox, PREVIEW_LIMIT, reply_preview
 from agent_bridge.api.routes.workspace_completion import create_completion_routes
 from agent_bridge.core.domain import AccessDenied, AgentBridgeError
 
@@ -31,7 +31,11 @@ def test_dsh_only_pairs_live_turn_with_visible_content_of_same_session():
 
     follow("stream-one", "session-one")
     follow("stream-two", "session-two")
-    text = {"role": "assistant", "content": [{"type": "text", "text": "正文"}]}
+    text = {"role": "assistant", "content": [
+        {"type": "thinking", "text": "内部思考"},
+        {"type": "toolResult", "text": "工具输出"},
+        {"type": "text", "text": "正文"},
+    ], "usage": {"detail": "内部元数据"}}
     event("stream-one", 1, "turn/start", 1)
     event("stream-two", 1, "turn/start", 1)
     event("stream-one", 2, "assistant/message", 1, message=text)
@@ -45,10 +49,16 @@ def test_dsh_only_pairs_live_turn_with_visible_content_of_same_session():
     event("stream-one", 8, "turn/end", 2, reason={"kind": "aborted", "reason": "诊断"})
     event("stream-one", 9, "turn/start", 3)
     event("stream-one", 10, "turn/end", 3, reason={"kind": "error", "error": {"message": "诊断"}})
+    event("stream-one", 11, "turn/start", 4)
+    event("stream-one", 12, "assistant/message", 4, message={
+        "role": "assistant", "content": [{"type": "text", "text": "<style>隐藏内容</style>"}],
+    })
+    event("stream-one", 13, "turn/end", 4, reason={"kind": "completed"})
     assert results == [
-        Completion("session-one", "1", "success", "3"),
+        Completion("session-one", "1", "success", "3", "正文"),
         Completion("session-one", "2", "cancelled"),
         Completion("session-one", "3", "failure"),
+        Completion("session-one", "4", "success", "12"),
     ]
 
 
@@ -85,9 +95,19 @@ async def test_pi_requires_settled_and_matches_the_committed_branch(monkeypatch)
         await source.feed(event[18:])
         await source.event({"type": "agent_settled"})
     assert results == [
-        Completion("session", "user-1", "success", "reply-1"),
-        Completion("session", "user-2", "success", "reply-2"),
+        Completion("session", "user-1", "success", "reply-1", "正文"),
+        Completion("session", "user-2", "success", "reply-2", "正文"),
     ]
+
+
+def test_preview_strips_html_and_limits_unicode_text():
+    assert reply_preview((
+        '<div> 一 &amp; 二 <script>内部脚本</script></div><style>内部样式</style>',
+        '三\u202e\x00 <img src="tool-output">四',
+    )) == "一 & 二 三 四"
+    assert reply_preview(("<script>仅原始 HTML</script>",)) is None
+    assert reply_preview(("🙂" * PREVIEW_LIMIT,)) == "🙂" * PREVIEW_LIMIT
+    assert reply_preview(("🙂" * (PREVIEW_LIMIT + 1),)) == "🙂" * (PREVIEW_LIMIT - 1) + "…"
 
 
 def test_feed_binds_reader_cursor_destination_and_runtime_generation():
@@ -124,12 +144,13 @@ def test_feed_binds_reader_cursor_destination_and_runtime_generation():
     client = TestClient(app, headers={"user-agent": "AgentBridgeClient/1.0"})
     route = "/api/v1/agent-workspace/client/completions"
     first = client.get(route).json()["cursor"]
-    result = Completion("session", "1", "success", "3")
+    result = Completion("session", "1", "success", "3", "受权限保护的正文")
     inbox.publish("owner", "dsh", "registered-target", "generation", result)
     inbox.publish("owner", "dsh", "registered-target", "generation", result)
     feed = client.get(route, params={"cursor": first}).json()
     event, = feed["events"]
     assert event["reply"] == "3"
+    assert event["preview"] == "受权限保护的正文"
     assert client.get(route, params={"cursor": feed["cursor"]}).json()["events"] == []
     assert client.get(route, params={"cursor": first}, headers={"fixture-actor": "other"}).json()["events"] == []
     click = f"{route}/{event['id']}"

@@ -329,6 +329,7 @@ function createTabManager(options) {
     getContentTop,
     onBlock,
     onStateChange,
+    onWorkspaceFrameNavigation = () => {},
     onShortcut,
     checkSession,
     checkOrcaRefreshAccess,
@@ -721,6 +722,7 @@ function createTabManager(options) {
     };
     wc.on('did-navigate', onNavigated);
     wc.on('did-navigate-in-page', onNavigated);
+    wc.on('did-frame-navigate', onWorkspaceFrameNavigation);
     wc.on('destroyed', () => {
       tab.destroyed = true;
     });
@@ -820,6 +822,15 @@ function createTabManager(options) {
         /* ignore */
       }
     }
+  }
+
+  async function navigateTab(id, url) {
+    const tab = tabs.find((item) => item.id === id);
+    if (!tab || tab.destroyed) return false;
+    if (!isUrlAllowed(url, config) || !ensureGuardActive(tab)) throw new Error('工作台标签无法安全跳转');
+    activateTab(id);
+    await tab.view.webContents.loadURL(url);
+    return true;
   }
 
   function cycleTab(direction) {
@@ -922,6 +933,7 @@ function createTabManager(options) {
     createTab,
     closeTab,
     activateTab,
+    navigateTab,
     cycleTab,
     reloadActive,
     goBackActive,

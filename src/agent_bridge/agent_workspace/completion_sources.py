@@ -8,7 +8,7 @@ import re
 
 import httpx
 
-from .completions import Completion, identifier, record, visible_text
+from .completions import Completion, identifier, record, reply_preview, visible_text
 
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,7 @@ def decode(raw: str | bytes) -> dict:
 class DshTurn:
     number: int
     reply: str | None = None
+    preview: str | None = None
 
 
 @dataclass
@@ -59,9 +60,9 @@ class DshFollow:
             return None
         if kind == "assistant/message":
             message = record(data.get("message"))
-            if (message.get("role") == "assistant" and data.get("interrupted") is not True
-                    and visible_text(message)):
+            if message.get("role") == "assistant" and data.get("interrupted") is not True:
                 current.reply = str(seq)
+                current.preview = reply_preview(visible_text(message))
         if kind != "turn/end":
             return None
         self.current = None
@@ -69,7 +70,9 @@ class DshFollow:
         outcome = DSH_OUTCOMES.get(reason) if isinstance(reason, str) else None
         if not outcome or (outcome == "success" and current.reply is None):
             return None
-        return Completion(self.session, str(turn), outcome, current.reply if outcome == "success" else None)
+        if outcome == "success":
+            return Completion(self.session, str(turn), outcome, current.reply, current.preview)
+        return Completion(self.session, str(turn), outcome)
 
 
 class DshCompletionSource:
@@ -237,8 +240,8 @@ class PiCompletionSource:
         if reason == "aborted":
             return Completion(self._session, turn, "cancelled")
         reply = identifier(entry_id)
-        if reason == "stop" and reply and visible_text(message):
-            return Completion(self._session, turn, "success", reply)
+        if reason == "stop" and reply:
+            return Completion(self._session, turn, "success", reply, reply_preview(visible_text(message)))
         return None
 
 

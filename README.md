@@ -170,7 +170,7 @@ SSO Cookie，再 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`ne
 
 ### 专用隔离客户端（`desktop-client/`）
 
-个人 DSH 和 Pi Web 的一轮回复结算后，正在运行的 Windows 隔离客户端可在你切到别处时显示系统通知。合并后的 DSH Bots 普通对话沿用 DSH 的提醒。点击回原会话查看回复。通知只显示结果提示。提醒查询和点击授权走独立于页面长连接的 WebSocket，沿用工作台登录态。
+个人 DSH 和 Pi Web 的一轮回复结算后，正在运行的 Windows 隔离客户端可在你切到别处时显示系统通知。合并后的 DSH Bots 普通对话沿用 DSH 的提醒。成功通知显示最多 160 个字符的纯文本回复预览，缺少可显示正文、失败或取消时显示状态。点击会重新校验权限，并优先回到已打开的原会话标签。提醒查询和点击授权走独立于页面长连接的 WebSocket，沿用工作台登录态。
 
 仓库内置基于 Electron 的独立隔离客户端（`desktop-client/`，不影响根 Python 与管理后台构建）：
 
