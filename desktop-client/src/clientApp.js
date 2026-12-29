@@ -230,6 +230,22 @@ async function startClient(electron, loaded, options = {}) {
     return 'unavailable';
   }
 
+  async function checkOrcaRefreshAccess(scope) {
+    try {
+      const response = await workspaceSession.fetch(
+        `${config.origin}/api/v1/agent-workspace/orca/refresh-access?scope=${scope}`,
+        { method: 'POST', credentials: 'include', cache: 'no-store', redirect: 'error',
+          signal: AbortSignal.timeout(5000) },
+      );
+      if (response.status === 204) return 'allowed';
+      if (response.status === 409 || response.status === 401) return 'reenter';
+      if (response.status === 403) return 'denied';
+    } catch {
+      // 无法确认权限时不重载 Orca 内页。
+    }
+    return 'unavailable';
+  }
+
   async function openAgentTab(agent) {
     const allowed = ['dsh', 'pi', 'dshbot', 'orca'];
     const slug = String(agent || '').toLowerCase();
@@ -589,6 +605,13 @@ async function startClient(electron, loaded, options = {}) {
     onBlock: addBlock,
     onStateChange: scheduleState,
     onShortcut: handleShortcut,
+    checkSession,
+    checkOrcaRefreshAccess,
+    onRefreshDenied: status => sendNotice(
+      status === 'denied' ? '当前 Orca 工作台已不可访问，请从工作台入口重新进入。'
+        : '暂时无法确认 Orca 工作台访问权限，请稍后重试。',
+      { kind: 'error', duration: 6000 },
+    ),
   });
 
   if (config) {
