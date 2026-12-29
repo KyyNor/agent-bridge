@@ -135,6 +135,28 @@ def test_preview_excludes_hidden_content_and_markdown_destinations():
     )) == "正文 HTML 标签 查看 文档 受限 内部链接"
 
 
+def test_preview_keeps_only_first_direct_details_summary_and_adjacent_text():
+    assert reply_preview((
+        "开头<details>折叠正文<summary><b>首个摘要</b><dialog>摘要内弹窗</dialog></summary>"
+        "<div><details open><summary>嵌套摘要</summary>嵌套正文</details></div>"
+        "<summary>第二摘要</summary></details>紧邻正文"
+        "<details open><summary>另一摘要</summary>依赖页面状态的正文</details>结尾",
+    )) == "开头 首个摘要 紧邻正文 另一摘要 结尾"
+    assert reply_preview(("<details><summary hidden>隐藏摘要</summary><summary>后续摘要</summary></details>",)) is None
+
+
+def test_preview_excludes_dialog_and_unknown_html_subtrees():
+    assert reply_preview((
+        "前文 <dialog><p>未打开弹窗</p><details><summary>弹窗内摘要</summary></details></dialog>"
+        "<dialog open>仍依赖页面状态的弹窗</dialog><custom-panel><span>组件正文</span></custom-panel>"
+        "<details><textarea/></details>伪造结束标签</textarea>折叠正文<summary>保留摘要</summary></details>"
+        " <p>相邻正文</p>",
+    )) == "前文 保留摘要 相邻正文"
+    assert reply_preview(("<dialog>仅隐藏正文</dialog>",)) is None
+    assert reply_preview(("前文 <div><custom-panel></div>未知组件仍然隐藏</custom-panel></div>结尾",)) == "前文 结尾"
+    assert reply_preview(("前文 <details><plaintext></plaintext></details>仍是折叠正文",)) == "前文"
+
+
 def test_feed_binds_reader_cursor_destination_and_runtime_generation():
     inbox = CompletionInbox()
 

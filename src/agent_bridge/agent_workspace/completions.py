@@ -15,6 +15,7 @@ from markdown_it import MarkdownIt
 
 from agent_bridge.core.timeutil import utc_iso, utc_now
 
+
 class _PreviewMarkdown(MarkdownIt):
     def validateLink(self, url: str) -> bool:
         # 连不允许打开的地址也要识别为链接，避免其目标退回可见的原始 Markdown。
@@ -33,43 +34,78 @@ _HIDDEN_STYLE = re.compile(
 )
 
 
+@dataclass(slots=True)
+class _PreviewElement:
+    tag: str
+    visible: bool
+    summary_seen: bool = False
+
+
 class _PreviewText(HTMLParser):
-    _hidden = frozenset({"script", "style", "template", "head", "iframe", "noscript"})
+    # 没有浏览器布局状态，只提取能确认的正文结构。
+    _text_tags = frozenset({
+        "a", "abbr", "article", "b", "blockquote", "br", "caption", "cite", "code", "dd", "del", "details",
+        "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i",
+        "kbd", "li", "main", "mark", "ol", "p", "pre", "q", "s", "samp", "section", "small", "span",
+        "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u", "ul",
+    })
+    CDATA_CONTENT_ELEMENTS = (
+        *HTMLParser.CDATA_CONTENT_ELEMENTS, "iframe", "noembed", "noframes", "noscript", "textarea", "title", "xmp",
+    )
     _void = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
-    _breaks = frozenset({"br", "div", "p", "li", "tr", "td", "pre", "hr", "section"})
+    _breaks = frozenset({
+        "article", "blockquote", "br", "caption", "dd", "details", "div", "dt", "figcaption", "figure",
+        "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "main", "p", "pre", "section", "summary", "td", "th", "tr",
+    })
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
-        self.hidden: list[str] = []
+        self.elements: list[_PreviewElement] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(reversed(attrs))
         style = re.sub(r"/\*.*?\*/|\s+", "", attributes.get("style") or "", flags=re.DOTALL).lower()
         hidden = (
-            tag in self._hidden or "hidden" in attributes
+            "hidden" in attributes
             or (attributes.get("aria-hidden") or "").strip().lower() == "true"
             or {"hidden", "invisible", "sr-only"}.intersection((attributes.get("class") or "").split())
             or _HIDDEN_STYLE.search(style)
         )
-        if self.hidden or hidden:
-            if tag not in self._void:
-                self.hidden.append(tag)
-        elif tag in self._breaks:
+        parent = self.elements[-1] if self.elements else None
+        visible = tag in self._text_tags and not hidden and (parent is None or parent.visible)
+        if parent is not None and parent.tag == "details":
+            # 无论页面是否展开，都只取首个直接摘要。嵌套正文或后续摘要不可穿透。
+            visible = visible and tag == "summary" and not parent.summary_seen
+            if tag == "summary":
+                parent.summary_seen = True
+        if visible and tag in self._breaks:
             self.parts.append(" ")
+        if tag not in self._void:
+            self.elements.append(_PreviewElement(tag, visible))
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # HTML 非 void 元素的自闭合斜线不会结束元素。
         self.handle_starttag(tag, attrs)
+        if tag in self.CDATA_CONTENT_ELEMENTS:
+            self.set_cdata_mode(tag)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self.hidden:
-            del self.hidden[len(self.hidden) - 1 - self.hidden[::-1].index(tag):]
-        elif not self.hidden and tag in self._breaks:
-            self.parts.append(" ")
+        for index in range(len(self.elements) - 1, -1, -1):
+            element = self.elements[index]
+            if element.tag == "plaintext":
+                return
+            if element.tag == tag:
+                del self.elements[index:]
+                if element.visible and tag in self._breaks:
+                    self.parts.append(" ")
+                return
+            # 畸形标签不能关闭一个被整体省略的未知子树外的祖先。
+            if element.tag not in self._text_tags:
+                return
 
     def handle_data(self, data: str) -> None:
-        if not self.hidden:
+        if not self.elements or (self.elements[-1].visible and self.elements[-1].tag != "details"):
             self.parts.append(data)
 
 
