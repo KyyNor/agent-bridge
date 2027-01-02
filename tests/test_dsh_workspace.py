@@ -26,7 +26,7 @@ from agent_bridge.api.workspace_proxy import (
     rewrite_workspace_location,
     workspace_escape_path,
 )
-from agent_bridge.core.domain import AccessDenied
+from agent_bridge.core.domain import AccessDenied, NotFound, ValidationError
 from agent_bridge.dsh.injection import model_overlay_path
 from agent_bridge.dsh.workspace import (
     DSH_CAPABILITY_HEADER,
@@ -202,6 +202,54 @@ def test_authorize_rejects_profiles_without_access(service, home, passwd_lookup,
         service.dsh.authorize_workspace("user3", profile_key="safe")  # 未配置 DSH 的小组
     with pytest.raises(Exception):
         service.dsh.authorize_workspace("user1", profile_key="missing-profile")
+
+
+@pytest.mark.parametrize("change, requested, error", [
+    ("removed", "safe", AccessDenied),
+    ("moved", "safe", AccessDenied),
+    ("transferred", "safe", AccessDenied),
+    ("transferred", "wide", AccessDenied),
+    ("disabled", "safe", AccessDenied),
+    ("missing", "missing-profile", NotFound),
+])
+def test_personal_authorization_failure_revokes_old_token(service, change, requested, error):
+    registry = service.dsh.capabilities
+    old = registry.issue(user_id="user1", profile_key="safe", owner_group_key="groupa")
+    if change in {"removed", "moved"}:
+        service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+        service.access.set_user_group(
+            actor="root", user_id="user1", group_key=None if change == "removed" else "groupb",
+        )
+    elif change == "transferred":
+        with service.store.connect() as conn:
+            conn.execute("UPDATE project_profiles SET owner_group_key = 'groupb' WHERE profile_key = 'safe'")
+    elif change == "disabled":
+        service.governance.upsert_profile("user1", "safe", "安全平面", "", "disabled")
+
+    with pytest.raises(error):
+        service.dsh.authorize_workspace("user1", profile_key=requested)
+    with pytest.raises(AccessDenied, match="无效或已过期"):
+        registry.require(old.token)
+
+
+def test_group_change_revokes_old_token_before_restart(service, home, passwd_lookup, monkeypatch):
+    configure_group(service)
+    install_fakes(service, home, passwd_lookup, monkeypatch)
+    runtime = service.dsh
+    runtime.authorize_workspace("user1", profile_key="safe")
+    old = runtime.capabilities.current_for_user("user1")
+    service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+    service.access.set_user_group(actor="root", user_id="user1", group_key="groupb")
+    service.governance.upsert_profile("user1", "new", "新平面", "", "active")
+
+    def fail_restart(*args):
+        raise ValidationError("旧实例未停止")
+
+    monkeypatch.setattr(runtime, "_stop_before_restart", fail_restart)
+    with pytest.raises(ValidationError, match="旧实例未停止"):
+        runtime.authorize_workspace("user1", profile_key="new")
+    with pytest.raises(AccessDenied):
+        runtime.capabilities.require(old.token)
 
 
 def test_authorize_injects_mcp_overlay_and_switching_profile_restarts(

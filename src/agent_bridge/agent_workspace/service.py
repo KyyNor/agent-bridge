@@ -281,10 +281,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             )
             return {**status, "profile_key": None, "workspace_url": self.workspace_url(scope)}
 
-        group_key = self._access.actor_group_key(normalized_user, required=True)
-        # 切换到无权限 Profile 会被拒绝：沿既有资源读取规则校验能力平面。
-        self._require_profile_read(normalized_user, cleaned_profile)
         with self._lock:
+            group_key = self._require_personal_access(normalized_user, cleaned_profile)
             state = self._read_state(WORKSPACE_SCOPE_PERSONAL, normalized_user)
             capability = self._reuse_personal_capability(
                 normalized_user, state, cleaned_profile, group_key, session_expires_at
@@ -316,6 +314,26 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         )
         return {**status, "profile_key": cleaned_profile, "workspace_url": self.workspace_url(scope)}
 
+    def _require_personal_access(self, user_id: str, profile_key: str) -> str:
+        """重新进入时先清理失权的个人授权，即使后续启动或切换失败也不保留旧令牌。"""
+        try:
+            group_key = self._access.actor_group_key(user_id, required=True)
+            self._require_active_profile(user_id, profile_key)
+            current = self.capabilities.current_for_user(user_id)
+            if current and current.owner_group_key != group_key:
+                self.capabilities.revoke_for_user(user_id)
+            elif current and current.profile_key != profile_key:
+                self._require_active_profile(user_id, current.profile_key)
+            return group_key
+        except AgentBridgeError:
+            self.capabilities.revoke_for_user(user_id)
+            raise
+
+    def _require_active_profile(self, user_id: str, profile_key: str) -> None:
+        profile = self._require_profile_read(user_id, profile_key)
+        if not profile or profile.get("status") != "active":
+            raise AccessDenied("当前工作台的能力平面已不可用")
+
     def _reuse_personal_capability(
         self, user_id: str, state: dict[str, Any] | None, profile_key: str,
         group_key: str, session_expires_at: float | None,
@@ -343,9 +361,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 profile_key = state.get("profile_key") if state else None
                 if profile_key:
                     group_key = self._access.actor_group_key(user_id, required=True)
-                    profile = self._require_profile_read(user_id, profile_key)
-                    if not profile or profile.get("status") != "active":
-                        raise AccessDenied("当前工作台的能力平面已不可用")
+                    self._require_active_profile(user_id, profile_key)
                     if self._reuse_personal_capability(user_id, state, profile_key, group_key, expires_at):
                         return
             except (AgentBridgeError, OSError, ValueError, TypeError) as exc:

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -61,6 +62,12 @@ def _verify_password(password: str, encoded: str) -> bool:
         return hmac.compare_digest(digest, _decode_bytes(raw_digest))
     except (TypeError, ValueError):
         return False
+
+
+@dataclass(frozen=True)
+class AdminSession:
+    subject_user_id: str
+    expires_at: float
 
 
 class AdminAccessService:
@@ -127,6 +134,10 @@ class AdminAccessService:
         return {"updated": True}
 
     def decode_session(self, token: str) -> str | None:
+        session = self.decode_session_details(token)
+        return session.subject_user_id if session else None
+
+    def decode_session_details(self, token: str) -> AdminSession | None:
         if not token:
             return None
         config = self.repository.get_admin_access_config()
@@ -144,7 +155,7 @@ class AdminAccessService:
         if payload.get("kind") != "agent_bridge_admin":
             return None
         subject = str(payload.get("sub") or "").strip()
-        return subject or None
+        return AdminSession(subject, float(payload["exp"])) if subject else None
 
     @staticmethod
     def _issue_session(*, subject_user_id: str, secret: str) -> str:

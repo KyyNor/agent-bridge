@@ -231,8 +231,16 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
         )
         return response
 
+    def revoke_admin_workspace_capabilities(request: Request) -> None:
+        # 管理员 Cookie 的 sub 是提权前的用户，工作台授权绑定的是维护管理员。
+        token = request.cookies.get(admin_access.cookie_name, "").strip()
+        admin_actor = password_admin_actor()
+        if admin_actor and admin_access.decode_session(token):
+            service.sync_personal_workspace_capabilities_expiry(admin_actor, expires_at=None)
+
     @app.delete("/api/v1/auth/admin/session")
-    def delete_admin_session() -> JSONResponse:
+    def delete_admin_session(request: Request) -> JSONResponse:
+        revoke_admin_workspace_capabilities(request)
         response = JSONResponse(content={"active": False})
         response.delete_cookie(admin_access.cookie_name, path="/")
         return response
@@ -269,6 +277,7 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
 
     @app.post("/api/v1/auth/logout")
     def logout(request: Request) -> RedirectResponse:
+        revoke_admin_workspace_capabilities(request)
         user_id = identity_resolver.revoke_session(request)
         if user_id:
             service.workspace_client_handoff.revoke_for_user(user_id)
