@@ -4,6 +4,8 @@ export interface WorkspaceRuntimeDraft {
   web_command: string
   pi_web_command: string
   orca_command: string
+  kettu_command: string
+  kettu_enabled: boolean
   idle_timeout_minutes: number
   base_url: string
   default_model: string
@@ -30,6 +32,8 @@ export function buildWorkspaceRuntimeUpdate(
     web_command: draft.web_command,
     pi_web_command: draft.pi_web_command,
     orca_command: draft.orca_command,
+    kettu_command: draft.kettu_command,
+    kettu_enabled: draft.kettu_enabled,
     idle_timeout_minutes: draft.idle_timeout_minutes,
     base_url: draft.base_url.trim(),
     model_configs: draft.models.filter(model => model.id),

@@ -25,7 +25,7 @@ CLIENT_HANDOFF_TTL_SECONDS = 300.0
 CLIENT_HANDOFF_SESSION_TTL_MINUTES = 720
 CLIENT_HANDOFF_MAX_ENTRIES = 1024
 
-_AGENT_RE = re.compile(r"^(?:dsh|pi|dshbot|orca)$")
+_AGENT_RE = re.compile(r"^(?:dsh|pi|dshbot|orca|kettu)$")
 _SCOPE_RE = re.compile(r"^(?:personal|shared)$")
 
 

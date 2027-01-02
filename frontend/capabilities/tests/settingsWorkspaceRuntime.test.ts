@@ -33,6 +33,8 @@ function draft(overrides: Partial<WorkspaceRuntimeDraft> = {}): WorkspaceRuntime
     web_command: 'dsh web {patch} --port {port}',
     pi_web_command: 'pi-web --port {port}',
     orca_command: 'orca-ide serve --port {port}',
+    kettu_command: 'kettu run',
+    kettu_enabled: true,
     idle_timeout_minutes: 720,
     base_url: '  http://model.example/v1  ',
     default_model: 'deepseek-v4',

@@ -290,19 +290,21 @@ WebSocket 以 1008 关闭。普通浏览器的个人 DSH/Pi 默认使用网页�
   Pi 负责目录隔离、`models.json`/`settings.json`/`mcp.json` 合并、启动契约与鉴权；
   DSH Bots 继承 DSH adapter，只替换独立 DSH_HOME、插件集、端口段、进程标记与
   代理前缀；Orca 负责 `ORCA_USER_DATA_PATH`/`ORCA_USER_DATA` 隔离、`serve`
-  命令与就绪配对入口捕获、浏览器端配对 endpoint 改写引导页。服务、路由与代理按
+  命令与就绪配对入口捕获、浏览器端配对 endpoint 改写引导页；Kettu 负责
+  `KETTU_DAEMON_DATA`/回环端口隔离、离线设置与能力注入、一次性 `kettu pair`
+  配对与 `control.sock` 路径上限。服务、路由与代理按
   `agent` 参数分发，**不写中心 `if/elif`**。
 
-配置分层（四种 Agent 共享，`dsh/config.py`）：`DshConfigService` 负责全局运行配置
-（DSH/Pi/Orca 各自的启动命令模板、空闲阈值、公共 Base URL、自动获取的可选模型目录与单次输出上限）与组级配置
+配置分层（五种 Agent 共享，`dsh/config.py`）：`DshConfigService` 负责全局运行配置
+（DSH/Pi/Orca/Kettu 各自的启动命令模板与 Kettu 启用开关、空闲阈值、公共 Base URL、自动获取的可选模型目录与单次输出上限）与组级配置
 （`linux_user` / `default_model` / `api_key`）的校验、脱敏与 edit_token 并发保护。
-组级 Linux 用户映射在四种 Agent 间共享，不重复配置。
+组级 Linux 用户映射在五种 Agent 间共享，不重复配置。
 
 `dsh/` 是 DSH 专属包：`DshRuntimeService` 现在是通用 runtime + DSH adapter 的薄壳
 （并保留 DSH 首访 token 入口维护）；`injection.py` 负责把模型接入写进 DSH 原生配置；
 `DshBotRuntimeService` 通过类属性替换 adapter 与状态目录复用同一生命周期。
 `/api/v1/agent-workspace/agents` 返回每个 Agent 的 `supports_shared` 与
-`supports_terminal`；dshbot 与 orca 仅 web（`supports_terminal=false`），前端据此禁用终端模式。
+`supports_terminal`；dshbot、orca 与 kettu 仅 web（`supports_terminal=false`），前端据此禁用终端模式。
 
 ### DSH Bots 工作台
 
@@ -445,6 +447,53 @@ Orca 是桌面 IDE，但 AppImage / 安装包内置静态 Web 客户端（`web-i
   Orca 的配对链接在 runtime 存活期间可重复用于多个浏览器（`orca pair --rotate`
   才会替换未使用 offer，已配对客户端保持访问），共享工作台多成员复用同一静态
   链接；多浏览器同时真实配对尚未端到端验证，列入已知未验证项。
+
+### Kettu 工作台
+
+接入官方原版 **Kettu v0.2.4** daemon（单包 `kettu-daemon-linux-<arch>.tar.gz`，内置
+Node、`web/`、`viewers/`），不修改上游任何 JS/HTML。Kettu 使用根路径与同源
+IndexedDB/Service Worker，只能经专用隔离客户端访问：
+
+- **启动与隔离**：`KettuWorkspaceAdapter` / `KettuRuntimeService`（`kettu_service.py`）；
+  `kettu run` 经环境变量 `KETTU_DAEMON_DATA`、`KETTU_DIRECT_LISTEN=127.0.0.1`、
+  `KETTU_DIRECT_PORT` 启动，跳过共享 `$XDG_RUNTIME_DIR/kettu/daemon.json`；数据目录
+  `<linux-home>/.config/agent-bridge/kettu/<runtime-owner>/`（0700），若
+  `<dir>/control.sock` UTF-8 字节超过 103 则改用稳定短哈希 `h-<12位sha256>`，仍超限抛
+  `ValidationError`。独立进程标记 `AGENT_BRIDGE_KETTU_RUNTIME`、端口池
+  `49050-49099`、状态目录 `kettu-runtimes`。管理端 `kettu_command`（默认 `kettu run`，
+  可选 `{port}`）、`kettu_enabled` 默认启用；`GET /api/v1/agent-workspace/kettu/version`
+  检查安装/版本与预期 SHA-256，未安装/未启用时启动返回明确中文提示。
+- **离线设置与能力注入**（`kettu_injection.py`）：启动前以安全文件工具合并写入
+  `settings.json`（0600，保留用户键）的离线与 `remote.direct.web=true` 配置（关闭
+  cloud/更新/relay/marketplace，跳过 initialSetup/onboarding）。状态文件
+  `<dir>/.agent-bridge/kettu-managed-state.json`（0600）记录托管键原值；停止/回收/
+  启动失败/切 Profile 时只恢复仍等于托管值的键，运行期间用户显式修改保留，下次启动
+  重新注入。能力平面写入 Pi `mcp.json`（`${AGENT_BRIDGE_KETTU_CAPABILITY}`）、
+  OpenCode `opencode.json`（`{env:AGENT_BRIDGE_KETTU_CAPABILITY}`）与 DSH
+  `cordis.patch.yml`（0600）；token 经进程环境 `AGENT_BRIDGE_KETTU_CAPABILITY` 传递，
+  不落普通设置或 Pi/OpenCode 配置。子进程继承 `managed_subprocess_trust_env` 合并 CA 与
+  代理环境。
+- **配对**：`kettu pair --link --yes` 是驻留进程；`POST /agent-workspace-kettu[-shared]/_ab/pair`
+  经代理 UA/SSO/归属/active Profile 校验后按 `(scope, runtime_key)` 加锁串行拉起，
+  提取 `https://kettu.sh/pair#<payload>` 的 payload 后立即删除私有日志，90 秒超时清理，
+  停止/回收/启动失败清理配对进程（清理时不得传 runtime mark，避免误杀 daemon）。返回
+  `no-store` JSON `{"payload":"<base64url>"}`；payload 不进 URL 查询串、访问日志、状态
+  API 或失败摘要，日志脱敏 `kettu.sh/pair#` 与 `/pair#`。根导航引导页（`no-store`、
+  `Referrer-Policy: no-referrer`）只下发非敏感实例公钥，页面检查 IndexedDB `kettu` →
+  `device['this'].host.hostKey`，匹配直接 `location.replace('/')`，否则请求配对接口并
+  `location.replace('/pair#' + payload)`。
+- **代理与安全**：前缀 `/agent-workspace-kettu` 与 `/agent-workspace-kettu-shared`
+  登记路由表与 `RESERVED_PATH_PREFIXES`。隔离客户端 Kettu 分区对发往目标源的所有
+  HTTP/WS 请求注入 `X-AgentBridge-Workspace-Route: kettu:personal|shared`；代理仅在
+  `AgentBridgeClient/` UA 且非保留路径时用它确定性分流，**不授予权限**，仍完整校验
+  SSO/归属/Profile 与 WS 同源 Origin；转发前剥离路由头与全部平台 Cookie（
+  `filter_request_cookies -> None`）。对 `/frame/` 响应把 CSP 中
+  `<upstream_netloc>/frame/` 改写为 `<request-host>/frame/`，保留 `X-Frame-Options: DENY`
+  等原版安全头。普通浏览器访问被 UA 守门拒绝（HTTP 403 / WS 1008）。隔离客户端为
+  Kettu 建两个持久分区 `persist:agent-bridge-kettu-personal` / `shared`，均复用完整
+  四层网络锁与权限/下载/WebRTC 守卫，按分区绑定业务 `user_id` 换号清存储并同步 SSO
+  Cookie，以顶层 `WebContentsView` 直接加载前缀（不套 iframe），`tabs.json` 仍存逻辑
+  live URL，刷新前校验会话与 `kettu/refresh-access`。
 
 DSH 插件版本钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5`（不升 0.3.0）的最新版本：
 `dsh-better-sidebar@0.33.0`、task-board/skill-explorer `0.4.21` 等（0.35.x / 0.4.28
@@ -679,14 +728,17 @@ DSH 专属语义（`dsh/`）：
   再转发，请求头只保留 `pi_` 前缀 Cookie（平台 Cookie 不透传）。
 - 管理接口（组配置、全局配置、实例列表）仅 admins；用户态接口只暴露状态，不
   暴露动态端口与 pid。
-- 用户态 API 统一在 `/api/v1/agent-workspace/*` 并带 `agent` 参数（`dsh`/`pi`/`dshbot`/`orca`）；
+- 用户态 API 统一在 `/api/v1/agent-workspace/*` 并带 `agent` 参数（`dsh`/`pi`/`dshbot`/`orca`/`kettu`）；
   `/api/v1/dsh/*` 作为 DSH 别名保留至少一个版本，语义等价于 `agent=dsh`。
 - Workspace 反向代理位于 `api/workspace_proxy.py`，路由键是 **(agent, scope)**：
   `/agent-workspace/**`（DSH 个人）、`/agent-workspace-shared/**`（DSH 共享）、
   `/agent-workspace-pi/**`（Pi 个人）、`/agent-workspace-pi-shared/**`（Pi 共享）、
   `/agent-workspace-dshbot/**`（DSH Bots 个人）、
   `/agent-workspace-dshbot-shared/**`（DSH Bots 共享）、
-  `/agent-workspace-orca/**`（Orca 个人）、`/agent-workspace-orca-shared/**`（Orca 共享）。
+  `/agent-workspace-orca/**`（Orca 个人）、`/agent-workspace-orca-shared/**`（Orca 共享）、
+  `/agent-workspace-kettu/**`（Kettu 个人）、`/agent-workspace-kettu-shared/**`（Kettu 共享）。
+  代理额外支持 `X-AgentBridge-Workspace-Route: kettu:personal|shared` 分区路由头（仅隔离
+  客户端 UA 且非保留路径时生效，不授权限，转发前剥离）与 Kettu `/frame/` 响应 CSP 回写。
   共享前缀必须先于个人前缀匹配（`/agent-workspace-pi-shared` 否则会被
   `/agent-workspace-pi` 抢先）。所有转发复用 dashboard 代理的
   `_proxy_stream_response` 骨架（`response_header_builder` /
@@ -714,7 +766,8 @@ DSH 专属语义（`dsh/`）：
   `RESERVED_PATH_PREFIXES`（`/api/v1`、`/agent-bridge`、`/agent-workspace`、
   `/agent-workspace-shared`、`/agent-workspace-pi`、`/agent-workspace-pi-shared`、
   `/agent-workspace-dshbot`、`/agent-workspace-dshbot-shared`、
-  `/agent-workspace-orca`、`/agent-workspace-orca-shared`、`/agent-browser`、`/agent-client`、
+  `/agent-workspace-orca`、`/agent-workspace-orca-shared`、`/agent-workspace-kettu`、
+  `/agent-workspace-kettu-shared`、`/agent-browser`、`/agent-client`、
   `/static/capabilities`、`/dashboard`、`/memory-dashboard`、`/health`）永不参与
   逃逸路由。记忆键升级为「路径 → 最近认领的 (agent, scope)」，不同 Agent 的同
   名嵌套路径互不串扰。根导航 token 换取与刷新按 `agent` 解析对应 runtime

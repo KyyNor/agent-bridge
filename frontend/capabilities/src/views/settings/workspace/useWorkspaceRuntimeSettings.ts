@@ -4,6 +4,7 @@ import type {
   AccessGroup,
   DshGroupConfig,
   DshRuntimeConfig,
+  KettuVersionStatus,
   PiVersions,
   WorkspaceModelConfig,
 } from '../../../api/types'
@@ -32,6 +33,8 @@ export interface WorkspaceRuntimeFormState {
   web_command: string
   pi_web_command: string
   orca_command: string
+  kettu_command: string
+  kettu_enabled: boolean
   idle_timeout_minutes: number
   base_url: string
   default_model: string
@@ -68,6 +71,9 @@ export interface WorkspaceRuntimeState {
   piVersions: PiVersions | null
   piVersionsLoading: boolean
   piVersionsError: string
+  kettuVersion: KettuVersionStatus | null
+  kettuVersionLoading: boolean
+  kettuVersionError: string
   groupConfigs: DshGroupConfig[]
   groups: AccessGroup[]
   groupLoading: boolean
@@ -106,6 +112,7 @@ export interface WorkspaceRuntimeContext {
   loadAll(): Promise<void>
   loadRuntimeConfig(): Promise<void>
   loadPiVersions(): Promise<void>
+  loadKettuVersion(): Promise<void>
   loadGroupConfigs(): Promise<void>
   loadGroups(): Promise<void>
   removeModelRow(key: number): void
@@ -127,6 +134,8 @@ function createRuntimeForm(config?: DshRuntimeConfig): WorkspaceRuntimeFormState
     web_command: fields.web_command,
     pi_web_command: fields.pi_web_command,
     orca_command: fields.orca_command,
+    kettu_command: fields.kettu_command,
+    kettu_enabled: fields.kettu_enabled,
     idle_timeout_minutes: fields.idle_timeout_minutes,
     base_url: fields.base_url,
     default_model: fields.default_model,
@@ -165,6 +174,9 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     piVersions: null,
     piVersionsLoading: true,
     piVersionsError: '',
+    kettuVersion: null,
+    kettuVersionLoading: true,
+    kettuVersionError: '',
     groupConfigs: [],
     groups: [],
     groupLoading: true,
@@ -230,6 +242,8 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       web_command: state.form.web_command,
       pi_web_command: state.form.pi_web_command,
       orca_command: state.form.orca_command,
+      kettu_command: state.form.kettu_command,
+      kettu_enabled: state.form.kettu_enabled,
       idle_timeout_minutes: state.form.idle_timeout_minutes,
       base_url: state.form.base_url,
       default_model: state.form.default_model,
@@ -295,6 +309,19 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     }
   }
 
+  async function loadKettuVersion() {
+    state.kettuVersionLoading = true
+    state.kettuVersionError = ''
+    try {
+      state.kettuVersion = await api.getKettuVersion()
+    } catch (error: any) {
+      state.kettuVersion = null
+      state.kettuVersionError = error?.message || '无法检查 Kettu 安装状态'
+    } finally {
+      state.kettuVersionLoading = false
+    }
+  }
+
   async function loadGroupConfigs() {
     state.groupLoading = true
     state.groupError = ''
@@ -319,7 +346,13 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
   }
 
   async function loadAll() {
-    await Promise.all([loadRuntimeConfig(), loadGroupConfigs(), loadGroups(), loadPiVersions()])
+    await Promise.all([
+      loadRuntimeConfig(),
+      loadGroupConfigs(),
+      loadGroups(),
+      loadPiVersions(),
+      loadKettuVersion(),
+    ])
   }
 
   function removeModelRow(key: number) {
@@ -509,6 +542,7 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     loadAll,
     loadRuntimeConfig,
     loadPiVersions,
+    loadKettuVersion,
     loadGroupConfigs,
     loadGroups,
     removeModelRow,

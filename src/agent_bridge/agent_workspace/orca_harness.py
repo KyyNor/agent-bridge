@@ -349,6 +349,7 @@ def prepare_pi_files(
     source_setting: str,
     profile_key: str,
     mcp_url: str,
+    capability_env: str = ORCA_CAPABILITY_ENV,
 ) -> Path:
     shell = pi_shell_dir(config_dir)
     ensure_safe_managed_dir(
@@ -388,7 +389,7 @@ def prepare_pi_files(
         "url": mcp_url,
         "headers": {
             PROFILE_HEADER: profile_key,
-            CAPABILITY_HEADER: "${" + ORCA_CAPABILITY_ENV + "}",
+            CAPABILITY_HEADER: "${" + capability_env + "}",
         },
         "timeout": MCP_TIMEOUT_SECONDS,
         "exposure": "direct",
@@ -450,6 +451,7 @@ def prepare_opencode_files(
     source_config: str,
     profile_key: str,
     mcp_url: str,
+    capability_env: str = ORCA_CAPABILITY_ENV,
 ) -> tuple[Path, Path]:
     target_dir = capability_dir / "opencode"
     ensure_safe_managed_dir(
@@ -496,7 +498,7 @@ def prepare_opencode_files(
         "url": mcp_url,
         "headers": {
             PROFILE_HEADER: profile_key,
-            CAPABILITY_HEADER: "{env:" + ORCA_CAPABILITY_ENV + "}",
+            CAPABILITY_HEADER: "{env:" + capability_env + "}",
         },
         "enabled": True,
     }

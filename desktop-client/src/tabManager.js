@@ -9,6 +9,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { orcaRefreshTarget, refreshPairedOrca } = require('./orcaRefresh');
+const { resolveKettuRoute } = require('./kettuPartitions');
 
 const {
   isUrlAllowed,
@@ -330,10 +331,12 @@ function createTabManager(options) {
     onBlock,
     onStateChange,
     onWorkspaceFrameNavigation = () => {},
-    onShortcut,
+    onShortcut = () => {},
     checkSession,
     checkOrcaRefreshAccess,
-    onRefreshDenied,
+    checkKettuRefreshAccess = async () => 'allowed',
+    prepareKettuTab = async () => ({}),
+    onRefreshDenied = () => {},
   } = options;
 
   const tabs = [];
@@ -436,7 +439,7 @@ function createTabManager(options) {
     if (!config || shuttingDown) return;
     try {
       const urls = tabs
-        .map((tab) => tabUrl(tab))
+        .map((tab) => (tab.kettuScope ? tab.logicalUrl : tabUrl(tab)))
         .filter(
           (url) =>
             url &&
@@ -644,6 +647,9 @@ function createTabManager(options) {
       });
       return null;
     }
+    const kettuRoute = resolveKettuRoute(url, config.origin);
+    const tabPartition = kettuRoute ? kettuRoute.partition : workspacePartition;
+    const targetUrl = kettuRoute ? kettuRoute.documentUrl : url;
     const tab = {
       id: nextTabId++,
       view: null,
@@ -658,10 +664,12 @@ function createTabManager(options) {
       guard: null,
       webRtcGuardInstalled: false,
       webRtcGuardError: '',
+      kettuScope: kettuRoute ? kettuRoute.scope : null,
+      logicalUrl: kettuRoute ? kettuRoute.logicalUrl : null,
     };
     const view = new WebContentsView({
       webPreferences: {
-        partition: workspacePartition,
+        partition: tabPartition,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -762,8 +770,22 @@ function createTabManager(options) {
         return;
       }
       if (tab.destroyed || shuttingDown) return;
+      if (kettuRoute) {
+        try {
+          await prepareKettuTab(kettuRoute.scope);
+        } catch (error) {
+          if (!tab.destroyed) {
+            tab.initializing = false;
+            tab.loading = false;
+            tab.title = (error && error.message) || '无法打开 Kettu 工作台';
+            onStateChange();
+          }
+          return;
+        }
+        if (tab.destroyed || shuttingDown) return;
+      }
       tab.initializing = false;
-      wc.loadURL(url).catch(() => {
+      wc.loadURL(targetUrl).catch(() => {
         if (!tab.destroyed) {
           tab.loading = false;
           tab.title = '加载失败';
@@ -845,8 +867,35 @@ function createTabManager(options) {
     if (!ensureGuardActive(tab) || tab.refreshing) return;
     const webContents = tab.view.webContents;
     const url = tabUrl(tab);
-    const target = orcaRefreshTarget(url, config?.origin);
     tab.refreshing = true;
+    if (tab.kettuScope) {
+      // Kettu 顶层标签刷新前先校验平台会话与当前工作台授权；已配对分区换号时
+      // 还会清理存储并同步 SSO Cookie，再重载当前文档。
+      try {
+        const status = await checkSession();
+        if (activeTab() !== tab || !ensureGuardActive(tab)) return;
+        if (status !== 'valid') {
+          onRefreshDenied('reenter');
+          return;
+        }
+        const access = await checkKettuRefreshAccess(tab.kettuScope);
+        if (activeTab() !== tab || !ensureGuardActive(tab)) return;
+        if (access === 'allowed') {
+          await prepareKettuTab(tab.kettuScope);
+          if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) webContents.reload();
+        } else if (access === 'reenter') {
+          if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) webContents.reload();
+        } else {
+          onRefreshDenied(access);
+        }
+      } catch {
+        // 刷新前校验失败时不重载内页。
+      } finally {
+        tab.refreshing = false;
+      }
+      return;
+    }
+    const target = orcaRefreshTarget(url, config?.origin);
     try {
       if (target) {
         const status = await checkSession();

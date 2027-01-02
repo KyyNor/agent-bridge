@@ -13,6 +13,13 @@ import { useWorkspaceRuntimeContext } from './workspaceRuntimeContext'
 
 const ctx = useWorkspaceRuntimeContext()
 const syncSummaryText = computed(() => modelSyncSummaryText(ctx.state.runtimeConfig?.model_sync_last_summary))
+const kettuStatusText = computed(() => {
+  const status = ctx.state.kettuVersion
+  if (!status) return ''
+  if (!status.enabled) return `已停用（预期版本 v${status.expected_version}）`
+  if (!status.installed) return `未检测到可执行文件「${status.binary || 'kettu'}」（预期版本 v${status.expected_version}）`
+  return `已检测到：${status.binary_path}${status.version ? `（${status.version}）` : ''}；预期 v${status.expected_version}`
+})
 </script>
 
 <template>
@@ -30,7 +37,7 @@ const syncSummaryText = computed(() => modelSyncSummaryText(ctx.state.runtimeCon
       <SettingsCard
         anchor="workspace-commands"
         title="启动命令模板"
-        description="DSH Bots 与 DSH 共用 DSH 模板；Pi 与 Orca 只支持 {port} 占位符。自定义模板错误会在启动时明确报错并回收进程。"
+        description="DSH Bots 与 DSH 共用 DSH 模板；Pi、Orca 与 Kettu 只支持 {port} 占位符（Kettu 可省略）。自定义模板错误会在启动时明确报错并回收进程。"
       >
         <SettingsField label="DSH 启动命令模板" for-id="workspace-dsh-command">
           <Input
@@ -66,6 +73,50 @@ const syncSummaryText = computed(() => modelSyncSummaryText(ctx.state.runtimeCon
             Orca 工作台的启动命令，只支持 <code class="font-mono">{port}</code> 占位符（动态端口）；默认
             <code class="font-mono">orca-ide serve --port {port} --bind 127.0.0.1 --json</code>。使用 AppImage 时可填
             <code class="font-mono">/path/orca-linux.AppImage serve --port {port} --bind 127.0.0.1 --json</code>，需使用包含静态 Web 客户端的发行包。
+          </template>
+        </SettingsField>
+        <SettingsField label="Kettu 工作台" for-id="workspace-kettu-command">
+          <div class="space-y-2">
+            <label class="flex items-center gap-2 text-xs text-foreground">
+              <input
+                type="checkbox"
+                class="h-4 w-4 rounded"
+                :checked="ctx.state.form.kettu_enabled"
+                aria-label="启用 Kettu 工作台"
+                @change="ctx.state.form.kettu_enabled = !ctx.state.form.kettu_enabled"
+              >
+              启用 Kettu 工作台
+            </label>
+            <Input
+              id="workspace-kettu-command"
+              v-model="ctx.state.form.kettu_command"
+              placeholder="kettu run"
+              class="font-mono text-xs"
+            />
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="ctx.state.kettuVersionLoading"
+                @click="ctx.loadKettuVersion()"
+              >
+                {{ ctx.state.kettuVersionLoading ? '检查中…' : '检查 Kettu 安装' }}
+              </Button>
+              <span
+                v-if="ctx.state.kettuVersionError"
+                role="alert"
+                class="text-destructive"
+              >{{ ctx.state.kettuVersionError }}</span>
+              <span
+                v-else-if="kettuStatusText"
+                role="status"
+                :class="ctx.state.kettuVersion?.available ? 'text-success' : 'text-warning-soft-fg'"
+              >{{ kettuStatusText }}</span>
+            </div>
+          </div>
+          <template #hint>
+            Kettu 工作台基于官方原版 Kettu v0.2.4 离线包（<code class="font-mono">kettu-daemon-linux-x64.tar.gz</code>），
+            仅通过隔离客户端以 Web 模式访问；命令默认 <code class="font-mono">kettu run</code>，可填绝对路径，端口经环境变量注入（模板也可使用可选的 <code class="font-mono">{port}</code> 占位符）。
           </template>
         </SettingsField>
       </SettingsCard>

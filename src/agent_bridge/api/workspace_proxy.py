@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import time
 from contextlib import suppress
@@ -55,6 +56,10 @@ from agent_bridge.agent_workspace.adapters.dshbot import (
     DSHBOT_PERSONAL_PROXY_PREFIX,
     DSHBOT_SHARED_PROXY_PREFIX,
 )
+from agent_bridge.agent_workspace.adapters.kettu import (
+    KETTU_PERSONAL_PROXY_PREFIX,
+    KETTU_SHARED_PROXY_PREFIX,
+)
 from agent_bridge.agent_workspace.adapters.orca import (
     ORCA_PERSONAL_PROXY_PREFIX,
     ORCA_SHARED_PROXY_PREFIX,
@@ -75,6 +80,7 @@ from agent_bridge.agent_workspace.web_mode import (
 from agent_bridge.agent_workspace.scopes import (
     WORKSPACE_AGENT_DSH,
     WORKSPACE_AGENT_DSHBOT,
+    WORKSPACE_AGENT_KETTU,
     WORKSPACE_AGENT_ORCA,
     WORKSPACE_AGENT_PI,
 )
@@ -111,6 +117,8 @@ RESERVED_PATH_PREFIXES = (
     "/agent-client",
     "/agent-workspace-orca",
     "/agent-workspace-orca-shared",
+    "/agent-workspace-kettu",
+    "/agent-workspace-kettu-shared",
     "/static/capabilities",
     "/dashboard",
     "/memory-dashboard",
@@ -135,6 +143,10 @@ PROXY_PREFIXES_BY_AGENT = {
         "personal": ORCA_PERSONAL_PROXY_PREFIX,
         "shared": ORCA_SHARED_PROXY_PREFIX,
     },
+    WORKSPACE_AGENT_KETTU: {
+        "personal": KETTU_PERSONAL_PROXY_PREFIX,
+        "shared": KETTU_SHARED_PROXY_PREFIX,
+    },
 }
 
 # 代理前缀 → (agent, scope)：个人与小组共享工作台各自独立路由目标。
@@ -147,11 +159,40 @@ PROXY_PREFIX_ROUTES = {
     DSHBOT_SHARED_PROXY_PREFIX: (WORKSPACE_AGENT_DSHBOT, WORKSPACE_SCOPE_SHARED),
     ORCA_PERSONAL_PROXY_PREFIX: (WORKSPACE_AGENT_ORCA, WORKSPACE_SCOPE_PERSONAL),
     ORCA_SHARED_PROXY_PREFIX: (WORKSPACE_AGENT_ORCA, WORKSPACE_SCOPE_SHARED),
+    KETTU_PERSONAL_PROXY_PREFIX: (WORKSPACE_AGENT_KETTU, WORKSPACE_SCOPE_PERSONAL),
+    KETTU_SHARED_PROXY_PREFIX: (WORKSPACE_AGENT_KETTU, WORKSPACE_SCOPE_SHARED),
 }
 
 # 前缀按长度降序匹配：``/agent-workspace-pi-shared`` 必须先于
 # ``/agent-workspace-pi`` 命中，否则共享入口会被个人前缀抢先；dshbot 同理。
 _MATCHED_PREFIXES = sorted(PROXY_PREFIX_ROUTES, key=len, reverse=True)
+
+# 隔离客户端分区路由头：Kettu 前端以根路径（/、/pair、/assets、/channel、
+# /frame、/sandbox/plugin）请求，同一源站下由 Electron 分区注入该头确定性分流
+# 到对应 Kettu 个人/共享实例。头仅用于路由分流，绝不授予权限，转发上游前剥离。
+WORKSPACE_ROUTE_HEADER = "x-agentbridge-workspace-route"
+WORKSPACE_ROUTE_HEADER_VALUES = {
+    "kettu:personal": (WORKSPACE_AGENT_KETTU, WORKSPACE_SCOPE_PERSONAL),
+    "kettu:shared": (WORKSPACE_AGENT_KETTU, WORKSPACE_SCOPE_SHARED),
+}
+
+
+def _workspace_route_header(scope: Scope) -> tuple[str, str] | None:
+    value = (_header_value(scope, WORKSPACE_ROUTE_HEADER) or "").strip().lower()
+    return WORKSPACE_ROUTE_HEADER_VALUES.get(value)
+
+
+def _request_host(scope: Scope) -> str:
+    """浏览器请求 Host（用于 /frame/ CSP 回改写与同源判断）。"""
+    host = _header_value(scope, "host")
+    if host:
+        return host
+    server = scope.get("server") or ("", 0)
+    hostname = str(server[0] or "")
+    port = int(server[1] or 0)
+    if hostname and port:
+        return f"{hostname}:{port}"
+    return hostname
 
 
 def _resolve_runtime_service(service, agent: str):
@@ -315,6 +356,8 @@ def _request_overrides(scope: Scope, target: str, adapter) -> dict[str, str | No
     return {
         **_origin_override(scope, target),
         **_browser_marker_override(scope),
+        # 路由头仅用于代理分流，绝不透传给上游。
+        WORKSPACE_ROUTE_HEADER: None,
         "cookie": adapter.filter_request_cookies(
             _header_value(scope, "cookie"), authority=authority
         ),
@@ -364,8 +407,14 @@ def rewrite_workspace_location(location: str, *, target: str, prefix: str = WORK
 
 
 def _workspace_response_headers(
-    headers: httpx.Headers, *, target: str, prefix: str = WORKSPACE_PROXY_PREFIX
+    headers: httpx.Headers,
+    *,
+    target: str,
+    prefix: str = WORKSPACE_PROXY_PREFIX,
+    request_host: str = "",
+    rewrite_frame_csp: bool = False,
 ) -> list[tuple[bytes, bytes]]:
+    upstream_netloc = urlsplit(target).netloc
     rewritten: list[tuple[bytes, bytes]] = []
     for name, value in headers.multi_items():
         lower = name.lower().encode("latin-1")
@@ -373,6 +422,16 @@ def _workspace_response_headers(
             continue
         if name.lower() == "location":
             value = rewrite_workspace_location(value, target=target, prefix=prefix)
+        if (
+            rewrite_frame_csp
+            and request_host
+            and name.lower() == "content-security-policy"
+        ):
+            # Kettu /frame/ 沙箱 CSP 写死回环上游 netloc；坐落到平台 Host 才能
+            # 在反代下正常加载预览脚本，其余安全头（含 X-Frame-Options: DENY）保留。
+            value = value.replace(
+                f"{upstream_netloc}/frame/", f"{request_host}/frame/"
+            )
         rewritten.append((name.encode("latin-1"), value.encode("latin-1")))
     return rewritten
 
@@ -484,6 +543,8 @@ def _forward_ws_headers(scope: Scope, target: str, adapter) -> list[tuple[str, s
         lower = bytes(name).lower()
         if lower in HOP_BY_HOP_HEADERS or lower in _WS_HANDSHAKE_HEADERS:
             continue
+        if lower == WORKSPACE_ROUTE_HEADER.encode("latin-1"):
+            continue
         if lower == b"cookie":
             cookies = adapter.filter_request_cookies(
                 bytes(value).decode("latin-1"), authority=target_parts.netloc
@@ -517,9 +578,18 @@ class AgentWorkspaceProxyMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = str(scope.get("path", ""))
+        client_ok = is_isolated_client_user_agent(_header_value(scope, "user-agent"))
         route = match_workspace_route(path)
+        header_route = None
+        if route is None and client_ok and not is_reserved_path(path):
+            # 确定性分区路由头：仅隔离客户端 UA 且非保留路径时生效；不改写
+            # 已命中工作台前缀的请求，避免跨 Agent 前缀被头带偏。
+            header_route = _workspace_route_header(scope)
         if route is not None:
             agent, workspace_scope, upstream_path = route
+        elif header_route is not None:
+            agent, workspace_scope = header_route
+            upstream_path = path
         else:
             escaped = self._resolve_escape_route(scope, self._current_user_id(scope))
             if escaped is None:
@@ -529,7 +599,7 @@ class AgentWorkspaceProxyMiddleware:
         prefix = _scope_prefix(workspace_scope, agent)
 
         # 统一 UA 守门：所有工作台前缀与逃逸请求（HTTP/WebSocket）只允许专用隔离客户端访问。
-        if not is_isolated_client_user_agent(_header_value(scope, "user-agent")):
+        if not client_ok:
             if scope["type"] == "websocket":
                 logger.warning(
                     "拒绝非隔离客户端工作台 WebSocket path=%s", path
@@ -602,10 +672,24 @@ class AgentWorkspaceProxyMiddleware:
                 send, 404, "当前用户没有运行中的 Agent 工作台".encode("utf-8")
             )
             return
+        request_host = _request_host(scope)
+        rewrite_frame_csp = (
+            agent == WORKSPACE_AGENT_KETTU and upstream_path.startswith("/frame/")
+        )
+
+        # Kettu 同源一次性配对接口：由引导页调用，返回载荷后驻留配对进程。
+        if agent == WORKSPACE_AGENT_KETTU and upstream_path == "/_ab/pair":
+            await self._handle_kettu_pair(
+                send,
+                scope,
+                user_id=user_id,
+                workspace_scope=workspace_scope,
+            )
+            return
 
         # 可选的后端根导航引导页：需要浏览器端持有一次性配对数据并改写
-        # WebSocket endpoint 的后端（Orca）由 adapter 返回引导 HTML；其他后端
-        # 不实现该钩子，按原流程转发。
+        # WebSocket endpoint 的后端（Orca / Kettu）由 adapter 返回引导 HTML；
+        # 其他后端不实现该钩子，按原流程转发。
         if upstream_path == "/" and str(scope.get("method", "GET")) == "GET":
             bootstrap = getattr(adapter, "browser_bootstrap_html", None)
             if callable(bootstrap):
@@ -673,7 +757,11 @@ class AgentWorkspaceProxyMiddleware:
                 location_key="",
                 error_label=f"{adapter.display_name} workspace proxy failed",
                 response_header_builder=lambda headers: _workspace_response_headers(
-                    headers, target=target, prefix=prefix
+                    headers,
+                    target=target,
+                    prefix=prefix,
+                    request_host=request_host,
+                    rewrite_frame_csp=rewrite_frame_csp,
                 ),
                 request_header_overrides={
                     **_request_overrides(scope, target, adapter),
@@ -713,10 +801,61 @@ class AgentWorkspaceProxyMiddleware:
             location_key="",
             error_label=f"{adapter.display_name} workspace proxy failed",
             response_header_builder=lambda headers: _workspace_response_headers(
-                headers, target=target, prefix=prefix
+                headers,
+                target=target,
+                prefix=prefix,
+                request_host=request_host,
+                rewrite_frame_csp=rewrite_frame_csp,
             ),
             request_header_overrides=_request_overrides(scope, target, adapter),
         )
+
+    async def _handle_kettu_pair(
+        self,
+        send: Send,
+        scope: Scope,
+        *,
+        user_id: str,
+        workspace_scope: str,
+    ) -> None:
+        """处理 Kettu 引导页的一次性配对请求；payload 只返回一次且不写日志。"""
+        if str(scope.get("method", "GET")).upper() != "POST":
+            await _send_json(
+                send,
+                405,
+                {"detail": "Kettu 配对接口仅支持 POST"},
+                headers=[(b"allow", b"POST")],
+            )
+            return
+        origin = _header_value(scope, "origin")
+        host = _header_value(scope, "host") or ""
+        if origin is not None:
+            parsed = urlsplit(origin)
+            if not host or parsed.netloc.lower() != host.lower():
+                await _send_json(send, 403, {"detail": "拒绝跨站 Kettu 配对请求"})
+                return
+        if (_header_value(scope, "sec-fetch-site") or "").strip().lower() == "cross-site":
+            await _send_json(send, 403, {"detail": "拒绝跨站 Kettu 配对请求"})
+            return
+        runtime = _resolve_runtime_service(self.service, WORKSPACE_AGENT_KETTU)
+        pair = getattr(runtime, "pair_payload", None)
+        if not callable(pair):
+            await _send_json(send, 503, {"detail": "Kettu 工作台暂不可用"})
+            return
+        try:
+            payload = await asyncio.to_thread(
+                pair, user_id, scope=workspace_scope
+            )
+        except AgentBridgeError as exc:
+            await _send_json(send, exc.status_code, {"detail": exc.message})
+            return
+        except Exception:
+            logger.warning(
+                "Kettu 一次性配对失败 user=%s scope=%s", user_id, workspace_scope, exc_info=True
+            )
+            await _send_json(send, 502, {"detail": "Kettu 配对失败，请稍后重试"})
+            return
+        await _send_json(send, 200, {"payload": payload})
 
     def _adapter_for(self, agent: str):
         """取该 agent 的 adapter（用于取后端特定钩子）。
@@ -1236,6 +1375,29 @@ async def _send_client_required_html(send: Send) -> None:
             (b"content-length", str(len(body)).encode("ascii")),
         ],
     )
+
+
+async def _send_json(
+    send: Send,
+    status: int,
+    payload: dict,
+    *,
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    response_headers = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"cache-control", b"no-store"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if headers:
+        response_headers.extend(headers)
+    await send({
+        "type": "http.response.start",
+        "status": status,
+        "headers": response_headers,
+    })
+    await send({"type": "http.response.body", "body": body})
 
 
 async def _send_plain(send: Send, status: int, body: bytes, *, headers: list[tuple[bytes, bytes]] | None = None) -> None:

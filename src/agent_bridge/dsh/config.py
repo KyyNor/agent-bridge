@@ -19,6 +19,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 from agent_bridge.agent_workspace.models import WorkspaceModel, workspace_model
+from agent_bridge.agent_workspace.kettu_versions import (
+    DEFAULT_KETTU_COMMAND,
+    normalize_kettu_command,
+)
 from agent_bridge.agent_workspace.orca_versions import (
     DEFAULT_ORCA_SERVE_COMMAND,
     normalize_orca_command,
@@ -457,6 +461,8 @@ class DshConfigService:
         model_vision: dict[str, bool] | None = None,
         pi_web_command: str | None = None,
         orca_command: str | None = None,
+        kettu_command: str | None = None,
+        kettu_enabled: bool | None = None,
         context_window: int | None = None,
         max_tokens: int | None = None,
         model_configs: list[dict[str, Any]] | None = None,
@@ -498,6 +504,16 @@ class DshConfigService:
                 normalize_orca_command(orca_command)
                 if orca_command is not None
                 else str(current.get("orca_command") or "") or normalize_orca_command("")
+            )
+            cleaned_kettu_command = (
+                normalize_kettu_command(kettu_command)
+                if kettu_command is not None
+                else str(current.get("kettu_command") or "") or normalize_kettu_command("")
+            )
+            resolved_kettu_enabled = (
+                bool(current.get("kettu_enabled", 1))
+                if kettu_enabled is None
+                else bool(kettu_enabled)
             )
             if model_configs is None:
                 catalog, empty_window, empty_output = _legacy_catalog(
@@ -570,6 +586,8 @@ class DshConfigService:
                 web_command=cleaned_command,
                 pi_web_command=cleaned_pi_command,
                 orca_command=cleaned_orca_command,
+                kettu_command=cleaned_kettu_command,
+                kettu_enabled=resolved_kettu_enabled,
                 idle_timeout_minutes=cleaned_timeout,
                 base_url=normalize_base_url(base_url),
                 available_models=cleaned_models,
@@ -786,6 +804,8 @@ class DshConfigService:
         # 读路径保持宽松：历史脏值不得阻断全局配置读取、DSH/Pi 启动或空闲回收；
         # 写入时 normalize_orca_command 严格校验。
         orca_command = str(raw.get("orca_command") or "").strip() or DEFAULT_ORCA_SERVE_COMMAND
+        kettu_command = str(raw.get("kettu_command") or "").strip() or DEFAULT_KETTU_COMMAND
+        kettu_enabled = bool(raw.get("kettu_enabled", 1))
         catalog = raw.get("model_configs")
         if catalog is None:
             catalog = [
@@ -812,6 +832,8 @@ class DshConfigService:
             "web_command": command,
             "pi_web_command": pi_command,
             "orca_command": orca_command,
+            "kettu_command": kettu_command,
+            "kettu_enabled": kettu_enabled,
             "idle_timeout_minutes": timeout,
             "saved_base_url": base_url,
             "base_url": resolved_base_url,
@@ -847,6 +869,8 @@ class DshConfigService:
             "web_command": str(config.get("web_command") or ""),
             "pi_web_command": str(config.get("pi_web_command") or ""),
             "orca_command": str(config.get("orca_command") or ""),
+            "kettu_command": str(config.get("kettu_command") or ""),
+            "kettu_enabled": bool(config.get("kettu_enabled", True)),
             "idle_timeout_minutes": int(config.get("idle_timeout_minutes") or 0),
             "base_url": str(config.get("saved_base_url") or ""),
             "resolved_base_url": str(config.get("base_url") or ""),
@@ -882,6 +906,8 @@ class DshConfigService:
             "web_command": str(config.get("web_command") or ""),
             "pi_web_command": str(config.get("pi_web_command") or ""),
             "orca_command": str(config.get("orca_command") or ""),
+            "kettu_command": str(config.get("kettu_command") or ""),
+            "kettu_enabled": bool(config.get("kettu_enabled", True)),
             "idle_timeout_minutes": int(config.get("idle_timeout_minutes") or 0),
             "base_url": str(config.get("saved_base_url") or ""),
             "available_models": list(config.get("available_models") or []),

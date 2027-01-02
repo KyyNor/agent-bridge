@@ -475,6 +475,9 @@ def apply_followup_schema(store: Any, conn: sqlite3.Connection) -> None:
             "pi_web_command": "TEXT NOT NULL DEFAULT ''",
             # Orca 工作台的启动命令模板（orca-ide serve / AppImage serve）。
             "orca_command": "TEXT NOT NULL DEFAULT ''",
+            # Kettu 工作台的启动命令模板与启用开关。
+            "kettu_command": "TEXT NOT NULL DEFAULT ''",
+            "kettu_enabled": "INTEGER NOT NULL DEFAULT 1",
             # 托管模型条目的上下文长度（0 = 不声明，沿用 CLI 自身默认）。
             "context_window": "INTEGER NOT NULL DEFAULT 0",
             # 托管模型条目的单次输出上限（0 = 不声明，同上）。

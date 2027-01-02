@@ -17,6 +17,8 @@ function makeConfig(overrides: Partial<DshRuntimeConfig> = {}): DshRuntimeConfig
     web_command: 'dsh web {patch} --port {port}',
     pi_web_command: 'pi-web --port {port}',
     orca_command: 'orca-ide serve --port {port}',
+    kettu_command: 'kettu run',
+    kettu_enabled: true,
     idle_timeout_minutes: 720,
     base_url: 'https://litellm.example/v1',
     resolved_base_url: 'https://litellm.example/v1',

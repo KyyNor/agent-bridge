@@ -17,7 +17,7 @@ const ctx = useWorkspaceRuntimeContext()
     <SettingsCard
       anchor="group-configs"
       title="组级配置"
-      description="DeepSeek Harness、DSH Bots、Pi Agent 与 Orca 共享组级 Linux 用户映射；默认模型与 API Key 按组配置。小组本身在「用户与权限」中创建。"
+      description="DeepSeek Harness、DSH Bots、Pi Agent、Orca 与 Kettu 共享组级 Linux 用户映射；默认模型与 API Key 按组配置。小组本身在「用户与权限」中创建。"
     >
       <template #actions>
         <Button as-child variant="outline" size="sm">

@@ -91,13 +91,14 @@ npm start          # 启动隔离客户端
 - 顶栏默认亮色模式，右侧月亮/太阳小按钮切换白天/黑夜模式（保存在 localStorage）；页面底色与 Electron 窗口初始背景同步为浅色。
   切换同时写入 Electron `nativeTheme.themeSource`，并切换应用图标（亮色 `src/assets/icon-light.png` / 暗色 `src/assets/icon-dark.png`：Windows/Linux 用 `shellWindow.setIcon`，macOS 用 `app.dock.setIcon`），工作台页面选「外观：跟随系统」时会跟随切换（页面自身显式选浅色/深色时以页面设置为准）。
 - Web 工作台页自带的白色顶栏在隔离客户端内隐藏并合并进标签栏：标签标题同步为「DSH/Pi/DSH Bots 工作台」等，刷新与关闭改用顶栏刷新按钮和标签关闭按钮；原页内顶栏的能力平面提示（`未注入能力平面` / `能力平面：xxx`）以紧凑徽标显示在顶栏右侧。
+- Kettu 使用两个独立持久分区 `persist:agent-bridge-kettu-personal` 与 `persist:agent-bridge-kettu-shared`（均安装完整四层网络锁、权限/下载处理与 WebRTC 守卫），以顶层 `WebContentsView` 直接加载 `/agent-workspace-kettu/` 或 `/agent-workspace-kettu-shared/`，不套 iframe。分区内所有发往 `config.origin` 的 HTTP/WebSocket 请求自动注入 `X-AgentBridge-Workspace-Route: kettu:<scope>`；默认工作台分区绝不发送该头并会剥离同名头。客户端按分区记录绑定的业务 `user_id`（来自 `/api/v1/access/me`），检测到换号时清空 `indexdb`/`localstorage`/`serviceworkers`/`cachestorage` 并同步默认分区的 SSO Cookie。Kettu 标签在 `tabs.json` 仍持久化逻辑 `/agent-bridge/workspace/live?agent=kettu&scope=...&mode=web` URL 以支持重启恢复；Ctrl+R/F5 刷新前先校验平台会话与 `/api/v1/agent-workspace/kettu/refresh-access`。路由头只做确定性分流，不授予权限。
 - Orca 已配对标签使用顶栏刷新、Ctrl+R 或 F5 时，客户端先通过 `/api/v1/access/me` 校验登录，再向服务端检查当前 Orca 工作台的归属、映射与能力平面权限，随后核对同范围文档和持久设备记录。满足条件时只刷新当前内页。工作台访问被拒时提示重新进入，登录失效、实例已停止或配对未完成时沿用原工作台入口。
 - 顶栏状态区只显示「已拦截 N」小胶囊；点击打开面板显示当前放行的 IP:端口（`http://host:port`）与最近 20 条拦截记录（含目标 IP:端口）。
 - 顶栏右侧控件（能力平面徽标、粘贴直达、主题切换、已拦截计数）统一为同高同圆角样式；窗口标题为「智能中枢 Agent 客户端」。
 
 ### 快捷键
 
-- `Ctrl+T` / `Cmd+T` / 顶栏 `+`：打开/收起独立浮层下拉菜单（不挤占下方工作台空间），纵向列出 DeepSeek Harness、Pi Agent、DSH Bots、Orca 四个名称；点击后新开对应个人 Web 工作台标签并由后台自动拉起运行时
+- `Ctrl+T` / `Cmd+T` / 顶栏 `+`：打开/收起独立浮层下拉菜单（不挤占下方工作台空间），纵向列出 DeepSeek Harness、Pi Agent、DSH Bots、Orca、Kettu 五个名称；点击后新开对应个人 Web 工作台标签并由后台自动拉起运行时
 - `Ctrl+W` / `Cmd+W`：关闭当前标签页（也支持鼠标中键关闭）
 - `Ctrl+R` / `F5`：刷新当前标签页
 - `Ctrl+Tab` / `Ctrl+Shift+Tab`：切换标签页

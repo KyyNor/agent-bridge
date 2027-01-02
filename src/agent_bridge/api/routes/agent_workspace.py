@@ -148,6 +148,8 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             web_command=payload.web_command,
             pi_web_command=payload.pi_web_command,
             orca_command=payload.orca_command,
+            kettu_command=payload.kettu_command,
+            kettu_enabled=payload.kettu_enabled,
             idle_timeout_minutes=payload.idle_timeout_minutes,
             base_url=payload.base_url,
             model_configs=(
@@ -252,6 +254,21 @@ def create_agent_workspace_routes(service, actor, personal_actor=None) -> APIRou
         require_web_workspace_enabled("web", user_agent=request.headers.get("user-agent"))
         target = service.orca.require_runtime_target(current_actor, scope=scope, touch=False)
         return Response(status_code=204 if target is not None else 409, headers={"Cache-Control": "no-store"})
+
+    @router.post("/kettu/refresh-access", status_code=204)
+    def check_kettu_refresh_access(
+        request: Request,
+        scope: Literal["personal", "shared"],
+        current_actor: str = Depends(actor),
+    ) -> Response:
+        require_same_origin(request)
+        require_web_workspace_enabled("web", user_agent=request.headers.get("user-agent"))
+        target = service.kettu.require_runtime_target(current_actor, scope=scope, touch=False)
+        return Response(status_code=204 if target is not None else 409, headers={"Cache-Control": "no-store"})
+
+    @router.get("/kettu/version")
+    def get_kettu_version(current_actor: str = Depends(actor)) -> dict[str, Any]:
+        return service.kettu.version_status(current_actor)
 
     router.add_api_route("/agents", handlers.list_agents, methods=["GET"])
     router.add_api_route("/runtime", handlers.get_runtime, methods=["GET"])

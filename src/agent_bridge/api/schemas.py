@@ -56,6 +56,9 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     # Orca 工作台的启动命令模板（orca-ide serve / AppImage serve）。语义同
     # pi_web_command：缺省 None = 未携带，保留已保存值；显式空串 = 恢复默认。
     orca_command: str | None = Field(default=None, max_length=1024)
+    # Kettu 工作台的启动命令模板（kettu run / 可执行文件路径）与启用开关。
+    kettu_command: str | None = Field(default=None, max_length=1024)
+    kettu_enabled: bool | None = None
     idle_timeout_minutes: int = Field(ge=1, le=43200)
     base_url: str = Field(default="", max_length=2048)
     model_configs: list[WorkspaceModelUpdate] | None = Field(default=None, max_length=200)
@@ -115,7 +118,7 @@ class DshWorkspaceAuthorizeRequest(BaseModel):
 class WorkspaceClientHandoffRequest(DshWorkspaceAuthorizeRequest):
     """隔离客户端一次性直达链接签发参数：目标 Agent、范围与能力平面。"""
 
-    agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot|orca)$")
+    agent: str = Field(default="dsh", pattern="^(dsh|pi|dshbot|orca|kettu)$")
 
 
 class ChangeAdminPasswordRequest(BaseModel):
