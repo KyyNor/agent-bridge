@@ -1,3 +1,6 @@
+import { mount } from '@vue/test-utils'
+import WorkspaceRuntimePanel from '../../src/views/settings/workspace/WorkspaceRuntimePanel.vue'
+import { WORKSPACE_RUNTIME_KEY } from '../../src/views/settings/workspace/workspaceRuntimeContext'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DshRuntimeConfig, WorkspaceModelSyncResult } from '../../src/api/types'
 
@@ -21,6 +24,7 @@ function makeConfig(overrides: Partial<DshRuntimeConfig> = {}): DshRuntimeConfig
     kettu_command: 'kettu run',
     kettu_enabled: true,
     idle_timeout_minutes: 720,
+    client_session_ttl_minutes: 720,
     base_url: 'https://litellm.example/v1',
     resolved_base_url: 'https://litellm.example/v1',
     base_url_source: 'global',
@@ -70,6 +74,32 @@ async function mountContext(initial: DshRuntimeConfig = makeConfig()) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+})
+
+it('回显隔离客户端登录有效期，拒绝越界和小数，保存有效分钟数', async () => {
+  const ctx = await mountContext(makeConfig({ client_session_ttl_minutes: 90 }))
+  const wrapper = mount(WorkspaceRuntimePanel, { global: { provide: { [WORKSPACE_RUNTIME_KEY]: ctx } } })
+  const input = wrapper.get<HTMLInputElement>('#workspace-client-session-ttl')
+  expect(input.element.value).toBe('90')
+  expect(wrapper.text()).toContain('新兑换的直达链接')
+  for (const value of ['14', '15.5', '43201', '']) {
+    await input.setValue(value)
+    expect(wrapper.text()).toContain('请输入 15 至 43200 之间的整数')
+    expect(ctx.clientSessionTtlValid).toBe(false)
+    expect(await ctx.saveRuntimeConfig()).toBe(false)
+  }
+  expect(mockApi.saveDshRuntimeConfig).not.toHaveBeenCalled()
+  for (const minutes of [15, 43200]) {
+    await input.setValue(String(minutes))
+    expect(ctx.runtimeDirty).toBe(true)
+    mockApi.saveDshRuntimeConfig.mockResolvedValue(makeConfig({ client_session_ttl_minutes: minutes }))
+    expect(await ctx.saveRuntimeConfig()).toBe(true)
+    expect(mockApi.saveDshRuntimeConfig).toHaveBeenLastCalledWith(expect.objectContaining({
+      client_session_ttl_minutes: minutes,
+    }))
+    expect(ctx.runtimeDirty).toBe(false)
+  }
+  wrapper.unmount()
 })
 
 describe('工作台运行配置立即同步', () => {

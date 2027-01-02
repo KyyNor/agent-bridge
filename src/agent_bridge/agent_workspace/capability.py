@@ -7,7 +7,7 @@ MCP 配置（DSH 走 ``--patch`` 覆盖文件，Pi 走 ``mcp.json`` 的 ``${ENV}
 
 两种 capability 语义：
 
-- **个人**：按业务用户唯一签发，24 小时 TTL。重签发即替换旧 token。
+- **个人**：按业务用户唯一签发，随登录态过期。重签发即替换旧 token。
 - **共享 runtime**：按 ``shared-runtime:<linux-user>`` 槽位签发，**不设独立
   过期**，生命周期完全绑定 runtime（停止/回收/重启时显式撤销并重签）。
 
@@ -19,17 +19,14 @@ capability 只存在于 Agent Bridge 进程内存与后端进程环境，**不�
 
 from __future__ import annotations
 
-import logging
+import hashlib
 import secrets
 import threading
 import time
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
 
 from agent_bridge.agent_workspace.directory import WorkspaceDirectory
 from agent_bridge.core.domain import AccessDenied
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_CAPABILITY_TTL_SECONDS = 24 * 60 * 60
 
@@ -49,7 +46,7 @@ class WorkspaceCapability:
 
     ``expires_at_monotonic`` 为 ``None`` 表示不设独立过期，生命周期完全由
     registry 记账槽位决定（共享 runtime 的稳定 capability 用此模式，随
-    runtime 停止/回收显式撤销）；个人工作台仍是 24 小时 TTL。
+    runtime 停止/回收显式撤销）；个人工作台按登录截止时间授权。
     """
 
     token: str
@@ -58,6 +55,10 @@ class WorkspaceCapability:
     owner_group_key: str
     expires_at_monotonic: float | None
     shared_runtime: bool = False
+
+    @property
+    def expired(self) -> bool:
+        return self.expires_at_monotonic is not None and self.expires_at_monotonic <= time.monotonic()
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,12 @@ class WorkspaceSelection:
     directory: WorkspaceDirectory | None = None
 
 
+def _session_deadline(expires_at: float) -> float:
+    return time.monotonic() + max(1.0, expires_at - time.time())
+
+
 class WorkspaceCapabilityRegistry:
-    """只保存当前进程的有效 capability。
+    """记录当前进程的 capability，过期的个人槽位保留至撤销或重签。
 
     默认每个业务用户同时至多一个（个人工作台语义，重签发即替换）；共享
     runtime 的稳定 capability 通过独立 ``key`` 签发（``_by_user`` 按 key 记账），
@@ -90,6 +95,7 @@ class WorkspaceCapabilityRegistry:
         owner_group_key: str,
         ttl_seconds: int | None = DEFAULT_CAPABILITY_TTL_SECONDS,
         key: str | None = None,
+        session_expires_at: float | None = None,
     ) -> WorkspaceCapability:
         """签发 capability；``key`` 为记账槽位（默认 ``user_id``）。
 
@@ -100,6 +106,12 @@ class WorkspaceCapabilityRegistry:
         """
         if not user_id or not profile_key or not owner_group_key:
             raise AccessDenied("Workspace capability 缺少用户、能力平面或归属组")
+        deadline = None
+        if ttl_seconds is not None:
+            deadline = (
+                _session_deadline(session_expires_at) if session_expires_at is not None
+                else time.monotonic() + max(1, ttl_seconds)
+            )
         token = secrets.token_urlsafe(32)
         capability = WorkspaceCapability(
             token=token,
@@ -107,9 +119,7 @@ class WorkspaceCapabilityRegistry:
             profile_key=profile_key,
             owner_group_key=owner_group_key,
             shared_runtime=bool(key and key.startswith(SHARED_RUNTIME_CAPABILITY_PREFIX)),
-            expires_at_monotonic=(
-                time.monotonic() + max(1, ttl_seconds) if ttl_seconds is not None else None
-            ),
+            expires_at_monotonic=deadline,
         )
         registry_key = key or user_id
         with self._lock:
@@ -123,36 +133,43 @@ class WorkspaceCapabilityRegistry:
     ) -> WorkspaceCapability:
         with self._lock:
             capability = self._items.get(token)
-            if (
-                capability is not None
-                and capability.expires_at_monotonic is not None
-                and capability.expires_at_monotonic <= time.monotonic()
-            ):
-                self._drop(capability)
-                capability = None
-        if capability is None:
-            raise AccessDenied("Workspace capability 无效或已过期")
-        if profile_key is not None and capability.profile_key != profile_key:
-            raise AccessDenied("Workspace capability 与请求的能力平面不匹配")
-        return capability
+            if capability is None or capability.expired:
+                raise AccessDenied("Workspace capability 无效或已过期")
+            if profile_key is not None and capability.profile_key != profile_key:
+                raise AccessDenied("Workspace capability 与请求的能力平面不匹配")
+            return capability
+
+    def _personal(self, user_id: str) -> WorkspaceCapability | None:
+        capability = self._items.get(self._by_user.get(user_id, ""))
+        if capability and not capability.shared_runtime and capability.user_id == user_id:
+            return capability
+        return None
 
     def current_for_user(self, user_id: str) -> WorkspaceCapability | None:
-        """返回仍有效的个人 capability；过期时同步清理记账槽位。"""
+        """只返回未过期的个人授权，保留活进程持有的 token 供续登核对。"""
         with self._lock:
-            token = self._by_user.get(user_id)
-            if token is None:
-                return None
-            capability = self._items.get(token)
-            if capability is None:
-                self._by_user.pop(user_id, None)
-                return None
+            capability = self._personal(user_id)
+            return capability if capability and not capability.expired else None
+
+    def renew_for_user(
+        self, user_id: str, *, expected_digest: str, profile_key: str,
+        owner_group_key: str, session_expires_at: float | None,
+    ) -> WorkspaceCapability | None:
+        """核对活进程的授权后更新原槽位。无登录期限时只能复用仍有效的授权。"""
+        with self._lock:
+            capability = self._personal(user_id)
             if (
-                capability.expires_at_monotonic is not None
-                and capability.expires_at_monotonic <= time.monotonic()
+                not capability
+                or capability.profile_key != profile_key
+                or capability.owner_group_key != owner_group_key
+                or hashlib.sha256(capability.token.encode()).hexdigest() != expected_digest
             ):
-                self._drop(capability)
                 return None
-            return capability
+            if session_expires_at is None:
+                return None if capability.expired else capability
+            renewed = replace(capability, expires_at_monotonic=_session_deadline(session_expires_at))
+            self._items[capability.token] = renewed
+            return renewed
 
     def revoke(self, token: str) -> None:
         with self._lock:
@@ -164,7 +181,9 @@ class WorkspaceCapabilityRegistry:
 
     def revoke_for_user(self, user_id: str) -> None:
         """撤销业务用户的个人 capability；不影响共享 runtime 的槽位。"""
-        self.revoke_by_key(user_id)
+        with self._lock:
+            if self._personal(user_id):
+                self.revoke_by_key(user_id)
 
     def revoke_by_key(self, key: str) -> None:
         """撤销指定记账槽位上的 capability（个人 = user_id，共享 = 专用 key）。"""
@@ -178,10 +197,3 @@ class WorkspaceCapabilityRegistry:
         with self._lock:
             self._items.clear()
             self._by_user.clear()
-
-    def _drop(self, capability: WorkspaceCapability) -> None:
-        self._items.pop(capability.token, None)
-        # 槽位 key 不一定是 user_id（共享 runtime 用专用 key），按 token 反查。
-        for key, bound in list(self._by_user.items()):
-            if bound == capability.token:
-                self._by_user.pop(key, None)

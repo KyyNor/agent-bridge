@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -27,7 +30,7 @@ from agent_bridge.api.workspace_proxy import (
     RESERVED_PATH_PREFIXES,
     AgentWorkspaceProxyMiddleware,
 )
-from agent_bridge.core.domain import ValidationError
+from agent_bridge.core.domain import AccessDenied, ValidationError
 
 CLIENT_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -216,7 +219,6 @@ def test_client_handoff_same_user_latest_ticket_and_expiry() -> None:
 
     expired = ClientHandoffTicketRegistry(ttl_seconds=0.01)
     token = expired.issue(user_id="user1", user_name="用户一", next_path=path)
-    import time
 
     time.sleep(0.02)
     assert expired.consume(token) is None
@@ -499,3 +501,136 @@ def test_kettu_handoff_keeps_web_sso_provenance_and_profile(handoff_app):
             "agent": ["kettu"], "scope": ["shared"], "profile": ["safe"], "mode": ["web"],
         }
         assert client.get(identity, headers=headers).json()["user_id"] == "user1"
+
+
+def test_client_session_ttl_at_redemption_and_invalid_config_fallback(handoff_app):
+    app, service = handoff_app
+    client = TestClient(app)
+    path = "/api/v1/agent-workspace/runtime-config"
+    admin = {"X-Agent-Bridge-User": "root"}
+    for value, expected in [(45, 45), ("invalid", 720), (43201, 720)]:
+        client.cookies.clear()
+        issued = client.post("/api/v1/agent-workspace/client/handoff",
+                             headers={"X-Agent-Bridge-User": "user1"}, json={"agent": "pi"})
+        if value == 45:
+            config = client.get(path, headers=admin).json()
+            saved = client.put(path, headers=admin, json={
+                "expected_edit_token": config["edit_token"], "idle_timeout_minutes": 120,
+                "client_session_ttl_minutes": value,
+            })
+            assert saved.status_code == 200
+        else:
+            with service.store.connect() as conn:
+                conn.execute("UPDATE dsh_runtime_config SET client_session_ttl_minutes = ?", (value,))
+        exchanged = client.get(issued.json()["handoff_path"], headers={"User-Agent": CLIENT_UA}, follow_redirects=False)
+        assert exchanged.status_code == 303
+        assert f"Max-Age={expected * 60}" in exchanged.headers["set-cookie"]
+        claims = jwt.decode(exchanged.cookies["agent_bridge_sso"],
+                            "test-sso-secret-0123456789abcdef-0123456789", algorithms=["HS256"])
+        assert claims["exp"] - claims["iat"] == expected * 60
+
+
+@pytest.fixture
+def active_workspaces(handoff_app, monkeypatch, tmp_path):
+    """保留真实的路由、身份解析、权限和授权逻辑，用模拟的进程状态代替启动外部 Agent。"""
+    from agent_bridge.agent_workspace.files import WorkspaceFileService
+
+    app, service = handoff_app
+    service.dsh_configs.save_group_config("root", group_key="groupa", linux_user="linuxa")
+    (tmp_path / ".config/dshbot/user1").mkdir(parents=True)  # 独立 Bots
+    monkeypatch.setattr(WorkspaceFileService, "browse", lambda self, identity, directory: {
+        "directory": {"path": directory, "device": 1, "inode": 2},
+    })
+
+    def fake_start(runtime):
+        def ensure(user_id, *, workspace):
+            runtime._write_state("personal", user_id, {
+                "user_id": user_id, "linux_user": "linuxa", "group_key": "groupa",
+                "pid": 123456, "port": 12345, "profile_key": workspace.profile_key,
+                "capability_digest": hashlib.sha256(workspace.capability.token.encode()).hexdigest(),
+                "last_access_at": 1000,
+            })
+            return {"status": "running"}
+        return ensure
+
+    client = TestClient(app, headers={"User-Agent": CLIENT_UA})
+    expires = int(time.time()) + 300
+    client.cookies.set("agent_bridge_sso", jwt.encode(
+        {"user_id": "user1", "exp": expires}, "test-sso-secret-0123456789abcdef-0123456789", algorithm="HS256",
+    ), domain="testserver.local")
+    tokens = {}
+    for slug, runtime in service.workspace_runtimes.items():
+        monkeypatch.setattr(runtime, "_passwd_lookup", lambda user: SimpleNamespace(pw_uid=1, pw_gid=1, pw_dir=tmp_path))
+        monkeypatch.setattr(runtime, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(runtime, "_probe_port", lambda port, state: True)
+        monkeypatch.setattr(runtime, "ensure_running", fake_start(runtime))
+        if slug.endswith("-terminal"):
+            response = client.post(f"/api/v1/agent-workspace/terminal/{runtime.adapter.slug}/start",
+                                   json={"profile_key": "safe", "directory": "/work"})
+        else:
+            response = client.post(f"/api/v1/agent-workspace/workspace/authorize?agent={slug}",
+                                   json={"profile_key": "safe"})
+        assert response.status_code == 200, response.text
+        capability = runtime.capabilities.current_for_user("user1")
+        assert capability.expires_at_monotonic == pytest.approx(time.monotonic() + expires - time.time(), abs=0.1)
+        tokens[slug] = capability.token
+    return client, service, tokens
+
+
+def test_client_relogin_and_logout_sync_all_personal_workspaces(active_workspaces, monkeypatch):
+    from agent_bridge.agent_workspace.capability import shared_runtime_capability_key
+
+    client, service, tokens = active_workspaces
+    # 只推进授权时钟。所有旧 token 已过期，兑换必须复用原进程中的 token。
+    clock = SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + 301)
+    monkeypatch.setattr("agent_bridge.agent_workspace.capability.time", clock)
+    for token in tokens.values():
+        with pytest.raises(AccessDenied):
+            service.require_workspace_capability(token)
+    shared = service.dsh.capabilities.issue(
+        user_id="linuxa", profile_key="safe", owner_group_key="groupa",
+        key=shared_runtime_capability_key("linuxa"), ttl_seconds=None,
+    )
+    other = service.pi.capabilities.issue(user_id="other", profile_key="safe", owner_group_key="groupa")
+    issued = client.post("/api/v1/agent-workspace/client/handoff", json={"agent": "pi"})
+    exchanged = client.get(issued.json()["handoff_path"], follow_redirects=False)
+    assert exchanged.status_code == 303
+    claims = jwt.decode(exchanged.cookies["agent_bridge_sso"],
+                        "test-sso-secret-0123456789abcdef-0123456789", algorithms=["HS256"])
+    deadline = clock.monotonic() + claims["exp"] - time.time()
+    for slug, token in tokens.items():
+        runtime = service.workspace_runtimes[slug]
+        assert runtime.capabilities.require(token).expires_at_monotonic == pytest.approx(deadline, abs=0.1)
+        assert runtime._read_state("personal", "user1")["last_access_at"] == 1000
+    assert client.post("/api/v1/auth/logout", follow_redirects=False).status_code == 303
+    for token in tokens.values():
+        with pytest.raises(AccessDenied):
+            service.require_workspace_capability(token)
+    assert service.require_workspace_capability(shared.token).expires_at_monotonic is None
+    assert service.require_workspace_capability(other.token) == other
+
+
+def test_client_relogin_revokes_lost_access_and_mismatched_runtimes(active_workspaces, monkeypatch):
+    client, service, tokens = active_workspaces
+    service.governance.upsert_profile("user1", "hidden", "已移交", "", "active")
+    denied = service.pi.capabilities.issue(user_id="user1", profile_key="hidden", owner_group_key="groupa")
+    tokens["pi"] = denied.token
+    with service.store.connect() as conn:
+        conn.execute("UPDATE project_profiles SET owner_group_key = 'groupb' WHERE profile_key = 'hidden'")
+    for slug, changes in {
+        "pi": {"profile_key": "hidden", "capability_digest": hashlib.sha256(denied.token.encode()).hexdigest()},
+        "dsh": {"linux_user": "previous"},
+        "kettu": {"group_key": "previous"},
+        "orca": {"capability_digest": "different"},
+    }.items():
+        runtime = service.workspace_runtimes[slug]
+        state = runtime._read_state("personal", "user1")
+        runtime._write_state("personal", "user1", {**state, **changes})
+    monkeypatch.setattr(service.dshbot, "_pid_alive", lambda pid: False)
+    monkeypatch.setattr(service.workspace_terminals["pi"], "_probe_port", lambda port, state: False)
+    issued = client.post("/api/v1/agent-workspace/client/handoff", json={"agent": "pi"})
+    assert client.get(issued.json()["handoff_path"], follow_redirects=False).status_code == 303
+    assert service.require_workspace_capability(tokens.pop("dsh-terminal"))
+    for token in tokens.values():
+        with pytest.raises(AccessDenied):
+            service.require_workspace_capability(token)

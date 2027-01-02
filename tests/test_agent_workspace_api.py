@@ -355,6 +355,30 @@ def test_model_catalog_rejects_invalid_edits(client, extra, status) -> None:
     assert client.get(path, headers=headers).json()["model_configs"] == []
 
 
+def test_client_session_ttl_limits_and_legacy_updates(client) -> None:
+    path = "/api/v1/agent-workspace/runtime-config"
+    headers = {"X-Agent-Bridge-User": "root"}
+    config = client.get(path, headers=headers).json()
+    assert config["client_session_ttl_minutes"] == 720
+    for value, expected in [(14, 422), (43201, 422), (15.5, 422), (15, 200), (43200, 200), (None, 200)]:
+        payload = {
+            "idle_timeout_minutes": 120, "expected_edit_token": config["edit_token"],
+            "client_session_ttl_minutes": value,
+        }
+        response = client.put(path, headers=headers, json=payload)
+        assert response.status_code == expected, response.text
+        if expected == 200:
+            config = response.json()
+            assert config["client_session_ttl_minutes"] == (value or 43200)
+    legacy = client.put("/api/v1/dsh/runtime-config", headers=headers, json={
+        "idle_timeout_minutes": 60, "expected_edit_token": config["edit_token"],
+    })
+    assert legacy.status_code == 200
+    saved = client.get(path, headers=headers).json()
+    assert saved["idle_timeout_minutes"] == 60
+    assert saved["client_session_ttl_minutes"] == 43200
+
+
 def test_web_workspace_mode_requires_isolated_client_ua(client, monkeypatch) -> None:
     """Web 工作台：授权/启动入口在 UA 守门校验失败时拒绝且不触碰 runtime，终端保持可用。"""
     import agent_bridge.agent_workspace.web_mode as web_mode
@@ -363,7 +387,7 @@ def test_web_workspace_mode_requires_isolated_client_ua(client, monkeypatch) -> 
     calls: list[tuple] = []
 
     class FakeRuntime:
-        def authorize_workspace(self, user_id, *, profile_key, scope="personal"):
+        def authorize_workspace(self, user_id, *, profile_key, scope="personal", session_expires_at=None):
             calls.append(("authorize", user_id, profile_key, scope))
             return {
                 "agent": "dsh",

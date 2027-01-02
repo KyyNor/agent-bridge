@@ -18,6 +18,7 @@ import threading
 from typing import Any
 from urllib.parse import urlparse
 
+from agent_bridge.agent_workspace.client_handoff import CLIENT_HANDOFF_SESSION_TTL_MINUTES
 from agent_bridge.agent_workspace.models import WorkspaceModel, workspace_model
 from agent_bridge.agent_workspace.kettu_versions import (
     DEFAULT_KETTU_COMMAND,
@@ -456,6 +457,7 @@ class DshConfigService:
         *,
         web_command: str,
         idle_timeout_minutes: int,
+        client_session_ttl_minutes: int | None = None,
         base_url: str = "",
         available_models: list[str] | None = None,
         model_vision: dict[str, bool] | None = None,
@@ -492,6 +494,10 @@ class DshConfigService:
             )
             cleaned_command = normalize_web_command(web_command)
             cleaned_timeout = normalize_idle_timeout_minutes(idle_timeout_minutes)
+            if client_session_ttl_minutes is None:
+                client_session_ttl_minutes = current["client_session_ttl_minutes"]
+            elif not isinstance(client_session_ttl_minutes, int) or not 15 <= client_session_ttl_minutes <= 43200:
+                raise ValidationError("隔离客户端登录有效期必须为 15 至 43200 之间的整数分钟")
             # ``None`` 表示"本次请求未携带"（旧客户端不认识该字段）：保留已保存值，
             # 不能回落到默认值——否则任何旧客户端保存一次配置就会静默清掉管理员
             # 自定义的 Pi 启动命令。显式传空串表示"恢复默认"。
@@ -589,6 +595,7 @@ class DshConfigService:
                 kettu_command=cleaned_kettu_command,
                 kettu_enabled=resolved_kettu_enabled,
                 idle_timeout_minutes=cleaned_timeout,
+                client_session_ttl_minutes=client_session_ttl_minutes,
                 base_url=normalize_base_url(base_url),
                 available_models=cleaned_models,
                 model_vision=cleaned_vision,
@@ -794,6 +801,9 @@ class DshConfigService:
             timeout = 0
         if timeout <= 0:
             timeout = DEFAULT_IDLE_TIMEOUT_MINUTES
+        client_ttl = raw.get("client_session_ttl_minutes")
+        if not isinstance(client_ttl, int) or not 15 <= client_ttl <= 43200:
+            client_ttl = CLIENT_HANDOFF_SESSION_TTL_MINUTES
         base_url = str(raw.get("base_url") or "").strip().rstrip("/")
         resolved_base_url = base_url
         source = "global" if base_url else ""
@@ -835,6 +845,7 @@ class DshConfigService:
             "kettu_command": kettu_command,
             "kettu_enabled": kettu_enabled,
             "idle_timeout_minutes": timeout,
+            "client_session_ttl_minutes": client_ttl,
             "saved_base_url": base_url,
             "base_url": resolved_base_url,
             "base_url_source": source,
@@ -872,6 +883,7 @@ class DshConfigService:
             "kettu_command": str(config.get("kettu_command") or ""),
             "kettu_enabled": bool(config.get("kettu_enabled", True)),
             "idle_timeout_minutes": int(config.get("idle_timeout_minutes") or 0),
+            "client_session_ttl_minutes": config["client_session_ttl_minutes"],
             "base_url": str(config.get("saved_base_url") or ""),
             "resolved_base_url": str(config.get("base_url") or ""),
             "base_url_source": str(config.get("base_url_source") or ""),
@@ -909,6 +921,7 @@ class DshConfigService:
             "kettu_command": str(config.get("kettu_command") or ""),
             "kettu_enabled": bool(config.get("kettu_enabled", True)),
             "idle_timeout_minutes": int(config.get("idle_timeout_minutes") or 0),
+            "client_session_ttl_minutes": config["client_session_ttl_minutes"],
             "base_url": str(config.get("saved_base_url") or ""),
             "available_models": list(config.get("available_models") or []),
             "model_vision": dict(config["model_vision"]),

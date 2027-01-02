@@ -124,7 +124,7 @@ def test_http_directory_selection_is_read_only_and_start_is_explicit():
         result = client.post('/agent-workspace/terminal/pi/start', headers=headers,
                              json={'directory': '/home/zhangsan/work', 'profile_key': 'safe'})
         assert result.status_code == 200
-        assert started == [('user', {'directory': '/home/zhangsan/work', 'profile_key': 'safe'})]
+        assert started == [('user', {'directory': '/home/zhangsan/work', 'profile_key': 'safe', 'session_expires_at': None})]
 
 
 def test_http_upload_download_are_scoped_and_bounded(monkeypatch):

@@ -54,7 +54,9 @@ def _client_error_html(message: str, *, status_code: int = 400) -> HTMLResponse:
     )
 
 
-def _sign_client_session(identity_resolver: RequestIdentityResolver, entry: dict) -> str:
+def _sign_client_session(
+    identity_resolver: RequestIdentityResolver, entry: dict, *, ttl_minutes: int = CLIENT_HANDOFF_SESSION_TTL_MINUTES
+) -> str:
     config = identity_resolver.config
     if not config.sso_secret:
         raise BackendUnavailable("Agent Bridge 未配置 SSO 密钥，无法为隔离客户端写入登录态")
@@ -66,7 +68,7 @@ def _sign_client_session(identity_resolver: RequestIdentityResolver, entry: dict
         "ab_client_handoff": True,
         "jti": uuid.uuid4().hex,
         "ab_handoff_web_sso": entry["web_sso"],
-        "exp": now + timedelta(minutes=CLIENT_HANDOFF_SESSION_TTL_MINUTES),
+        "exp": now + timedelta(minutes=ttl_minutes),
     }
     return jwt.encode(payload, config.sso_secret, algorithm=config.sso_algorithm)
 
@@ -153,7 +155,9 @@ def create_client_routes(service, identity_resolver: RequestIdentityResolver) ->
                 "直达链接无效或已过期，请返回 Agent Bridge 重新复制。", status_code=403
             )
         try:
-            token = _sign_client_session(identity_resolver, entry)
+            ttl_minutes = service.dsh_configs.runtime_config_for_runtime()["client_session_ttl_minutes"]
+            token = _sign_client_session(identity_resolver, entry, ttl_minutes=ttl_minutes)
+            session = identity_resolver.decode_sso_token(token)
         except AgentBridgeError as exc:
             return _client_error_html(exc.message, status_code=exc.status_code)
         config = identity_resolver.config
@@ -161,11 +165,14 @@ def create_client_routes(service, identity_resolver: RequestIdentityResolver) ->
         response.set_cookie(
             config.cookie_name,
             token,
-            max_age=CLIENT_HANDOFF_SESSION_TTL_MINUTES * 60,
+            max_age=ttl_minutes * 60,
             httponly=True,
             secure=config.cookie_secure,
             samesite="lax",
             path="/",
+        )
+        service.sync_personal_workspace_capabilities_expiry(
+            session.user_id, expires_at=session.expires_at, web_sso=entry["web_sso"]
         )
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"

@@ -36,6 +36,7 @@ function draft(overrides: Partial<WorkspaceRuntimeDraft> = {}): WorkspaceRuntime
     kettu_command: 'kettu run',
     kettu_enabled: true,
     idle_timeout_minutes: 720,
+    client_session_ttl_minutes: 720,
     base_url: '  http://model.example/v1  ',
     default_model: 'deepseek-v4',
     ai_vision_enabled: false,

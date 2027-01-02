@@ -1470,6 +1470,7 @@ export interface DshRuntimeConfig {
   kettu_command: string
   kettu_enabled: boolean
   idle_timeout_minutes: number
+  client_session_ttl_minutes: number
   base_url: string
   resolved_base_url: string
   base_url_source: 'global' | 'public_model_config' | ''
@@ -1501,6 +1502,7 @@ export interface DshRuntimeConfigUpdate {
   kettu_command?: string
   kettu_enabled?: boolean
   idle_timeout_minutes: number
+  client_session_ttl_minutes?: number | null
   base_url: string
   model_configs: WorkspaceModelConfig[]
   default_model: string

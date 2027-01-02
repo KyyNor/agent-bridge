@@ -163,6 +163,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
 
   { module: 'workspace', title: '启动命令模板', subtitle: 'DSH / DSH Bots / Pi Agent / Orca / Kettu', keywords: 'DSH Pi Orca Kettu DSH Bots web_command pi_web_command orca_command kettu_command port patch 启动命令', anchor: 'workspace-commands', tab: 'runtime' },
   { module: 'workspace', title: 'Agent 工作台模型接入', subtitle: '可用模型 / Base URL / 全局默认模型', keywords: '可用模型 模型列表 context_window max_tokens 图片 vision default_model 默认模型 base url 从端点获取 拉取模型', anchor: 'workspace-models', tab: 'runtime' },
+  { module: 'workspace', title: '隔离客户端登录有效期', subtitle: 'Agent 工作台 Runtime', keywords: 'client_session_ttl_minutes SSO Cookie 直达链接 MCP 授权 过期 续期', anchor: 'workspace-client-session', tab: 'runtime' },
   { module: 'workspace', title: '空闲回收阈值', subtitle: 'Agent 工作台 Runtime', keywords: 'idle_timeout_minutes idle timeout 空闲回收 720 分钟', anchor: 'workspace-idle', tab: 'runtime' },
   { module: 'workspace', title: 'AI Vision 接入', subtitle: 'aiv / 平台 URL / 采集模式', keywords: 'ai vision ai_vision aiv 可观测 平台 url email password 密码 空间 space id 采集模式 full privacy', anchor: 'ai-vision', tab: 'ai-vision' },
   { module: 'workspace', title: '组级配置', subtitle: 'Linux 用户 / 默认模型 / API Key', keywords: 'group linux_user 默认模型 api key 小组 组级配置 group-configs', anchor: 'group-configs', tab: 'groups' },

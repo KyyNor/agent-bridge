@@ -27,6 +27,7 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
     kettu_command: config?.kettu_command ?? '',
     kettu_enabled: config?.kettu_enabled ?? true,
     idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
+    client_session_ttl_minutes: config?.client_session_ttl_minutes ?? 720,
     base_url: config?.base_url ?? '',
     default_model: config?.default_model ?? '',
     ai_vision_enabled: config?.ai_vision_enabled ?? false,

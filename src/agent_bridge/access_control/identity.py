@@ -24,6 +24,7 @@ class ActorIdentity:
     user_id: str
     user_name: str
     source: IdentitySource
+    expires_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -147,4 +148,6 @@ class RequestIdentityResolver:
         if not user_id:
             raise ValidationError("统一登录凭证缺少用户 ID")
         user_name = str(payload.get(self.config.user_name_claim) or user_id).strip() or user_id
-        return ActorIdentity(user_id=user_id, user_name=user_name, source="web_sso")
+        return ActorIdentity(
+            user_id=user_id, user_name=user_name, source="web_sso", expires_at=float(payload["exp"])
+        )

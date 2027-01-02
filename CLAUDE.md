@@ -253,7 +253,8 @@ WebSocket 以 1008 关闭。普通浏览器的个人 DSH/Pi 默认使用网页�
 `/agent-bridge/workspace/live?...&mode=web`（禁止开放重定向）；返回 `handoff_path`、
 `handoff_url` 与 `expires_in_seconds`。`GET /agent-client/bootstrap?ticket=...` 先强校验隔离
 客户端 UA（不满足返回 403 且不消费票据，防止误粘贴浪费/绕过），再校验 `sso_secret`（缺失
-503 且不消费），消费票据后签发 12 小时 HttpOnly SSO Cookie（`secure=identity.config.cookie_secure`、
+503 且不消费），按兑换时的 `client_session_ttl_minutes`（15～43200 分钟，默认 720）
+签发 HttpOnly SSO Cookie（`secure=identity.config.cookie_secure`、
 `SameSite=lax`、`Path=/`）并 303 跳转 `next_path`，响应带 `Cache-Control: no-store`、
 `Referrer-Policy: no-referrer`；日志继续把 `ticket=` 脱敏为 `ticket=***`。`/agent-client`
 必须加入 `RESERVED_PATH_PREFIXES`。`WorkspaceLiveView` 显式 `mode=web` 在普通浏览器内于授权前
@@ -853,15 +854,17 @@ DSH 专属语义（`dsh/`）：
   回放给浏览器：真实 DSH 对“已认证 + token 查询”只回去掉查询串的 303 且不下发
   Set-Cookie，回放会让 `/agent-workspace/` 无限重定向。
 - 能力平面接入位于 `dsh/workspace.py`：`DshWorkspaceCapabilityRegistry` 按用户唯一
-  签发 24 小时 capability（绑定 user/profile/group）；`WorkspaceSelection` 表达
+  签发随登录态过期的个人 capability（绑定 user/profile/group）；`WorkspaceSelection` 表达
   “本次进入选定的平面”，`profile_key=None` 表示不注入 MCP（会清除覆盖文件）。
   `/mcp` 的 `X-Agent-Bridge-DSH-Capability` 头经 `require_workspace_capability`
   校验后以业务用户身份 + `bind_actor_group` 进入既有权限体系，不与工作流
   capability 同时使用。MCP 注入是 DSH 的 loader patch 覆盖文件
   （`<DSH_HOME>/agent-bridge-mcp.patch.yml`，0600），经启动命令 `{patch}` →
-  `--patch` 生效；个人范围同平面重进复用仍有效的 capability，失效或服务重启后
-  重进需回收旧 DSH 进程并携新 patch 启动（运行中仅改文件不会更新 MCP client
-  的 token）；切换平面同样回收重启。共享 Runtime 使用 **runtime 级稳定 capability**：启动时按
+  `--patch` 生效；个人授权到期即拒绝调用，保留槽位以便续登。
+  重新授权或兑换隔离客户端登录态时，核验活进程、Profile 读权限、小组、Linux 用户和
+  token 摘要后按新 JWT 的 `exp` 更新原授权。兑换时同步所有符合条件的个人 Web 和
+  终端实例。登出撤销该用户的全部个人授权。已撤销、服务重启丢失授权或切换平面时，
+  需重启实例加载新 token。共享 Runtime 使用 **runtime 级稳定 capability**：启动时按
   ``linux_user + active_profile`` 签发（registry 槽位 ``shared-runtime:<linux-user>``，
   ``capability.user_id`` = Linux 用户，MCP 调用以共享 runtime/Linux 用户身份
   审计），**不设独立过期**（绑定 runtime 生命周期，持续活跃的 runtime 不会
@@ -869,7 +872,7 @@ DSH 专属语义（`dsh/`）：
   签发、不重写覆盖文件；capability 随 runtime 停止/回收/重启一并撤销并在重启
   时按原 active profile 重签重建 patch。共享与个人 capability 记账槽位互相
   隔离：成员的个人签发/撤销（含进入/停止另一 scope）不会使共享 capability
-  失效，反之亦然。个人 capability 仍是 24 小时 TTL。
+  失效，反之亦然。仅无登录期限的入口（如 CLI Header）签发个人授权时兜底使用 24 小时 TTL。
 
 ### AI Vision 接入（Pi / DSH）
 

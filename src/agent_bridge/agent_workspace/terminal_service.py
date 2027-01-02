@@ -30,7 +30,7 @@ class TerminalRuntimeService(WorkspaceRuntimeService):
     def browse_directories(self, user_id, directory=None):
         return WorkspaceFileService().browse(self._file_identity(user_id), directory)
 
-    def start_in_directory(self, user_id, *, directory, profile_key=None):
+    def start_in_directory(self, user_id, *, directory, profile_key=None, session_expires_at: float | None = None):
         with self._lock:
             identity = self._file_identity(user_id)
             result = WorkspaceFileService().browse(identity, directory)
@@ -38,12 +38,18 @@ class TerminalRuntimeService(WorkspaceRuntimeService):
             state = self._read_state('personal', user_id)
             if state and (state.get('directory') != selected.payload() or state.get('linux_user') != identity.user):
                 self._stop_state(state, 'personal', user_id)
-            return self.authorize_workspace(user_id, profile_key=profile_key, directory=selected)
+            return self.authorize_workspace(
+                user_id, profile_key=profile_key, directory=selected, session_expires_at=session_expires_at
+            )
 
-    def authorize_workspace(self, user_id, *, profile_key, scope='personal', directory=None):
+    def authorize_workspace(
+        self, user_id, *, profile_key, scope='personal', directory=None, session_expires_at: float | None = None,
+    ):
         if directory is None:
             raise ValidationError('请先选择启动目录，再启动终端')
-        return super().authorize_workspace(user_id, profile_key=profile_key, scope=scope, directory=directory)
+        return super().authorize_workspace(
+            user_id, profile_key=profile_key, scope=scope, directory=directory, session_expires_at=session_expires_at
+        )
 
     def ensure_running(self, user_id, *, workspace=None, scope='personal'):
         if workspace is None or workspace.directory is None:

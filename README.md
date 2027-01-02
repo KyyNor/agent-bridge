@@ -163,8 +163,9 @@ Kettu 个人：/agent-workspace-kettu/   Kettu 小组：/agent-workspace-kettu-s
 授权/启动接口（校验错误）都会被拒绝。普通浏览器在选择页选中「Web 工作台」后，主按钮
 变为「复制隔离客户端链接」，调用 `POST /api/v1/agent-workspace/client/handoff` 签发
 一张 5 分钟有效、只能消费一次、只存摘要的内存票据并复制 `/agent-client/bootstrap?ticket=...`；
-隔离客户端打开该链接后经 UA 校验、`sso_secret` 校验与一次性票据兑换 12 小时 HttpOnly
-SSO Cookie，再 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`next_path` 只
+隔离客户端通过 UA 和 `sso_secret` 校验后，用票据兑换 HttpOnly SSO Cookie。管理员可在
+「工作台设置」调整隔离客户端登录有效期（15～43200 分钟，默认 720 分钟即 12 小时），
+保存后对新兑换的直达链接生效。兑换成功后 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`next_path` 只
 允许该直达页白名单，杜绝开放重定向）。普通浏览器误粘贴引导链接会收到 403 且不消费票据；
 日志中 `ticket=` 查询值统一脱敏为 `ticket=***`。隔离客户端内「Web 工作台」为默认界面
 并保留 Chrome 111+ 内核能力检查。后端总开关仍为 `agent_bridge/agent_workspace/web_mode.py` 的
@@ -774,14 +775,15 @@ Cookie，token 不出现在地址栏。DSH 会话 Cookie 由 DSH 进程内密钥
 
 能力平面（Agent Bridge Profile）是 Workspace/会话级选择，**可以跳过**（此时不
 注入任何 MCP）：授权时服务端校验该 Profile 对当前用户的可见性，签发绑定
-(用户, Profile, 归属组) 的 24 小时短期 capability，并生成 DSH 的 loader patch
+(用户, Profile, 归属组) 的个人 capability，并生成 DSH 的 loader patch
 覆盖文件（`<DSH_HOME>/agent-bridge-mcp.patch.yml`，插入 `dsh-mcp-client`
 streamable-http 实例并携带 Profile 与 capability 头），通过启动命令的
 `{patch}` 占位符以 `--patch` 注入。DSH 作为 MCP client 携带 capability 请求
 `/mcp`，服务端按既有 Profile 权限体系过滤工具并归属业务用户审计；个人范围下
-切换（含退出）能力平面会回收重启实例，重复进入同一平面只刷新 capability；
-小组共享范围下运行期间平面锁定为 active profile，各进入成员获得绑定自己身份
-的 capability（平面即 active profile），停止后重选。
+切换（含退出）能力平面会回收重启实例。个人工作台 MCP 授权随登录态过期，登出立即撤销。
+续登后重新进入同一平面，可复用仍在运行的实例。重新兑换直达链接时，系统会同步更新
+该用户所有仍有权限且映射一致的活跃个人工作台授权，无需重启 Agent。
+小组共享工作台的能力平面在运行期间锁定，授权随共享实例停止而撤销。
 
 ## 模型评估运行时
 

@@ -346,6 +346,25 @@ const kettuStatusText = computed(() => {
         </div>
       </SettingsCard>
 
+      <SettingsCard anchor="workspace-client-session" title="隔离客户端登录">
+        <SettingsField
+          label="隔离客户端登录有效期（分钟）"
+          for-id="workspace-client-session-ttl"
+          hint="默认 720 分钟（12 小时）。保存后对新兑换的直达链接生效，个人工作台 MCP 授权将随当前登录态自动过期。"
+          :error="ctx.clientSessionTtlValid ? '' : '请输入 15 至 43200 之间的整数'"
+        >
+          <Input
+            id="workspace-client-session-ttl"
+            v-model.number="ctx.state.form.client_session_ttl_minutes"
+            type="number"
+            min="15"
+            max="43200"
+            step="1"
+            class="w-32 font-mono text-sm"
+          />
+        </SettingsField>
+      </SettingsCard>
+
       <SettingsCard anchor="workspace-idle" title="空闲回收">
         <SettingsField
           label="空闲回收阈值（分钟）"
