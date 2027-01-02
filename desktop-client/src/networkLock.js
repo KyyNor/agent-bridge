@@ -248,7 +248,10 @@ function describeTarget(rawUrl) {
 }
 
 function redactSensitiveText(value) {
-  return String(value || '').replace(/(ticket=)[^&\s'"<>]+/gi, '$1***');
+  return String(value || '')
+    .replace(/(ticket=)[^&\s'"<>]+/gi, '$1***')
+    .replace(/(kettu\.sh\/pair#)[^\s'"<>]*/gi, '$1***')
+    .replace(/(\/pair#)[^\s'"<>]*/gi, '$1***');
 }
 
 function redactUrlForLog(rawUrl) {
@@ -259,7 +262,9 @@ function redactUrlForLog(rawUrl) {
 /** 取 URL 字符串对应的安全展示地址（不暴露 ticket 明文）。 */
 function sanitizeUrlForDisplay(rawUrl) {
   try {
-    const url = new URL(String(rawUrl || ''));
+    const text = String(rawUrl || '');
+    if (/\/pair#|kettu\.sh\/pair#/.test(text)) return redactUrlForLog(text);
+    const url = new URL(text);
     if (url.searchParams.has('ticket')) url.searchParams.set('ticket', '***');
     return url.toString();
   } catch {
@@ -371,13 +376,28 @@ async function verifyDnsLock(electronSessionModule, config) {
   return true;
 }
 
-function setUserAgentHeader(headers, userAgent) {
+// Kettu 分区路由头：仅由专用分区注入，默认分区/壳层一律剥离，绝不外发。
+const { WORKSPACE_ROUTE_HEADER, sendKettuHeaders } = require('./kettuPartitions');
+
+function setUserAgentHeader(headers, userAgent, extraHeaders = null) {
   const next = {};
   for (const [name, value] of Object.entries(headers || {})) {
-    if (String(name).toLowerCase() === 'user-agent') continue;
+    const lower = String(name).toLowerCase();
+    if (lower === 'user-agent' || lower === WORKSPACE_ROUTE_HEADER.toLowerCase()) continue;
     next[name] = value;
   }
-  next['User-Agent'] = userAgent;
+  if (userAgent) next['User-Agent'] = userAgent;
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      if (value === undefined || value === null) continue;
+      const lower = String(name).toLowerCase();
+      if (lower === 'user-agent') continue;
+      for (const existing of Object.keys(next)) {
+        if (existing.toLowerCase() === lower) delete next[existing];
+      }
+      next[name] = String(value);
+    }
+  }
   return next;
 }
 
@@ -387,12 +407,14 @@ async function configureProxyLock(session, config) {
   await verifyProxyLock(session, config);
 }
 
-function configureUserAgent(session, userAgent) {
-  session.setUserAgent(userAgent);
+function configureUserAgent(session, userAgent, extraHeaders = null, config = null) {
+  if (userAgent) session.setUserAgent(userAgent);
   session.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
-    callback({
-      requestHeaders: setUserAgentHeader(details.requestHeaders, userAgent),
-    });
+    const requestHeaders = setUserAgentHeader(details.requestHeaders, userAgent || '', extraHeaders);
+    if (config && /^kettu:(personal|shared)$/.test(extraHeaders?.[WORKSPACE_ROUTE_HEADER])) {
+      return sendKettuHeaders(session, config, details, requestHeaders, callback);
+    }
+    callback({ requestHeaders });
   });
 }
 
@@ -407,6 +429,7 @@ async function configureSessionNetworkLock(options) {
     userAgent,
     onBlock = () => {},
     allowedPredicate = null,
+    requestHeaders = null,
   } = options;
   const record = (entry) => {
     try {
@@ -425,7 +448,7 @@ async function configureSessionNetworkLock(options) {
     session.setSpellCheckerEnabled(false);
   }
   await configureProxyLock(session, config);
-  if (userAgent) configureUserAgent(session, userAgent);
+  if (userAgent || requestHeaders) configureUserAgent(session, userAgent, requestHeaders, config);
   const predicate = allowedPredicate || ((url) => isUrlAllowed(url, config));
   session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
     const rawUrl = String(details.url || '');
@@ -483,6 +506,7 @@ function sha256Hex(value) {
 module.exports = {
   ISOLATED_CLIENT_UA_TOKEN,
   LEADING_USER_AGENT_TOKEN,
+  WORKSPACE_ROUTE_HEADER,
   DEAD_PROXY_HOST,
   DEAD_PROXY_PORT,
   DEAD_PROXY_URL,

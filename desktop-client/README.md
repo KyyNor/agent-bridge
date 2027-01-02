@@ -91,13 +91,14 @@ npm start          # 启动隔离客户端
 - 顶栏默认亮色模式，右侧月亮/太阳小按钮切换白天/黑夜模式（保存在 localStorage）；页面底色与 Electron 窗口初始背景同步为浅色。
   切换同时写入 Electron `nativeTheme.themeSource`，并切换应用图标（亮色 `src/assets/icon-light.png` / 暗色 `src/assets/icon-dark.png`：Windows/Linux 用 `shellWindow.setIcon`，macOS 用 `app.dock.setIcon`），工作台页面选「外观：跟随系统」时会跟随切换（页面自身显式选浅色/深色时以页面设置为准）。
 - Web 工作台页自带的白色顶栏在隔离客户端内隐藏并合并进标签栏：标签标题同步为「DSH/Pi/DSH Bots 工作台」等，刷新与关闭改用顶栏刷新按钮和标签关闭按钮；原页内顶栏的能力平面提示（`未注入能力平面` / `能力平面：xxx`）以紧凑徽标显示在顶栏右侧。
+- Kettu 使用两个独立持久分区 `persist:agent-bridge-kettu-personal` 与 `persist:agent-bridge-kettu-shared`（均安装完整四层网络锁、权限/下载处理与 WebRTC 守卫），以顶层 `WebContentsView` 直接加载 `/agent-workspace-kettu/` 或 `/agent-workspace-kettu-shared/`，不套 iframe。分区内所有发往 `config.origin` 的 HTTP/WebSocket 请求自动注入 `X-AgentBridge-Workspace-Route: kettu:<scope>`；默认工作台分区绝不发送该头并会剥离同名头。客户端识别 bootstrap 303 落地、顶栏 `+`、`window.open` 与恢复 `tabs.json` 中的 Kettu live URL，统一迁移到对应分区顶层：先同步 SSO 并处理换号清理，再调用 `POST /api/v1/agent-workspace/authorize` 绑定范围与 `profile` 启动/复用 runtime，最后加载前缀引导入口。同步前清理目标分区旧 Cookie，只复制 `agent_bridge_sso`（绝不复制管理员 Cookie）；换号时清空 `indexdb`/`localstorage`/`serviceworkers`/`cachestorage`、调用 `clearCache()` 与清理旧 Cookie，绑定记录持久化成功后才加载内页；默认分区 SSO Cookie 变化时同步阻断两分区请求并关闭旧标签，立即发起清除 Cookie 后再核验身份。续签同一账号可保留配对。换号、登出或核验失败会清空两区的存储和缓存。Kettu 标签在 `tabs.json` 仍持久化逻辑 `/agent-bridge/workspace/live?agent=kettu&scope=...&mode=web` URL 以支持重启恢复；Ctrl+R/F5 刷新前先校验平台会话与 `/api/v1/agent-workspace/kettu/refresh-access`，401 禁止重载并提示重新登录，409 重跑完整授权 + SSO 同步 + 引导入口流程，绝不在 reenter 分支直接 `reload()`。日志脱敏同时覆盖 `ticket=`、`kettu.sh/pair#` 与 `/pair#`。路由头只做确定性分流，不授予权限。
 - Orca 已配对标签使用顶栏刷新、Ctrl+R 或 F5 时，客户端先通过 `/api/v1/access/me` 校验登录，再向服务端检查当前 Orca 工作台的归属、映射与能力平面权限，随后核对同范围文档和持久设备记录。满足条件时只刷新当前内页。工作台访问被拒时提示重新进入，登录失效、实例已停止或配对未完成时沿用原工作台入口。
 - 顶栏状态区只显示「已拦截 N」小胶囊；点击打开面板显示当前放行的 IP:端口（`http://host:port`）与最近 20 条拦截记录（含目标 IP:端口）。
 - 顶栏右侧控件（能力平面徽标、粘贴直达、主题切换、已拦截计数）统一为同高同圆角样式；窗口标题为「智能中枢 Agent 客户端」。
 
 ### 快捷键
 
-- `Ctrl+T` / `Cmd+T` / 顶栏 `+`：打开/收起独立浮层下拉菜单（不挤占下方工作台空间），纵向列出 DeepSeek Harness、Pi Agent、DSH Bots、Orca 四个名称；点击后新开对应个人 Web 工作台标签并由后台自动拉起运行时
+- `Ctrl+T` / `Cmd+T` / 顶栏 `+`：打开/收起独立浮层下拉菜单（不挤占下方工作台空间），纵向列出 DeepSeek Harness、Pi Agent、DSH Bots、Orca、Kettu 五个名称；点击后新开对应个人 Web 工作台标签并由后台自动拉起运行时
 - `Ctrl+W` / `Cmd+W`：关闭当前标签页（也支持鼠标中键关闭）
 - `Ctrl+R` / `F5`：刷新当前标签页
 - `Ctrl+Tab` / `Ctrl+Shift+Tab`：切换标签页
@@ -140,3 +141,14 @@ npm run pack:win -- --output-dir release-fixed --from-server-toml
 下载后双击 EXE 即可启动。启动器在 Windows 临时目录内解包运行时，并在客户端正常退出后清理。用户配置、登录态和标签记录保存在系统用户目录。EXE 内置了合法地址时，可直接在客户端等待直达链接。使用默认占位符构建时，按客户端界面显示的路径创建 `config.json`，填写地址后重启。
 
 要启用工作台下载，将生成的 EXE 原样放到 `<AGENT_BRIDGE_ROOT>/downloads/AgentBridgeClient-win32-x64.exe`。下载需要平台登录。启用新版本下载前请先准备对应 EXE。
+
+
+### Kettu 隔离回归
+
+仓库根目录准备好 .venv 及客户端依赖后，在 desktop-client 目录运行
+`./node_modules/.bin/electron scripts/kettu-contract.cjs`。
+脚本使用临时用户目录与回环测试服务，检查 303 跳转、Profile 授权、二进制公钥复连、
+沙箱和 WebSocket 的分区路由头，以及换号时的标签销毁与 Cookie 清理。
+沙箱保持 `allow-scripts`。仅同源 `/frame/<43位base64url令牌>/` 下无 Cookie 且 Origin 为 null 或缺失的
+请求由主进程补入本分区 SSO。模拟代理严格校验登录态和分区，测试要求样式、脚本、
+图片与 JSON 均返回 200，并验证样式生效、脚本执行、图片解码与数据读取。

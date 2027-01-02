@@ -21,6 +21,8 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
 from agent_bridge.api.routes.workspace_terminal import require_same_origin
+from agent_bridge.core.domain import AuthenticationRequired
+from agent_bridge.agent_workspace.adapters import ADAPTERS
 from agent_bridge.agent_workspace.pi_versions import (
     DEFAULT_PI_WEB_COMMAND,
     read_version_manifest,
@@ -38,7 +40,7 @@ class DshMergeConfirmation(BaseModel):
     confirm: Literal[True]
 
 
-def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
+def create_agent_workspace_handlers(service, actor, identity_resolver=None) -> SimpleNamespace:
     """构造工作台路由处理器；泛化路由与 DSH 别名共用同一批。"""
 
     def list_agents(current_actor: str = Depends(actor)) -> dict[str, Any]:
@@ -65,11 +67,22 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             ],
         }
 
+    if identity_resolver is not None:
+        def runtime_actor(request: Request, agent: str = "dsh") -> str:
+            if getattr(ADAPTERS.get(agent.strip()), "requires_web_sso", False):
+                return identity_resolver.resolve_web_sso(request).user_id
+            return identity_resolver.resolve(request).user_id
+    else:
+        def runtime_actor(agent: str = "dsh", fallback: str = Depends(actor)) -> str:
+            if getattr(ADAPTERS.get(agent.strip()), "requires_web_sso", False):
+                raise AuthenticationRequired("工作台需要统一登录")
+            return fallback
+
     def get_runtime(
         agent: str = "dsh",
         scope: str = "personal",
         mode: str = "web",
-        current_actor: str = Depends(actor),
+        current_actor: str = Depends(runtime_actor),
     ) -> dict[str, Any]:
         return service.workspace_runtime_for_user(agent, current_actor, mode=mode, scope=scope).runtime_status(current_actor, scope=scope)
 
@@ -78,7 +91,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         request: Request,
         agent: str = "dsh",
         mode: str = "web",
-        current_actor: str = Depends(actor),
+        current_actor: str = Depends(runtime_actor),
     ) -> dict[str, Any]:
         require_web_workspace_enabled(
             mode, user_agent=request.headers.get("user-agent")
@@ -92,7 +105,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         agent: str = "dsh",
         scope: str = "personal",
         mode: str = "web",
-        current_actor: str = Depends(actor),
+        current_actor: str = Depends(runtime_actor),
     ) -> dict[str, Any]:
         require_web_workspace_enabled(
             mode, user_agent=request.headers.get("user-agent")
@@ -103,7 +116,7 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
         agent: str = "dsh",
         scope: str = "personal",
         mode: str = "web",
-        current_actor: str = Depends(actor),
+        current_actor: str = Depends(runtime_actor),
     ) -> dict[str, Any]:
         return service.workspace_runtime_for_user(agent, current_actor, mode=mode, scope=scope).stop_runtime(current_actor, scope=scope)
 
@@ -148,6 +161,8 @@ def create_agent_workspace_handlers(service, actor) -> SimpleNamespace:
             web_command=payload.web_command,
             pi_web_command=payload.pi_web_command,
             orca_command=payload.orca_command,
+            kettu_command=payload.kettu_command,
+            kettu_enabled=payload.kettu_enabled,
             idle_timeout_minutes=payload.idle_timeout_minutes,
             base_url=payload.base_url,
             model_configs=(
@@ -237,10 +252,23 @@ def _dsh_only(handler, *, agent: str = "dsh"):
     return bound
 
 
-def create_agent_workspace_routes(service, actor, personal_actor=None) -> APIRouter:
+def create_agent_workspace_routes(
+    service, actor, personal_actor=None, identity_resolver=None
+) -> APIRouter:
     """统一路由 ``/api/v1/agent-workspace/*``（带 ``agent`` 参数）。"""
-    handlers = create_agent_workspace_handlers(service, actor)
+    handlers = create_agent_workspace_handlers(service, actor, identity_resolver=identity_resolver)
     router = APIRouter(prefix="/agent-workspace", tags=["agent-workspace"])
+
+    def strict_web_sso_actor(request: Request) -> str:
+        if identity_resolver is None:
+            raise AuthenticationRequired("Agent Bridge 尚未配置统一登录")
+        return identity_resolver.resolve_web_sso(request).user_id
+
+    @router.get("/kettu/identity")
+    def kettu_identity(request: Request, response: Response, user: str = Depends(strict_web_sso_actor)):
+        require_web_workspace_enabled("web", user_agent=request.headers.get("user-agent"))
+        response.headers["Cache-Control"] = "no-store"
+        return {"user_id": user}
 
     @router.post("/orca/refresh-access", status_code=204)
     def check_orca_refresh_access(
@@ -253,9 +281,25 @@ def create_agent_workspace_routes(service, actor, personal_actor=None) -> APIRou
         target = service.orca.require_runtime_target(current_actor, scope=scope, touch=False)
         return Response(status_code=204 if target is not None else 409, headers={"Cache-Control": "no-store"})
 
+    @router.post("/kettu/refresh-access", status_code=204)
+    def check_kettu_refresh_access(
+        request: Request,
+        scope: Literal["personal", "shared"],
+        current_actor: str = Depends(strict_web_sso_actor),
+    ) -> Response:
+        require_same_origin(request)
+        require_web_workspace_enabled("web", user_agent=request.headers.get("user-agent"))
+        target = service.kettu.require_runtime_target(current_actor, scope=scope, touch=False)
+        return Response(status_code=204 if target is not None else 409, headers={"Cache-Control": "no-store"})
+
+    @router.get("/kettu/version")
+    def get_kettu_version(current_actor: str = Depends(actor)) -> dict[str, Any]:
+        return service.kettu.version_status(current_actor)
+
     router.add_api_route("/agents", handlers.list_agents, methods=["GET"])
     router.add_api_route("/runtime", handlers.get_runtime, methods=["GET"])
     router.add_api_route("/workspace/authorize", handlers.authorize_workspace, methods=["POST"])
+    router.add_api_route("/authorize", handlers.authorize_workspace, methods=["POST"])
     router.add_api_route("/runtime/ensure", handlers.ensure_runtime, methods=["POST"])
     router.add_api_route("/runtime/stop", handlers.stop_runtime, methods=["POST"])
     router.add_api_route("/runtimes", handlers.list_runtimes, methods=["GET"])
@@ -288,13 +332,13 @@ def create_agent_workspace_routes(service, actor, personal_actor=None) -> APIRou
     return router
 
 
-def create_dsh_routes(service, actor) -> APIRouter:
+def create_dsh_routes(service, actor, identity_resolver=None) -> APIRouter:
     """``/api/v1/dsh/*``：DSH 专属别名，语义等价于 ``agent=dsh``。
 
     保留以便既有书签、前端缓存与外部脚本在泛化路由上至少一个版本内继续可用。
     处理器与 :func:`create_agent_workspace_routes` 完全共用。
     """
-    handlers = create_agent_workspace_handlers(service, actor)
+    handlers = create_agent_workspace_handlers(service, actor, identity_resolver=identity_resolver)
     router = APIRouter(prefix="/dsh", tags=["dsh"])
     router.add_api_route("/runtime", _dsh_only(handlers.get_runtime), methods=["GET"])
     router.add_api_route(

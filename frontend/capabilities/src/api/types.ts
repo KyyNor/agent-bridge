@@ -1466,6 +1466,9 @@ export interface DshRuntimeConfig {
   pi_web_command: string
   /** Orca 工作台启动命令模板（orca-ide serve / AppImage serve）。 */
   orca_command: string
+  /** Kettu 工作台启动命令模板与启用开关（kettu run / 可执行文件路径）。 */
+  kettu_command: string
+  kettu_enabled: boolean
   idle_timeout_minutes: number
   base_url: string
   resolved_base_url: string
@@ -1495,6 +1498,8 @@ export interface DshRuntimeConfigUpdate {
   web_command: string
   pi_web_command?: string
   orca_command?: string
+  kettu_command?: string
+  kettu_enabled?: boolean
   idle_timeout_minutes: number
   base_url: string
   model_configs: WorkspaceModelConfig[]
@@ -1553,7 +1558,7 @@ export interface WorkspaceModelFetchResult {
 }
 
 /** 工作台可选的 Coding Agent 后端标识（`/agent-workspace/*` 的 `agent` 参数）。 */
-export type WorkspaceAgent = 'dsh' | 'pi' | 'dshbot' | 'orca'
+export type WorkspaceAgent = 'dsh' | 'pi' | 'dshbot' | 'orca' | 'kettu'
 
 /** 工作空间范围：个人独立实例，或同组共享实例。 */
 export type WorkspaceScope = 'personal' | 'shared'
@@ -1580,6 +1585,23 @@ export interface PiVersions {
   packages: string[]
   default_web_command: string
   node_engine: string
+}
+
+/** Kettu 工作台安装与版本状态（管理端只读检查）。 */
+export interface KettuVersionStatus {
+  enabled: boolean
+  command: string
+  binary: string
+  binary_path: string
+  installed: boolean
+  probe_ok: boolean
+  version_matched: boolean
+  archive_verified: boolean
+  available: boolean
+  version: string
+  expected_version: string
+  expected_sha256: Record<string, string>
+  port_base: number
 }
 
 export type WorkspaceRuntimeStatusKind =

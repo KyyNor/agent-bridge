@@ -71,7 +71,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     title: 'Agent 工作台',
     group: '模型与运行',
     routeName: 'settings-workspace',
-    description: 'DSH / DSH Bots / Pi Agent / Orca 运行配置',
+    description: 'DSH / DSH Bots / Pi Agent / Orca / Kettu 运行配置',
     tags: ['启动命令', '模型接入', 'AI Vision', '组级配置'],
     icon: 'app',
   },
@@ -161,7 +161,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { module: 'models', title: '公共模型连接', subtitle: '原公共模型配置 / retrieval probe / 全量探测关键词模型', keywords: '公共模型配置 公共模型连接 retrieval probe llm 全量探测 关键词模型 base url api key 小模型 qwen artifact', anchor: 'public-model' },
   { module: 'models', title: 'Coding Agent 运行配置', subtitle: 'server.toml [agents] / 默认后端 / 思考力度', keywords: 'agents server.toml 默认后端 DSH Pi Codex OpenCode 思考力度 effort command 命令 模型 model', anchor: 'coding-agent' },
 
-  { module: 'workspace', title: '启动命令模板', subtitle: 'DSH / DSH Bots / Pi Agent / Orca', keywords: 'DSH Pi Orca DSH Bots web_command pi_web_command orca_command port patch 启动命令', anchor: 'workspace-commands', tab: 'runtime' },
+  { module: 'workspace', title: '启动命令模板', subtitle: 'DSH / DSH Bots / Pi Agent / Orca / Kettu', keywords: 'DSH Pi Orca Kettu DSH Bots web_command pi_web_command orca_command kettu_command port patch 启动命令', anchor: 'workspace-commands', tab: 'runtime' },
   { module: 'workspace', title: 'Agent 工作台模型接入', subtitle: '可用模型 / Base URL / 全局默认模型', keywords: '可用模型 模型列表 context_window max_tokens 图片 vision default_model 默认模型 base url 从端点获取 拉取模型', anchor: 'workspace-models', tab: 'runtime' },
   { module: 'workspace', title: '空闲回收阈值', subtitle: 'Agent 工作台 Runtime', keywords: 'idle_timeout_minutes idle timeout 空闲回收 720 分钟', anchor: 'workspace-idle', tab: 'runtime' },
   { module: 'workspace', title: 'AI Vision 接入', subtitle: 'aiv / 平台 URL / 采集模式', keywords: 'ai vision ai_vision aiv 可观测 平台 url email password 密码 空间 space id 采集模式 full privacy', anchor: 'ai-vision', tab: 'ai-vision' },

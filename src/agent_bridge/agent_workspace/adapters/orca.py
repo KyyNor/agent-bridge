@@ -421,7 +421,9 @@ class OrcaWorkspaceAdapter:
         # 与 DSH/Pi 同一信任模型：个人按业务用户隔离配置目录，共享按 Linux 用户。
         return True
 
-    def config_dir(self, identity: LinuxIdentity, runtime_owner: str) -> Path:
+    def config_dir(
+        self, identity: LinuxIdentity, runtime_owner: str, *, scope: str = "personal"
+    ) -> Path:
         """``<linux home>/.config/agent-bridge/orca/<runtime-owner>/``。
 
         作为 Orca 的 ``ORCA_USER_DATA_PATH`` / ``ORCA_USER_DATA``：Orca 的项目、

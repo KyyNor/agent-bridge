@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlencode
@@ -62,6 +63,9 @@ def _sign_client_session(identity_resolver: RequestIdentityResolver, entry: dict
         config.user_id_claim: entry["user_id"],
         config.user_name_claim: entry["user_name"],
         "iat": now,
+        "ab_client_handoff": True,
+        "jti": uuid.uuid4().hex,
+        "ab_handoff_web_sso": entry["web_sso"],
         "exp": now + timedelta(minutes=CLIENT_HANDOFF_SESSION_TTL_MINUTES),
     }
     return jwt.encode(payload, config.sso_secret, algorithm=config.sso_algorithm)
@@ -77,14 +81,26 @@ def create_client_routes(service, identity_resolver: RequestIdentityResolver) ->
     def issue_client_handoff(
         payload: WorkspaceClientHandoffRequest,
         request: Request,
-        current_identity=Depends(identity),
     ) -> dict:
         require_same_origin(request)
-        if not identity_resolver.config.sso_secret:
-            raise BackendUnavailable("Agent Bridge 未配置 SSO 密钥，无法签发隔离客户端登录态")
         agent = normalize_workspace_agent(payload.agent)
         scope = normalize_workspace_scope(payload.scope)
         runtime = service.workspace_runtime(agent, mode="web")
+        # 兼容旧工作台的 CLI 票据，但不得跨入口把它升级成严格 Web SSO 会话。
+        strict = getattr(runtime.adapter, "requires_web_sso", False)
+        if strict:
+            current_identity = identity_resolver.resolve_web_sso(request)
+            runtime.require_access_enabled()
+        else:
+            current_identity = identity_resolver.resolve(request)
+        if not identity_resolver.config.sso_secret:
+            raise BackendUnavailable("Agent Bridge 未配置 SSO 密钥，无法签发隔离客户端登录态")
+        web_sso = current_identity.source == "web_sso"
+        if web_sso and not strict:
+            try:
+                identity_resolver.resolve_web_sso(request)
+            except AgentBridgeError:
+                web_sso = False
         profile_key = runtime.validate_workspace_selection(
             current_identity.user_id,
             profile_key=payload.profile_key,
@@ -97,6 +113,7 @@ def create_client_routes(service, identity_resolver: RequestIdentityResolver) ->
             user_id=current_identity.user_id,
             user_name=current_identity.user_name,
             next_path=next_path,
+            web_sso=web_sso,
         )
         handoff_path = f"{CLIENT_HANDOFF_BOOTSTRAP_PATH}?{urlencode({'ticket': ticket})}"
         handoff_url = f"{request.url.scheme}://{request.url.netloc}{handoff_path}"

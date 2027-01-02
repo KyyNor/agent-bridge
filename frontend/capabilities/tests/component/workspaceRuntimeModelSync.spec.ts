@@ -3,6 +3,7 @@ import type { DshRuntimeConfig, WorkspaceModelSyncResult } from '../../src/api/t
 
 const mockApi = vi.hoisted(() => ({
   getDshRuntimeConfig: vi.fn(),
+  getKettuVersion: vi.fn(),
   saveDshRuntimeConfig: vi.fn(),
   fetchDshRuntimeModels: vi.fn(),
   syncDshRuntimeModels: vi.fn(),
@@ -17,6 +18,8 @@ function makeConfig(overrides: Partial<DshRuntimeConfig> = {}): DshRuntimeConfig
     web_command: 'dsh web {patch} --port {port}',
     pi_web_command: 'pi-web --port {port}',
     orca_command: 'orca-ide serve --port {port}',
+    kettu_command: 'kettu run',
+    kettu_enabled: true,
     idle_timeout_minutes: 720,
     base_url: 'https://litellm.example/v1',
     resolved_base_url: 'https://litellm.example/v1',
@@ -195,4 +198,19 @@ describe('工作台运行配置立即同步', () => {
     expect(ctx.state.modelSyncing).toBe(false)
     expect(ctx.state.runtimeSaving).toBe(false)
   })
+})
+
+it('保存 Kettu 命令后重新探测，迟到的旧命令结果不能覆盖新状态', async () => {
+  const ctx = await mountContext()
+  let finishOld!: (status: object) => void
+  mockApi.getKettuVersion.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+  const pending = ctx.loadKettuVersion()
+  ctx.state.form.kettu_command = '/opt/kettu run'
+  mockApi.saveDshRuntimeConfig.mockResolvedValue(makeConfig({ kettu_command: '/opt/kettu run' }))
+  mockApi.getKettuVersion.mockResolvedValue({ command: '/opt/kettu run', available: true, archive_verified: false })
+  expect(await ctx.saveRuntimeConfig()).toBe(true)
+  finishOld({ command: 'kettu run', available: false })
+  await pending
+  expect(ctx.state.kettuVersion?.command).toBe('/opt/kettu run')
+  expect(ctx.state.kettuVersion?.archive_verified).toBe(false)
 })

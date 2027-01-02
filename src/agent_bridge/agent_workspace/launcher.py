@@ -231,6 +231,49 @@ class PopenDshLauncher:
         )
         return process
 
+    def start_capture(
+        self,
+        *,
+        command: list[str],
+        env: dict[str, str],
+        cwd: Path,
+        identity: LinuxIdentity,
+    ) -> subprocess.Popen:
+        """以目标身份启动子进程并将 stdout/stderr 合并为管道（不写日志文件）。"""
+        demotion = self._demotion_kwargs(identity)
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                bufsize=0,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                **demotion,
+            )
+        except FileNotFoundError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(
+                f"可执行文件不存在：{executable}；请检查启动命令配置或先安装对应程序"
+            ) from exc
+        except PermissionError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(f"可执行文件无执行权限：{executable}") from exc
+        except OSError as exc:
+            executable = command[0] if command else ""
+            raise ValidationError(
+                f"无法启动可执行文件：{executable}（{exc.strerror or exc}）"
+            ) from exc
+        logger.info(
+            "受管捕获子进程已启动 pid=%s user=%s command=%s",
+            process.pid,
+            identity.user,
+            command,
+        )
+        return process
+
     def run_once(
         self,
         *,

@@ -53,10 +53,11 @@ onMounted(() => {
           <Badge variant="secondary">DSH Bots</Badge>
           <Badge variant="secondary">Pi Agent</Badge>
           <Badge variant="secondary">Orca</Badge>
+          <Badge variant="secondary">Kettu</Badge>
           <Badge variant="outline">下次启动生效</Badge>
         </div>
         <p class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
-          管理 DSH、DSH Bots、Pi Agent 与 Orca 的进程托管、公共模型接入、AI Vision与组级配置。
+          管理 DSH、DSH Bots、Pi Agent、Orca 与 Kettu 的进程托管、公共模型接入、AI Vision与组级配置。
           整份运行配置共用同一编辑令牌，跨 Tab 的改动在底部保存栏统一提交，保存后在下次启动工作台时生效。
         </p>
         <p v-if="ctx.state.runtimeConfig?.updated_at" class="text-[11px] text-muted-foreground">

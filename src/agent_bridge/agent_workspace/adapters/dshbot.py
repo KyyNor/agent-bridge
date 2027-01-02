@@ -58,7 +58,9 @@ class DshBotWorkspaceAdapter(DshWorkspaceAdapter):
     stop_grace_seconds = DSHBOT_STOP_GRACE_SECONDS
     probe_path = "/"
 
-    def config_dir(self, identity: LinuxIdentity, runtime_owner: str) -> Path:
+    def config_dir(
+        self, identity: LinuxIdentity, runtime_owner: str, *, scope: str = "personal"
+    ) -> Path:
         """``<linux home>/.config/dshbot/<runtime-owner>/``（独立 DSH_HOME）。
 
         通用 DSH 工作台在 ``.config/dsh/`` 下；dshbot 使用独立目录，既避免

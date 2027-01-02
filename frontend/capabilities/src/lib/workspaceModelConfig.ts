@@ -24,6 +24,8 @@ export function workspaceRuntimeFormFromConfig(config?: DshRuntimeConfig) {
     web_command: config?.web_command ?? '',
     pi_web_command: config?.pi_web_command ?? '',
     orca_command: config?.orca_command ?? '',
+    kettu_command: config?.kettu_command ?? '',
+    kettu_enabled: config?.kettu_enabled ?? true,
     idle_timeout_minutes: config?.idle_timeout_minutes ?? 120,
     base_url: config?.base_url ?? '',
     default_model: config?.default_model ?? '',

@@ -135,6 +135,7 @@ import type {
   DshWorkspaceAuthorization,
   DshWorkspaceScope,
   PiVersions,
+  KettuVersionStatus,
   WorkspaceAgent,
   WorkspaceAgentDescriptor,
   WorkspaceRuntimeStopResult,
@@ -535,6 +536,7 @@ export const api = {
   getDshMergeStatus: () => get<{ state: string }>('/agent-workspace/dsh-merge'),
   confirmDshMerge: () => post<{ state: string }>('/agent-workspace/dsh-merge', { confirm: true }),
   getPiVersions: () => get<PiVersions>('/agent-workspace/pi-versions'),
+  getKettuVersion: () => get<KettuVersionStatus>('/agent-workspace/kettu/version'),
   getDshRuntimeConfig: () => get<DshRuntimeConfig>('/agent-workspace/runtime-config'),
   saveDshRuntimeConfig: (config: DshRuntimeConfigUpdate) =>
     put<DshRuntimeConfig>('/agent-workspace/runtime-config', config),

@@ -268,7 +268,10 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
         return response
 
     @app.post("/api/v1/auth/logout")
-    def logout() -> RedirectResponse:
+    def logout(request: Request) -> RedirectResponse:
+        user_id = identity_resolver.revoke_session(request)
+        if user_id:
+            service.workspace_client_handoff.revoke_for_user(user_id)
         response = RedirectResponse(url="/agent-bridge/", status_code=303)
         response.delete_cookie(identity_resolver.config.cookie_name, path="/")
         response.delete_cookie(admin_access.cookie_name, path="/")
@@ -437,10 +440,10 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
     )
 
     app.include_router(
-        create_agent_workspace_routes(service, actor, personal_actor), prefix="/api/v1"
+        create_agent_workspace_routes(service, actor, personal_actor, identity_resolver=identity_resolver), prefix="/api/v1"
     )
     # 旧路径保留至少一个版本，语义等价于 agent=dsh。
-    app.include_router(create_dsh_routes(service, actor), prefix="/api/v1")
+    app.include_router(create_dsh_routes(service, actor, identity_resolver=identity_resolver), prefix="/api/v1")
 
     from agent_bridge.api.routes.knowledge_public import create_knowledge_public_routes
     app.include_router(create_knowledge_public_routes(service, actor, personal_actor, save_upload, upload_filename), prefix="/api/v1")

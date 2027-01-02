@@ -23,8 +23,8 @@ Agent Bridge 是面向内部可信环境的 Agent 能力与知识管理平台。
   原始事件用于诊断。
 - 通过结构化 DAG 编排 Agent、脚本、任务领取和 Markdown/HTML 产物。
 - 托管用户级「Agent 工作台」：支持 **DeepSeek Harness**、**Pi Agent**、
-  **DSH Bots**（`@kadaliao/dsh-bots`）与 **Orca**（桌面 AppImage 的 `serve` / Web
-  模式）四种 Coding Agent 的交互式工作台进程，
+  **DSH Bots**（`@kadaliao/dsh-bots`）、**Orca**（桌面 AppImage 的 `serve` / Web
+  模式）与 **Kettu**（官方原版 v0.2.4 daemon）五种 Coding Agent 的交互式工作台进程，
   按业务用户隔离、动态监听 `127.0.0.1` 端口、以所属小组映射的 Linux 用户身份
   运行、长期空闲自动回收；公共 Base URL/模型与组级默认模型、API Key 在每次
   启动时注入对应后端的原生配置。
@@ -105,14 +105,15 @@ ssl_keyfile = "/etc/agent-bridge/tls/privkey.pem"                 # https 模式
 - **证书要求**：PEM 格式证书（自签叶子证书本身，或服务器证书 + 中间证书 + **根 CA** 的完整信任链）与 PEM 私钥；`ssl_certfile` 必须包含信任锚（自签叶子证书本身或根 CA），仅有叶子 + 中间证书且根 CA 不在系统信任库时客户端仍会校验失败。私钥建议仅服务账号可读（`chmod 600`），证书文件与父目录需对 Agent Bridge 服务可读/可遍历；建议放在 `/etc/agent-bridge/tls/` 等所有映射 Linux 用户可遍历的目录，父目录至少具备执行权限 `x`（例如目录 `0755`、证书 `0644`、私钥 `0600`；受管子进程实际读取 Agent Bridge 生成的受管合并 CA 包，见下条）。合并包只提取证书中的 PEM `CERTIFICATE` 块，不会把同文件中的私钥或注释复制给子进程。用户本机浏览器必须信任该证书：内部 CA 需装入用户系统信任库。HTTPS 部署（直连或反代）建议同时设置 `[identity] cookie_secure = true`。
 - **启动前校验**：https 模式缺少 `ssl_certfile` / `ssl_keyfile`、文件不存在或不可读、PEM 格式非法或证书与私钥不匹配、`mode` 取值非法时，`server start` 会在拉起子进程前明确报错，不会静默回退到 http；http 模式不要求证书字段。
 - **内置自访问**：`server start` / `server status` 的健康探测、CLI（`server init`、Hook）、脚本运行环境 `AGENT_BRIDGE_API_BASE`、Agent 运行 `.mcp.json` 与工作台能力平面注入都会按当前模式生成 `https://` 地址。健康探测仅对本机 `/health` 自检跳过证书校验；CLI/Hook 的本机自访问信任 `server.toml` 配置的证书，不放开外部请求的 TLS 校验；未配置 `server.toml`（或默认根目录对当前用户不可访问）时按无配置回落到 `http://127.0.0.1:8765`，已存在但内容非法的配置仍明确报错。脚本、Coding Agent 等独立进程由下方「受管子进程证书信任」自动注入证书信任。
-- **受管子进程证书信任**：`https` 模式下，Agent Bridge 拉起受管子进程——工作台（DSH、DSH Bots、Pi 的 Web/TUI、Orca Web）与 DSH ACP、脚本运行、Coding Agent 运行（Codex/Pi/OpenCode/DSH）——时，会生成「系统/公共根 CA + `ssl_certfile`」合并 CA 包（PEM，只提取 `CERTIFICATE` 块）并写入受管子进程可读的受管路径：工作台/ACP 写到目标 Linux 用户配置目录下的 `.agent-bridge-ca-bundle.pem`（`0600` 归属目标用户），脚本与普通 Coding Agent 运行写到数据根 `run/.agent-bridge-ca-bundle.pem`（`0600` 归属服务用户）；内容与权限未变化时跳过重写，变化时原子覆盖同一文件，不累积副本。写入失败/异常或目标用户对受管包不可读时记录明确 warning 并跳过注入，不影响工作台启动、Agent 运行或脚本的 `AGENT_BRIDGE_API_BASE`。系统/公共根 CA 来源包括系统 CA 文件（`ssl.get_default_verify_paths()` 的 cafile/openssl_cafile 及 `SSL_CERT_FILE`）、capath/`SSL_CERT_DIR` 目录（受限枚举：最多 512 个条目、单文件 1 MiB、总量 4 MiB；非空目录无有效 PEM 或截断时记 warning）与 certifi 公共根，按证书去重；复杂企业 CA 布局可能未完整覆盖，必要时请显式预设包含完整信任包的 CA 环境变量。在调用方环境未显式设置对应变量时，默认注入 `NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE` 均指向该合并包，绝不设置 `NODE_TLS_REJECT_UNAUTHORIZED=0` 等关闭校验的开关。语义差异：`NODE_EXTRA_CA_CERTS` 是**追加**（Node 在默认根库外追加证书）；`SSL_CERT_FILE`（Python/OpenSSL/curl/Bun 等）与 `REQUESTS_CA_BUNDLE`（requests）是**替代**（替代默认 CA 包），Codex 等客户端按版本/平台可能追加或替代；统一指向包含系统/公共根 CA 的合并包，两种语义下常规 HTTPS 服务与自签/内部 CA 的 Agent Bridge 都可同时使用。若系统/公共根 CA 完全不可读（未安装 certifi 且系统 CA 文件/capath 无有效证书），不注入替代语义变量 `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`，仅按需注入追加语义 `NODE_EXTRA_CA_CERTS` 并记录 warning。`http` 模式或未配置 `server.toml` 不注入；`https` 模式缺少/非法 `ssl_certfile` / `ssl_keyfile` 在配置加载时明确报错，不会静默跳过。调用方已存在的非空同名变量原样保留（只注入其余变量）；显式值同样可能具有替代语义，使用自定义 CA 包时必须同时包含系统/公共根与服务器证书信任锚。Orca 派生的 Pi/DSH/OpenCode 子进程继承 Orca 进程环境中的这些变量，不额外写入其 `agentDefaultEnv` 设置。
+- **受管子进程证书信任**：`https` 模式下，Agent Bridge 拉起受管子进程——工作台（DSH、DSH Bots、Pi 的 Web/TUI、Orca Web、Kettu）与 DSH ACP、脚本运行、Coding Agent 运行（Codex/Pi/OpenCode/DSH）——时，会生成「系统/公共根 CA + `ssl_certfile`」合并 CA 包（PEM，只提取 `CERTIFICATE` 块）并写入受管子进程可读的受管路径：工作台/ACP 写到目标 Linux 用户配置目录下的 `.agent-bridge-ca-bundle.pem`（`0600` 归属目标用户），脚本与普通 Coding Agent 运行写到数据根 `run/.agent-bridge-ca-bundle.pem`（`0600` 归属服务用户）；内容与权限未变化时跳过重写，变化时原子覆盖同一文件，不累积副本。Kettu 通过目录 fd 校验和写入，受管路径不安全时停止启动。其他工作台写入失败/异常或目标用户对受管包不可读时记录明确 warning 并跳过注入，不影响工作台启动、Agent 运行或脚本的 `AGENT_BRIDGE_API_BASE`。系统/公共根 CA 来源包括系统 CA 文件（`ssl.get_default_verify_paths()` 的 cafile/openssl_cafile 及 `SSL_CERT_FILE`）、capath/`SSL_CERT_DIR` 目录（受限枚举：最多 512 个条目、单文件 1 MiB、总量 4 MiB；非空目录无有效 PEM 或截断时记 warning）与 certifi 公共根，按证书去重；复杂企业 CA 布局可能未完整覆盖，必要时请显式预设包含完整信任包的 CA 环境变量。在调用方环境未显式设置对应变量时，默认注入 `NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE` 均指向该合并包，绝不设置 `NODE_TLS_REJECT_UNAUTHORIZED=0` 等关闭校验的开关。语义差异：`NODE_EXTRA_CA_CERTS` 是**追加**（Node 在默认根库外追加证书）；`SSL_CERT_FILE`（Python/OpenSSL/curl/Bun 等）与 `REQUESTS_CA_BUNDLE`（requests）是**替代**（替代默认 CA 包），Codex 等客户端按版本/平台可能追加或替代；统一指向包含系统/公共根 CA 的合并包，两种语义下常规 HTTPS 服务与自签/内部 CA 的 Agent Bridge 都可同时使用。若系统/公共根 CA 完全不可读（未安装 certifi 且系统 CA 文件/capath 无有效证书），不注入替代语义变量 `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`，仅按需注入追加语义 `NODE_EXTRA_CA_CERTS` 并记录 warning。`http` 模式或未配置 `server.toml` 不注入；`https` 模式缺少/非法 `ssl_certfile` / `ssl_keyfile` 在配置加载时明确报错，不会静默跳过。调用方已存在的非空同名变量原样保留（只注入其余变量）；显式值同样可能具有替代语义，使用自定义 CA 包时必须同时包含系统/公共根与服务器证书信任锚。Orca 派生的 Pi/DSH/OpenCode 子进程继承 Orca 进程环境中的这些变量，不额外写入其 `agentDefaultEnv` 设置。
 
 ## Agent 工作台（Workspace Runtime）
 
 「Agent 工作台」可为每个业务用户托管交互式 Web 实例，当前支持
 **DeepSeek Harness（DSH）**、**Pi Agent**、**DSH Bots**（`@kadaliao/dsh-bots`，
-带人格、记忆、多会话与看板的 Bot 功能层）与 **Orca**（桌面 AppImage 内置静态
-Web 客户端，经 `serve` 模式启动）四种 Coding Agent，并提供**个人**与
+带人格、记忆、多会话与看板的 Bot 功能层）、**Orca**（桌面 AppImage 内置静态
+Web 客户端，经 `serve` 模式启动）与 **Kettu**（官方原版 Kettu v0.2.4 daemon，
+仅经隔离客户端访问）五种 Coding Agent，并提供**个人**与
 **小组共享**两种工作空间范围。实例按需启动、只在 `127.0.0.1` 上监听动态端口、
 以业务用户所属小组映射出的 Linux 用户身份运行；同一小组的多个业务用户共享
 Linux uid。各 Agent 与范围的配置目录互相独立：
@@ -126,6 +127,8 @@ DSH Bots 个人：/home/<linux-user>/.config/dshbot/<business-user>/
 DSH Bots 小组：/home/<linux-user>/.config/dshbot/<linux-user>/   # 同组共享（独立 DSH_HOME）
 Orca   个人：/home/<linux-user>/.config/agent-bridge/orca/<business-user>/
 Orca   小组：/home/<linux-user>/.config/agent-bridge/orca/<linux-user>/   # 同组共享（独立 ORCA_USER_DATA）
+Kettu  个人：/home/<linux-user>/.config/agent-bridge/kettu/personal/u-<business-user>/   # 路径过长时自动改用 h-<12位哈希>
+Kettu  小组：/home/<linux-user>/.config/agent-bridge/kettu/shared/u-<linux-user>/         # 同组共享（独立 KETTU_DAEMON_DATA）
 ```
 
 浏览器入口前缀（地址栏始终是 Agent Bridge 域名）：
@@ -135,6 +138,7 @@ DSH 个人：/agent-workspace/          DSH 小组：/agent-workspace-shared/
 Pi  个人：/agent-workspace-pi/        Pi  小组：/agent-workspace-pi-shared/
 DSH Bots 个人：/agent-workspace-dshbot/    DSH Bots 小组：/agent-workspace-dshbot-shared/
 Orca 个人：/agent-workspace-orca/    Orca 小组：/agent-workspace-orca-shared/
+Kettu 个人：/agent-workspace-kettu/   Kettu 小组：/agent-workspace-kettu-shared/
 ```
 
 ### 网页终端（Chrome 90）
@@ -166,7 +170,7 @@ SSO Cookie，再 303 跳转到 `/agent-bridge/workspace/live?...&mode=web`（`ne
 并保留 Chrome 111+ 内核能力检查。后端总开关仍为 `agent_bridge/agent_workspace/web_mode.py` 的
 `WEB_WORKSPACE_ENABLED`（默认 `True`，显式设为 `False` 可一键全局关闭）；前端对应
 `WEB_WORKSPACE_ENABLED` 在 `frontend/capabilities/src/lib/workspaceModes.ts`。
-独立的旧 DSH Bots 与 Orca 只提供 Web 工作台。统一的个人 DSH Bots 入口可使用 DSH 的网页终端。
+独立的旧 DSH Bots、Orca 与 Kettu 只提供 Web 工作台。统一的个人 DSH Bots 入口可使用 DSH 的网页终端。
 
 ### 专用隔离客户端（`desktop-client/`）
 
@@ -231,7 +235,7 @@ dsh --profile tui
 
 旧的服务器浏览器串流已经下线。`mode=browser` 的书签会显示退役提示，旧 `/agent-browser/`
 地址返回 410。请回到工作台选用个人网页终端，或复制一次性链接到专用隔离客户端打开 Web 工作台。
-独立 DSH Bots 和 Orca 使用后者。旧浏览器 API 已移除。
+独立 DSH Bots、Orca 与 Kettu 使用后者。旧浏览器 API 已移除。
 
 升级前安排维护窗口，用旧版本正常停止服务并核对受管浏览器容器退出。旧版本停机负责
 正常回收当前本机容器，异常退出或回收失败时请由管理员单独确认遗留资源的归属和处理。
@@ -273,7 +277,9 @@ Web 工作台右侧的下载按钮通过 `GET /api/v1/agent-workspace/client/dow
   图片输入从输入模态（`modalities.input` 或 `text->image` 的箭头左侧）自动判断，拿不到时保留原设置。
   表单清空 Base URL 时显式回落到公共模型连接（原公共模型配置）的 Base URL，拉取结果会回显实际地址与来源；
   请求省略 Base URL 时则沿用已保存的运行配置。
-  同一配置页还可设置启动命令模板（默认 `dsh web {patch} --host 127.0.0.1 --port {port} --no-open`）和空闲
+  同一配置页还可设置启动命令模板（默认 `dsh web {patch} --host 127.0.0.1 --port {port} --no-open`；
+  Pi / Orca / Kettu 另有独立 `pi_web_command` / `orca_command` / `kettu_command`，Kettu 还可开关
+  `kettu_enabled` 并通过 `GET /api/v1/agent-workspace/kettu/version` 检查安装状态）和空闲
   回收阈值（分钟，默认 720 = 12 小时；升级不会覆盖已显式保存的值）。`base_url`
   留空时回落为系统「公共模型连接」（原公共模型配置）的 Base URL；`--no-open` 关闭 DSH 的浏览器
   自启（工作台经站内反向代理访问）。空闲回收严格按最后一次实际访问/操作时间
@@ -534,6 +540,191 @@ DSH Web、通用插件和 `@kadaliao/dsh-bots@0.26.1`。从未使用过旧 DSH B
   共享工作台成员复用同一静态链接；多浏览器同时真实 E2EE 配对未端到端验证，如遇
   配对异常可停止并重新进入工作台获取新链接。
 
+### Kettu
+
+「Kettu」入口与 DSH、Pi、DSH Bots、Orca 并列，接入**官方原版 Kettu v0.2.4**
+daemon（`kettu-daemon-linux-<arch>.tar.gz` 单包，内置 Node、`web/` 与 `viewers/`），
+**不修改上游任何 JS/HTML**。Kettu 使用根路径 `/`、`/pair`、`/assets/*`、`/channel`、
+`/frame/*` 与同源 IndexedDB/Service Worker，因此仅通过专用隔离客户端访问：Electron
+为个人与小组分配两个独立持久分区（`persist:agent-bridge-kettu-personal` /
+`persist:agent-bridge-kettu-shared`），以顶层 `WebContentsView` 直接加载
+`/agent-workspace-kettu/` 或 `/agent-workspace-kettu-shared/`（不套 iframe，原生兼容
+`X-Frame-Options: DENY`），并在每个 HTTP/WebSocket 请求自动注入
+`X-AgentBridge-Workspace-Route: kettu:personal|shared`。普通浏览器访问仍被
+`AgentBridgeClient/` UA 守门拒绝（HTTP 403 / WS 1008）。隔离客户端会识别 bootstrap
+303 落地、顶栏 `+`、`window.open` 与恢复 `tabs.json` 中的 Kettu live URL，统一迁移到
+对应持久分区并先调用工作台授权接口绑定范围与 Profile，再加载前缀引导入口；刷新时
+401 禁止重载并提示重新登录，409 重跑完整授权 + SSO 同步 + 引导入口流程。
+
+**离线部署（锁定版本与校验值）**：
+
+| 文件 | 版本 | SHA-256 |
+| --- | --- | --- |
+| `kettu-daemon-linux-x64.tar.gz` | v0.2.4 | `58e64ac7b3e5f2fa973596a7d14176d9a83f7bbee25d43beb4d3d7e792566bdd` |
+| `kettu-daemon-linux-arm64.tar.gz` | v0.2.4 | `45b7f49422572d5b142824bcd7f7bec14ba2308c8202405112826c92164e3b3e` |
+
+```bash
+# 1. 在可联网环境下载官方 v0.2.4 发行包并拷贝到离线服务器
+sha256sum -c <<'EOF'
+58e64ac7b3e5f2fa973596a7d14176d9a83f7bbee25d43beb4d3d7e792566bdd  kettu-daemon-linux-x64.tar.gz
+EOF
+# 2. 解压到系统目录（示例）并暴露 kettu 可执行文件
+sudo mkdir -p /opt/kettu/v0.2.4
+sudo tar -xzf kettu-daemon-linux-x64.tar.gz -C /opt/kettu/v0.2.4
+sudo ln -sf /opt/kettu/v0.2.4/kettu /usr/local/bin/kettu
+# 离线包已内置 Node 与 web/viewers，无需额外安装 Node 或 kettu-web.tar.gz
+```
+
+不需要修改上游代码、不需要泛域名、也不需要多开服务端口；单 IP 单端口零 DNS 的
+四层网络锁保持不变。隔离客户端分区对 `kettu` 的二进制路径来自系统 `PATH` 或管理端
+配置的 `kettu_command`。
+
+**管理端配置**：在「系统设置 › Agent 工作台 › 运行与模型」可配置：
+
+- `kettu_enabled`：启用/停用 Kettu 工作台（默认启用）；未启用或未检测到可执行文件
+  时入口仍显示，启动时返回明确中文提示，不影响 Orca/DSH/Pi；关闭后代理访问（HTTP/WS）、
+  配对、刷新与启动入口统一拒绝，且版本检查不执行外部探测命令；
+- `kettu_command`：启动命令模板，默认 `kettu run`，也可填绝对路径
+  `/opt/kettu/v0.2.4/kettu run`；支持可选 `{port}` 占位符。端口实际经
+  `KETTU_DAEMON_DATA`、`KETTU_DIRECT_LISTEN=127.0.0.1`、`KETTU_DIRECT_PORT=<port>`
+  环境变量注入；
+- 版本检查：`GET /api/v1/agent-workspace/kettu/version`（管理端专用）返回命令、
+  解析到的可执行文件、版本输出、`archive_verified=false`（未校验发行包）、预期版本 `0.2.4` 与预期 SHA-256，并区分
+  `installed`（可执行文件及父目录归属可信、非组/全局可写，可信符号链接目标同样校验）、
+  `probe_ok`（降权执行 `--version` 退出码为 0）、`version_matched`（精确匹配 `0.2.4`）
+  与 `available`（启用且以上全部通过）；任意无法匹配版本的程序不会标记为可用；
+  设置页提供「检查已保存的 Kettu 命令」按钮，保存命令或开关后自动重新检查。
+
+**数据目录与隔离**：
+
+- `KETTU_DAEMON_DATA` 指向独立 0700 目录
+  `<linux home>/.config/agent-bridge/kettu/<scope>/u-<owner>/`（`personal`/`shared` 分目录，
+  个人按业务用户、共享按 Linux 用户，杜绝业务用户 ID 与 Linux 用户名相同时共用目录）。
+  受管目录从可信 `identity.home` 起以目录 fd + `O_NOFOLLOW` 逐段创建/打开，只对新建目录
+  chown/chmod，已存在目录只校验归属并拒绝软链；设置、托管状态与 `remote/identity.json`
+  读取同样逐段拒绝软链。Kettu 的 `control.sock` 路径 UTF-8 字节数硬上限为 103；默认路径
+  超限时自动改用同 scope 下稳定的短哈希子目录 `h-<12位 sha256>`（哈希输入含 scope），
+  仍超限则明确报 `ValidationError`，不会静默截断；
+- 进程标记 `AGENT_BRIDGE_KETTU_RUNTIME` 独立于其他 Agent，端口池 `49050-49099`
+  （50 个），状态目录 `run/kettu-runtimes`；停止/回收覆盖后代与带标记孤儿；
+- 隔离客户端的两个 Kettu 分区同样执行完整 `configureSessionNetworkLock`（四层网络锁与
+  UA）、权限/下载处理与 WebRTC 守卫；按分区记录绑定的业务 `user_id`（来自
+  `/api/v1/agent-workspace/kettu/identity`），换号时清空 `indexdb/localstorage/serviceworkers/cachestorage`、
+  调用 `clearCache()` 并清理旧 Cookie，同步前只复制默认分区的 `agent_bridge_sso`（绝不
+  复制管理员 Cookie），绑定记录持久化成功后才加载内页；检测到默认分区用户切换会立即
+  关闭两分区已打开的 Kettu 标签。默认工作台分区绝不发送路由头，并会剥离同名头。
+
+**启动前离线设置**：Kettu `remote.direct.web` 默认关闭且无环境变量，启动前 runtime 会
+以安全文件工具（拒绝软链、0600、归属目标 Linux 用户）合并写入
+`<KETTU_DAEMON_DATA>/settings.json`，保留用户已有键：
+
+```json
+{
+  "version": 1,
+  "initialSetup": { "done": true },
+  "onboarding": { "done": true, "step": "agents" },
+  "cloud": { "enabled": false, "marketplaceCatalog": false },
+  "updates": { "automatic": "off", "autoUpdateSafeExtensions": false, "checkAgents": false },
+  "remote": {
+    "enabled": true,
+    "direct": { "enabled": true, "web": true },
+    "relay": false,
+    "officialRelay": false,
+    "communityRelay": false,
+    "ownRelayEnabled": false,
+    "ownRelays": [],
+    "discoverable": false,
+    "webRemoteAdmin": false
+  }
+}
+```
+
+被托管键的原值记录在 `<KETTU_DAEMON_DATA>/.agent-bridge/kettu-managed-state.json`
+（0600）。停止、回收、启动失败或切换 Profile 时只恢复仍等于托管值的键，保留用户
+运行期间的显式修改；下次启动重新注入托管离线设置（与 Orca 默认设置同一语义）。
+已有 `settings.json` 损坏或不可读时拒绝启动且绝不覆盖；恢复读写失败或 marker 损坏
+时保留完整 marker 等待重试。托管离线设置包含 `remote.ownRelays=[]`，阻止既有自建
+relay 保持外连，停止时恢复原值。启动失败或重启仅在确认旧进程及标记后代退出后才恢复
+或重写托管注入，未确认退出时保留状态与注入等待回收重试。
+
+**会话、目录与升级**
+
+- 严格 Web SSO 要求客户端票据具有显式 `ab_handoff_web_sso=true`。新版另带
+  `ab_client_handoff` 和唯一 `jti`。旧票据只有配置的用户 ID、用户名、`iat`、`exp`
+  四个字段，时长正好 12 小时，无法区分来源，Kettu 拒绝此格式。外部 SSO 若恰好同形，
+  请增加 `iss` 等独立声明。Orca 刷新沿用普通工作台身份策略。
+- 登出后本进程记录该 JWT 的摘要至过期，并撤销该用户未兑换的直达票据。Kettu WS
+  每 20 秒复核会话、小组、有效 Profile、PID 与启动时间，同端口重启也会断开旧连接。
+  Kettu 共享实例须匹配小组和 Linux 映射。Orca、DSH、Pi 沿用各自的 Linux 用户共享策略。
+- 默认分区 SSO Cookie 发生变化时立即阻断两分区请求、关闭旧标签并发起清除 Cookie，
+  然后核验身份。即使同账号续签也关闭旧页，复核成功后可保留原有配对。身份变化、
+  退出或核验失败会清空两个分区的存储与缓存。
+- 升级前先停止旧实例。普通目录统一使用 `u-` 前缀，哈希目录保留 `h-` 前缀。
+  不自动迁移旧用户目录，切换到新目录后可能需要重新配对。能力配置与合并 CA 包经
+  目录 fd 写入，拒绝软链。清理失败保留托管记录和实例状态，成功后才允许重启。
+- 所有显式前缀请求都须带匹配范围的路由头。对同源 `/frame/<43位base64url令牌>/`
+  下无 Cookie 且 Origin 为 null 或缺失的请求（含静态资源），主进程只补发当前分区的 SSO。
+  脚本无法读取凭证。代理仍校验身份，回源前剥离 Cookie，保留 `Origin: null`，
+  仅替换 CSP 完整 frame 源中的主机和端口，保留令牌路径。
+
+**配对与代理安全**：
+
+- 根导航显式前缀入口 `GET /agent-workspace-kettu[-shared]/` 返回禁缓存、禁 Referer 的
+  引导页。服务端读取真实 Kettu v0.2.4 `remote/identity.json`
+  （`{"version":1,"privateKey":"<base64 32B X25519 私钥>","encrypted":false,"plainText":true}`），
+  严格校验字段后派生 32 字节 X25519 公钥的规范 Base64 下发（绝不下发私钥；加密/格式
+  不符/解析失败视为需重新配对）。页面只读检查 IndexedDB `kettu` →
+  `device['this'].host.hostKey`，把 32 字节 `Uint8Array` 转为规范 Base64 与公钥精确
+  比较：匹配则 `location.replace('/')` 直接复连；否则同源 `POST <prefix>/_ab/pair`
+  获取一次性 payload 后跳转 `/pair#<payload>` 完成原生配对。经
+  `X-AgentBridge-Workspace-Route` 访问的原生根路径 `GET /` 直接透传上游 Kettu 页面，
+  不重复返回引导页（避免复连后循环重定向）；
+- `POST /agent-workspace-kettu[-shared]/_ab/pair` 仅接受 POST、严格同源（scheme+host+port，
+  缺 Origin 拒绝）且路由头与路径范围一致，这些校验以及启用开关、严格 Web SSO 都在
+  `_resolve_target()` 之前完成，非法请求不触发 runtime 冷启动。Kettu 代理/配对/刷新
+  和直达票据签发只接受有效 Web SSO Cookie。旧工作台的 CLI 或管理员票据兑换后不能转用于 Kettu。拒绝 `X-Agent-Bridge-User` CLI 头与维护管理员 Cookie 旁路。
+  配对按 `(scope, runtime_key)` 加锁并在同一 Runtime 锁内重新核验身份、组归属、
+  active Profile、实例代次与目录，随后以独立 session 管道拉起 `kettu pair --link --yes`
+  （驻留进程；Popen 后立即以唯一代次登记，超时、失败或停止时按独立
+  `AGENT_BRIDGE_KETTU_PAIR` 标记回收子树，有界 `wait()` 确认退出后才移除登记。
+  未确认退出时保留登记并重试，`stop_all()` 收尾全部配对进程）。有界逐行读取完整行并严格校验 payload 为规范 base64url，解码后为 65 字节 v1 direct 头和 0 至 16 条完整地址记录；共享实例
+  同一时刻只允许发起用户读取 payload，另一用户请求返回 409。返回 `Cache-Control: no-store`
+  JSON `{"payload":"<base64url>"}`；`#payload` 绝不进入查询串、访问日志、状态文件、
+  原始进程输出或错误摘要（失败仅安全分类与退出码），日志与桌面端脱敏
+  `kettu.sh/pair#` 与 `/pair#`；
+- 路由由 `X-AgentBridge-Workspace-Route: kettu:personal|shared` 确定性分流，仅在
+  `AgentBridgeClient/` UA 且非保留路径时生效；**不授予权限**，每次仍重新校验身份、
+  归属、active Profile 与同源 Origin（scheme+host+port 完整匹配；根路径 `/channel`
+  缺失/无效 Kettu 路由头 HTTP 403 / WS 1008 拒绝，绝不回落 DSH 逃逸路由）；转发上游
+  前剥离路由头与全部平台 Cookie（`filter_request_cookies -> None`），WS 不重复手工
+  发送 Host；Kettu 长连接 WS 按消息节流刷新活动时间并周期复核授权/归属/Profile/
+  切换状态，失效即主动关闭；
+- 代理对 Kettu `/frame/` 请求保留浏览器 `Origin: null` 原样透传（上游据此返回
+  `Access-Control-Allow-Origin: null`），其余请求才把 Origin 改写为回环上游；对响应
+  `Content-Security-Policy` 在校验请求 Host 为严格 authority 后，仅按完整 CSP source
+  边界改写 `/frame/` 和 `/frame/<43位令牌>/` 前的回环主机与端口（不误改
+  `/frame/evil` 等更长路径），并保留原版 `X-Frame-Options: DENY` 与其他安全头。
+
+**能力平面与 Agent 注入**：选择 Profile 时，runtime 把 MetaMCP 端点与 capability 注入
+Kettu 派生 Agent 的隔离配置（Pi `mcp.json`、OpenCode `opencode.json`、DSH
+`cordis.patch.yml`），并通过进程环境 `AGENT_BRIDGE_KETTU_CAPABILITY` 传递 capability；
+Pi/OpenCode 配置只写 `${...}`/`{env:...}` 占位符，token 不写入普通设置或 Pi/OpenCode
+配置（DSH 协议限制写 0600 patch）。停止、回收或清空 Profile 时移除托管条目并保留
+镜像空壳；托管源路径逐段拒绝软链/越界/归属不符。子进程继承 `HOME`、合并 CA 包
+（`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`）与代理环境。
+
+**Web 端与桌面版差异**：通过隔离客户端访问的 Kettu Web 端支持多 Agent 对话、工具审批
+与提问、内置终端、工作区文件读写、Diff/Git 视图、Bots、Routines、Workflows、MCP 服务、
+内网自定义模型 Provider、主题切换、`/frame/` 产物沙箱渲染与附件上传下载。桌面版专属而
+Web 端受限/不支持：内置浏览器与导入登录态、Computer Use/截图选区、Tier-3 原生插件、
+宿主本地编辑器/系统文件对话框、产物缩略图，以及 Kettu 账号/灵动岛/托盘（离线内网无需）。
+
+**未覆盖验证**：真实 Electron 隔离客户端的双分区并行、路由头、CDP WebRTC 守卫与
+Kettu `media-worker` Service Worker / `/frame/` 预览同跑、真实内网模型 + Profile MCP
+工具调用闭环、同 Linux UID 多业务用户与同客户端换号清存储的端到端联调尚未在
+本仓库自动化测试中执行；已覆盖 Python 适配/代理单测、配对与脱敏测试及 desktop-client
+单元测试。
+
 ### DSH Workspace 与能力平面
 
 「DSH 工作台」页面先选择**工作空间范围**——个人（默认）或小组，再选择能力
@@ -616,7 +807,7 @@ export AGENT_BRIDGE_EVAL_AGENT_WORKER_IMAGE=agent-bridge-agent-worker:latest
 
 ## Profile 接入与 Claude 后端升级
 
-在 Agent 工作台中选择能力平面并启动 DSH、DSH Bots、Pi 或 Orca。Understand Anything 技能安装至项目 `.agents/skills/`（旧 `.claude/skills/` 仅作为已有资源读取兼容），可用性 API 使用通用的 `agent_available` 字段。后台 Agent 和 Understand Anything 使用系统默认后端，工作流使用节点配置的后端。全新安装的默认后端为 DSH；运行前需完成组级模型接入和 Linux 身份配置，缺少配置时会明确报错。
+在 Agent 工作台中选择能力平面并启动 DSH、DSH Bots、Pi、Orca 或 Kettu。Understand Anything 技能安装至项目 `.agents/skills/`（旧 `.claude/skills/` 仅作为已有资源读取兼容），可用性 API 使用通用的 `agent_available` 字段。后台 Agent 和 Understand Anything 使用系统默认后端，工作流使用节点配置的后端。全新安装的默认后端为 DSH；运行前需完成组级模型接入和 Linux 身份配置，缺少配置时会明确报错。
 
 Claude / Claude Code 执行后端和 SDK 已移除。升级读取旧 `server.toml` 时会隔离 `agents.claude`（包括以其他 slug 指定 `type = "claude"` 的旧条目），并在配置 API 与管理页提供迁移提示；原文件不会自动改写。旧的 `default = "claude"` 保留为停用状态，默认执行明确拒绝，不会自动换用其他后端。管理员必须在 Coding Agent 运行配置中明确选择 DSH、Pi、Codex 或 OpenCode 并保存。新配置和新执行请求中的 `claude` 都会被拒绝。
 

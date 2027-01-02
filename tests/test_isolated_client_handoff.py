@@ -462,3 +462,40 @@ def test_retired_browser_routes_and_existing_data_survive_upgrade(wm_paths) -> N
     assert redact_ticket_query("/agent-client/bootstrap?ticket=private&next=1") == (
         "/agent-client/bootstrap?ticket=***&next=1"
     )
+
+
+def test_kettu_handoff_keeps_web_sso_provenance_and_profile(handoff_app):
+    from agent_bridge.core.timeutil import utc_now
+
+    app, _ = handoff_app
+    endpoint = "/api/v1/agent-workspace/client/handoff"
+    identity = "/api/v1/agent-workspace/kettu/identity"
+    headers = {"User-Agent": CLIENT_UA}
+    cli = {"X-Agent-Bridge-User": "user1"}
+    selection = {"agent": "kettu", "scope": "shared", "profile_key": "safe"}
+    with TestClient(app) as client:
+        assert client.post(endpoint, headers=cli, json=selection).status_code == 401
+        for path in ("authorize", "workspace/authorize", "runtime/ensure"):
+            response = client.post(
+                f"/api/v1/agent-workspace/{path}?agent=kettu",
+                headers={**cli, **headers}, json={"scope": "personal"},
+            )
+            assert response.status_code == 401
+        legacy = client.post(endpoint, headers=cli, json={"agent": "dsh"})
+        exchanged = client.get(legacy.json()["handoff_path"], headers=headers, follow_redirects=False)
+        assert exchanged.status_code == 303
+        assert client.get(identity, headers=headers).status_code == 401
+        assert client.post(endpoint, json=selection).status_code == 401
+        client.cookies.clear()
+        token = jwt.encode(
+            {"user_id": "user1", "exp": int(utc_now().timestamp()) + 300},
+            "test-sso-secret-0123456789abcdef-0123456789", algorithm="HS256",
+        )
+        issued = client.post(endpoint, json=selection, headers={"Cookie": f"agent_bridge_sso={token}"})
+        assert issued.status_code == 200
+        exchanged = client.get(issued.json()["handoff_path"], headers=headers, follow_redirects=False)
+        assert exchanged.status_code == 303
+        assert parse_qs(urlsplit(exchanged.headers["location"]).query) == {
+            "agent": ["kettu"], "scope": ["shared"], "profile": ["safe"], "mode": ["web"],
+        }
+        assert client.get(identity, headers=headers).json()["user_id"] == "user1"

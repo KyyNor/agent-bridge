@@ -302,9 +302,13 @@ async def _proxy_stream_response(
     headers = _forward_headers(scope.get("headers", []), target_parts.netloc)
     if request_header_overrides:
         for name, value in request_header_overrides.items():
-            if value is None:
-                headers.pop(name, None)
-            else:
+            # 请求头名称大小写不敏感：先移除同名项（含混合大小写来源），
+            # 值为 None 时即完成剥离，否则写入覆盖值。
+            wanted = name.lower()
+            for existing in list(headers):
+                if existing.lower() == wanted:
+                    headers.pop(existing, None)
+            if value is not None:
                 headers[name] = value
     method = str(scope.get("method", "GET"))
     # ``read=None`` keeps idle SSE connections alive; connect/write/pool stay
@@ -398,7 +402,7 @@ def _forward_headers(raw_headers: Any, host: str) -> dict[str, str]:
     headers: dict[str, str] = {"host": host, "accept-encoding": "identity"}
     for name, value in raw_headers:
         lower = bytes(name).lower()
-        if lower in HOP_BY_HOP_HEADERS or lower in {b"host", b"accept-encoding"}:
+        if lower in HOP_BY_HOP_HEADERS or lower in {b"host", b"accept-encoding", b"x-agentbridge-workspace-route"}:
             continue
         headers[bytes(name).decode("latin-1")] = bytes(value).decode("latin-1")
     return headers

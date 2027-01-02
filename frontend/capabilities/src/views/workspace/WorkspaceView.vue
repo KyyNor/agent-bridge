@@ -432,6 +432,7 @@ async function stopRuntime() {
             </div>
             <p v-if="mode === 'terminal' && terminalSupported" class="mt-2 text-xs text-muted-foreground">终端仅支持个人范围。每个 Agent 一个会话，同时只允许一个页面输入。</p>
             <p v-else-if="mode === 'web' && webClientGuide" class="mt-2 text-xs text-muted-foreground">{{ webClientGuide }}</p>
+            <p v-else-if="mode === 'web' && agent === 'kettu'" class="mt-2 text-xs text-muted-foreground">Kettu 仅提供 Web 工作台并通过专用隔离客户端访问；普通浏览器会复制一次性直达链接。</p>
             <p v-else-if="mode === 'web' && !webUnavailableReason" class="mt-2 text-xs text-muted-foreground">原生 Web 工作台在专用隔离客户端中打开；右侧下载按钮可下载 智能中枢 Agent 客户端（Windows 绿色版）。</p>
           </fieldset>
         </div>

@@ -55,7 +55,7 @@ def test_agents_catalog_lists_all(client) -> None:
     )
     assert response.status_code == 200
     agents = {item["agent"]: item for item in response.json()["agents"]}
-    assert set(agents) == {"dsh", "pi", "dshbot", "orca"}
+    assert set(agents) == {"dsh", "pi", "dshbot", "orca", "kettu"}
     assert agents["pi"]["workspace_url"] == "/agent-workspace-pi/"
     assert agents["pi"]["shared_workspace_url"] == "/agent-workspace-pi-shared/"
     assert agents["dsh"]["workspace_url"] == "/agent-workspace/"
@@ -67,6 +67,10 @@ def test_agents_catalog_lists_all(client) -> None:
     assert agents["orca"]["shared_workspace_url"] == "/agent-workspace-orca-shared/"
     assert agents["orca"]["supports_shared"] is True
     assert agents["orca"]["supports_terminal"] is False
+    assert agents["kettu"]["workspace_url"] == "/agent-workspace-kettu/"
+    assert agents["kettu"]["shared_workspace_url"] == "/agent-workspace-kettu-shared/"
+    assert agents["kettu"]["supports_shared"] is True
+    assert agents["kettu"]["supports_terminal"] is False
     assert all("supports_profile" not in item for item in agents.values())
     assert agents["dsh"]["supports_terminal"] is True
     assert agents["pi"]["supports_terminal"] is True

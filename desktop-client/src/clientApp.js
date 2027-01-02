@@ -9,6 +9,7 @@ const { restartClient } = require('./restart');
  * WebContents 层执行；顶栏壳层使用独立本地 Session，不允许任何网络访问。
  */
 
+const fs = require('node:fs');
 const path = require('node:path');
 
 const {
@@ -24,6 +25,11 @@ const {
 const { createClipboardWatcher } = require('./clipboardWatch');
 const { createTabManager } = require('./tabManager');
 const { createCompletionNotifications, createCompletionRequest } = require('./completionNotifications');
+const {
+  KETTU_PARTITIONS,
+  kettuRouteHeaderFor,
+} = require('./kettuPartitions');
+const { createKettuAccess } = require('./kettuAccess');
 
 const ASSETS_DIR = path.join(__dirname, 'assets');
 const APP_ICON_PATHS = {
@@ -159,6 +165,10 @@ async function startClient(electron, loaded, options = {}) {
   let shellWindow = null;
   let shellSession = null;
   let workspaceSession = null;
+  let kettuSessions = {};
+  const kettuBindings = {};
+  let kettuBindingsLoaded = false;
+  let kettuAccess;
   let userAgent = '';
   let tabManager = null;
   let completionNotifications = null;
@@ -230,6 +240,55 @@ async function startClient(electron, loaded, options = {}) {
     return 'unavailable';
   }
 
+  function kettuBindingsPath() {
+    return path.join(app.getPath('userData'), 'kettu-partition-bindings.json');
+  }
+
+  function loadKettuBindings() {
+    if (kettuBindingsLoaded) return;
+    kettuBindingsLoaded = true;
+    try {
+      const raw = fs.readFileSync(kettuBindingsPath(), 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const scope of ['personal', 'shared']) {
+          if (typeof parsed[scope] === 'string') kettuBindings[scope] = parsed[scope];
+        }
+      }
+    } catch {
+      /* 首次运行或文件损坏时从空绑定开始，首次打开会清理旧分区存储 */
+    }
+  }
+
+  function persistKettuBindings() {
+    try {
+      fs.mkdirSync(app.getPath('userData'), { recursive: true });
+      fs.writeFileSync(kettuBindingsPath(), JSON.stringify({ ...kettuBindings }), 'utf8');
+      return true;
+    } catch {
+      /* 绑定记录写入失败返回 false，由同步流程阻止加载内页 */
+      return false;
+    }
+  }
+
+  async function checkKettuRefreshAccess(scope) {
+    try {
+      const headers = userAgent ? { 'User-Agent': userAgent } : {};
+      const response = await workspaceSession.fetch(
+        `${config.origin}/api/v1/agent-workspace/kettu/refresh-access?scope=${scope}`,
+        { method: 'POST', credentials: 'include', cache: 'no-store', redirect: 'error',
+          headers, signal: AbortSignal.timeout(5000) },
+      );
+      if (response.status === 204) return 'allowed';
+      if (response.status === 409) return 'reenter';
+      if (response.status === 401) return 'login_expired';
+      if (response.status === 403 || response.status === 400) return 'denied';
+    } catch {
+      // 无法确认权限时不重载 Kettu 内页。
+    }
+    return 'unavailable';
+  }
+
   async function checkOrcaRefreshAccess(scope) {
     try {
       const response = await workspaceSession.fetch(
@@ -247,7 +306,7 @@ async function startClient(electron, loaded, options = {}) {
   }
 
   async function openAgentTab(agent) {
-    const allowed = ['dsh', 'pi', 'dshbot', 'orca'];
+    const allowed = ['dsh', 'pi', 'dshbot', 'orca', 'kettu'];
     const slug = String(agent || '').toLowerCase();
     if (!allowed.includes(slug)) return { ok: false, error: '不支持的 Coding Agent' };
     if (!config || !tabManager) return { ok: false, error: '配置无效，无法打开工作台' };
@@ -278,7 +337,7 @@ async function startClient(electron, loaded, options = {}) {
     closeAgentsMenu();
     const rect = shellWindow.getContentBounds();
     const width = 220;
-    const height = 168;
+    const height = 204;
     const offsetX = Math.max(0, Number(anchor && anchor.x) || 0);
     const offsetY = Math.max(0, Number(anchor && anchor.y) || TOP_BAR_HEIGHT);
     const menuWindow = new BrowserWindow({
@@ -608,12 +667,20 @@ async function startClient(electron, loaded, options = {}) {
     onShortcut: handleShortcut,
     checkSession,
     checkOrcaRefreshAccess,
+    checkKettuRefreshAccess,
+    prepareKettuTab: (route, context) => kettuAccess.prepare(route, context),
     onRefreshDenied: status => sendNotice(
-      status === 'denied' ? '当前 Orca 工作台已不可访问，请从工作台入口重新进入。'
-        : '暂时无法确认 Orca 工作台访问权限，请稍后重试。',
+      status === 'login_expired' ? LOGIN_EXPIRED_MESSAGE
+        : status === 'denied' ? '当前工作台已不可访问，请从工作台入口重新进入。'
+          : '暂时无法确认工作台访问权限，请稍后重试。',
       { kind: 'error', duration: 6000 },
     ),
   });
+
+  kettuSessions = {
+    personal: session.fromPartition(KETTU_PARTITIONS.personal),
+    shared: session.fromPartition(KETTU_PARTITIONS.shared),
+  };
 
   if (config) {
     await configureSessionNetworkLock({
@@ -628,6 +695,19 @@ async function startClient(electron, loaded, options = {}) {
       userAgent,
       onBlock: addBlock,
     });
+    for (const scope of ['personal', 'shared']) {
+      // 每个 Kettu 分区复用完整四层网络锁，并只在发往目标源的请求上注入
+      // 确定性路由头；默认分区不传 requestHeaders，且统一剥离同名头。
+      await configureSessionNetworkLock({
+        session: kettuSessions[scope],
+        config,
+        userAgent,
+        onBlock: addBlock,
+        requestHeaders: kettuRouteHeaderFor(scope),
+      });
+      installPermissionHandlers(kettuSessions[scope], true);
+      installDownloadHandler(kettuSessions[scope]);
+    }
     installPermissionHandlers(workspaceSession, true);
     installPermissionHandlers(session.defaultSession, true);
     installDownloadHandler(workspaceSession);
@@ -648,6 +728,11 @@ async function startClient(electron, loaded, options = {}) {
       },
       onNotice: (message, noticeOptions) => sendNotice(message, noticeOptions),
     });
+    loadKettuBindings();
+    kettuAccess = createKettuAccess({
+      config, workspaceSession, kettuSessions, tabManager, userAgent,
+      bindings: kettuBindings, persist: persistKettuBindings,
+    });
   } else {
     await configureDenyAllNetworkLock({
       session: workspaceSession,
@@ -659,6 +744,15 @@ async function startClient(electron, loaded, options = {}) {
       userAgent,
       onBlock: addBlock,
     });
+    for (const scope of ['personal', 'shared']) {
+      await configureDenyAllNetworkLock({
+        session: kettuSessions[scope],
+        userAgent,
+        onBlock: addBlock,
+      });
+      installPermissionHandlers(kettuSessions[scope], false);
+      installDownloadHandler(kettuSessions[scope]);
+    }
     installPermissionHandlers(workspaceSession, false);
     installPermissionHandlers(session.defaultSession, false);
     installDownloadHandler(workspaceSession);
@@ -713,6 +807,7 @@ async function startClient(electron, loaded, options = {}) {
     shellWindow,
     workspaceSession,
     shellSession,
+    kettuSessions,
     tabs: tabManager.tabs,
     getActiveTab: tabManager.getActiveTab,
     createTab: tabManager.createTab,
@@ -736,6 +831,7 @@ async function startClient(electron, loaded, options = {}) {
       if (stateTimer) clearTimeout(stateTimer);
       if (clipboardTimer) clearInterval(clipboardTimer);
       clipboardTimer = null;
+      kettuAccess?.dispose();
       closeAgentsMenu();
       tabManager.shutdown();
       if (shellWindow && !shellWindow.isDestroyed()) shellWindow.destroy();

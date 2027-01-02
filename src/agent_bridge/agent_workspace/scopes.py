@@ -32,11 +32,13 @@ WORKSPACE_AGENT_DSH = "dsh"
 WORKSPACE_AGENT_PI = "pi"
 WORKSPACE_AGENT_DSHBOT = "dshbot"
 WORKSPACE_AGENT_ORCA = "orca"
+WORKSPACE_AGENT_KETTU = "kettu"
 WORKSPACE_AGENTS = (
     WORKSPACE_AGENT_DSH,
     WORKSPACE_AGENT_PI,
     WORKSPACE_AGENT_DSHBOT,
     WORKSPACE_AGENT_ORCA,
+    WORKSPACE_AGENT_KETTU,
 )
 DEFAULT_WORKSPACE_AGENT = WORKSPACE_AGENT_DSH
 
@@ -45,5 +47,5 @@ def normalize_workspace_agent(value: object) -> str:
     """校验并归一化工作台 Agent 标识；非法值明确报错。"""
     agent = str(value or "").strip() or DEFAULT_WORKSPACE_AGENT
     if agent not in WORKSPACE_AGENTS:
-        raise ValidationError(f"工作台 Agent 不合法：{value!r}（只支持 dsh/pi/dshbot/orca）")
+        raise ValidationError(f"工作台 Agent 不合法：{value!r}（只支持 dsh/pi/dshbot/orca/kettu）")
     return agent

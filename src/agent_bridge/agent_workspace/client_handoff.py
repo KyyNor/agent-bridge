@@ -25,7 +25,7 @@ CLIENT_HANDOFF_TTL_SECONDS = 300.0
 CLIENT_HANDOFF_SESSION_TTL_MINUTES = 720
 CLIENT_HANDOFF_MAX_ENTRIES = 1024
 
-_AGENT_RE = re.compile(r"^(?:dsh|pi|dshbot|orca)$")
+_AGENT_RE = re.compile(r"^(?:dsh|pi|dshbot|orca|kettu)$")
 _SCOPE_RE = re.compile(r"^(?:personal|shared)$")
 
 
@@ -90,6 +90,7 @@ class ClientHandoffTicketRegistry:
         user_id: str,
         user_name: str,
         next_path: str,
+        web_sso: bool = False,
     ) -> str:
         normalized_path = validate_client_handoff_next_path(next_path)
         now = time.monotonic()
@@ -99,6 +100,7 @@ class ClientHandoffTicketRegistry:
             "user_id": user_id,
             "user_name": user_name or user_id,
             "next_path": normalized_path,
+            "web_sso": web_sso,
             "expires_at": now + self._ttl_seconds,
         }
         with self._lock:

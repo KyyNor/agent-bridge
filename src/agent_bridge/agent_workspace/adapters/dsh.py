@@ -123,7 +123,9 @@ class DshWorkspaceAdapter:
     def supports_scope(self, scope: str) -> bool:
         return True
 
-    def config_dir(self, identity: LinuxIdentity, runtime_owner: str) -> Path:
+    def config_dir(
+        self, identity: LinuxIdentity, runtime_owner: str, *, scope: str = "personal"
+    ) -> Path:
         """``<linux home>/.config/dsh/<business-user>/``（共享时 owner 即 Linux 用户）。"""
         if self._workspace_merge is not None:
             migrated = self._workspace_merge.profile_override(identity, runtime_owner)

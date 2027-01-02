@@ -127,7 +127,9 @@ class PiWorkspaceAdapter:
         # 同一信任模型（内网可信 VM、同组可见）。
         return True
 
-    def config_dir(self, identity: LinuxIdentity, runtime_owner: str) -> Path:
+    def config_dir(
+        self, identity: LinuxIdentity, runtime_owner: str, *, scope: str = "personal"
+    ) -> Path:
         """``<linux home>/.config/agent-bridge/pi/<runtime-owner>/``。
 
         刻意**不**放在 pi 自己的默认 agent 目录（``~/.pi/agent``）下面：该目录

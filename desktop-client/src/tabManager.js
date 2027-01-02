@@ -9,6 +9,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { orcaRefreshTarget, refreshPairedOrca } = require('./orcaRefresh');
+const { kettuPrefixFor, resolveKettuRoute } = require('./kettuPartitions');
 
 const {
   isUrlAllowed,
@@ -230,6 +231,7 @@ function installNavigationGuards(options) {
     config,
     onBlock = () => {},
     onSameOriginOpen = () => {},
+    onKettuLiveNavigation = null,
     isGuardActive = null,
     onGuardFailure = null,
   } = options;
@@ -265,6 +267,22 @@ function installNavigationGuards(options) {
           }
         }
         return false;
+      }
+    }
+    if (typeof onKettuLiveNavigation === 'function' && isUrlAllowed(url, config) && url !== 'about:blank') {
+      const mainFrame =
+        details && typeof details.isMainFrame === 'boolean' ? details.isMainFrame : fallbackIsMainFrame;
+      if (mainFrame) {
+        let intercepted = false;
+        try {
+          intercepted = onKettuLiveNavigation(url, { layer, details }) === true;
+        } catch {
+          intercepted = false;
+        }
+        if (intercepted) {
+          if (details && typeof details.preventDefault === 'function') details.preventDefault();
+          return false;
+        }
       }
     }
     if (isUrlAllowed(url, config)) return true;
@@ -330,10 +348,12 @@ function createTabManager(options) {
     onBlock,
     onStateChange,
     onWorkspaceFrameNavigation = () => {},
-    onShortcut,
+    onShortcut = () => {},
     checkSession,
     checkOrcaRefreshAccess,
-    onRefreshDenied,
+    checkKettuRefreshAccess = async () => 'allowed',
+    prepareKettuTab = async () => ({}),
+    onRefreshDenied = () => {},
   } = options;
 
   const tabs = [];
@@ -436,7 +456,7 @@ function createTabManager(options) {
     if (!config || shuttingDown) return;
     try {
       const urls = tabs
-        .map((tab) => tabUrl(tab))
+        .map((tab) => (tab.kettuScope ? tab.logicalUrl : tabUrl(tab)))
         .filter(
           (url) =>
             url &&
@@ -604,6 +624,20 @@ function createTabManager(options) {
       config,
       onBlock,
       onSameOriginOpen: (url) => setImmediate(() => createTab(url, { activate: true })),
+      onKettuLiveNavigation: (url) => {
+        const route = resolveKettuRoute(url, config.origin);
+        if (!route) return false;
+        // Kettu 分区顶层标签加载前缀文档时允许正常导航；其余情况（bootstrap 303
+        // 落地、默认分区 window.open/跳转到 Kettu live URL 等）迁移到对应分区顶层。
+        if (!route.isWorkspaceLive && tab.kettuScope === route.scope) return false;
+        const activate = tab.id === activeTabId;
+        setImmediate(() => {
+          if (tab.destroyed || shuttingDown) return;
+          closeTab(tab.id);
+          createTab(url, { activate, handoff: tab.bootstrap });
+        });
+        return true;
+      },
       isGuardActive: () => isTabGuardActive(tab),
       onGuardFailure: () => handleGuardFailure(tab, 'guard-missing-navigation'),
     });
@@ -644,6 +678,9 @@ function createTabManager(options) {
       });
       return null;
     }
+    const kettuRoute = resolveKettuRoute(url, config.origin);
+    const tabPartition = kettuRoute ? kettuRoute.partition : workspacePartition;
+    const targetUrl = kettuRoute ? kettuRoute.documentUrl : url;
     const tab = {
       id: nextTabId++,
       view: null,
@@ -655,13 +692,21 @@ function createTabManager(options) {
       destroyed: false,
       profileLabel: '',
       initializing: true,
+      bootstrap: isBootstrapUrl(url),
+      handoff: Boolean(tabOptions.handoff),
       guard: null,
       webRtcGuardInstalled: false,
       webRtcGuardError: '',
+      kettuScope: kettuRoute ? kettuRoute.scope : null,
+      kettuProfileKey: kettuRoute ? kettuRoute.profileKey || '' : '',
+      kettuEntryUrl: kettuRoute
+        ? kettuRoute.entryUrl || new URL(kettuPrefixFor(kettuRoute.scope) + '/', config.origin).href
+        : null,
+      logicalUrl: kettuRoute ? kettuRoute.logicalUrl : null,
     };
     const view = new WebContentsView({
       webPreferences: {
-        partition: workspacePartition,
+        partition: tabPartition,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -762,8 +807,24 @@ function createTabManager(options) {
         return;
       }
       if (tab.destroyed || shuttingDown) return;
+      if (kettuRoute) {
+        try {
+          await prepareKettuTab(kettuRoute, {
+            tabId: tab.id, initializing: true, handoff: tab.handoff, isClosed: () => tab.destroyed,
+          });
+        } catch (error) {
+          if (!tab.destroyed) {
+            tab.initializing = false;
+            tab.loading = false;
+            tab.title = (error && error.message) || '无法打开 Kettu 工作台';
+            onStateChange();
+          }
+          return;
+        }
+        if (tab.destroyed || shuttingDown) return;
+      }
       tab.initializing = false;
-      wc.loadURL(url).catch(() => {
+      wc.loadURL(targetUrl).catch(() => {
         if (!tab.destroyed) {
           tab.loading = false;
           tab.title = '加载失败';
@@ -808,6 +869,21 @@ function createTabManager(options) {
     persistTabs();
   }
 
+  function closeKettuTabs(exceptId = null, keepBlankHandoff = false) {
+    let closed = 0;
+    for (const tab of [...tabs]) {
+      if (!tab.kettuScope) continue;
+      if (tab.initializing && (tab.id === exceptId || (keepBlankHandoff && tab.handoff))) continue;
+      closeTab(tab.id);
+      closed += 1;
+    }
+    return closed;
+  }
+
+  function hasKettuTabs() {
+    return tabs.some((tab) => Boolean(tab.kettuScope) && !tab.destroyed);
+  }
+
   function activateTab(id) {
     if (!tabs.some((tab) => tab.id === id)) return;
     activeTabId = id;
@@ -828,6 +904,10 @@ function createTabManager(options) {
     const tab = tabs.find((item) => item.id === id);
     if (!tab || tab.destroyed) return false;
     if (!isUrlAllowed(url, config) || !ensureGuardActive(tab)) throw new Error('工作台标签无法安全跳转');
+    if (resolveKettuRoute(url, config.origin) || tab.kettuScope) {
+      closeTab(tab.id);
+      return Boolean(createTab(url, { activate: true }));
+    }
     activateTab(id);
     await tab.view.webContents.loadURL(url);
     return true;
@@ -845,8 +925,55 @@ function createTabManager(options) {
     if (!ensureGuardActive(tab) || tab.refreshing) return;
     const webContents = tab.view.webContents;
     const url = tabUrl(tab);
-    const target = orcaRefreshTarget(url, config?.origin);
     tab.refreshing = true;
+    if (tab.kettuScope) {
+      // Kettu 顶层标签刷新前先校验平台会话与当前工作台授权；401 禁止重载，
+      // 409 重跑完整授权/SSO 同步/引导页入口流程，绝不在 reenter 分支直接 reload。
+      try {
+        const status = await checkSession();
+        if (activeTab() !== tab || !ensureGuardActive(tab)) return;
+        if (status !== 'valid') {
+          if (typeof webContents.stop === 'function') webContents.stop();
+          if (status === 'expired') closeKettuTabs();
+          onRefreshDenied(status === 'expired' ? 'login_expired' : 'unavailable');
+          return;
+        }
+        const access = await checkKettuRefreshAccess(tab.kettuScope);
+        if (activeTab() !== tab || !ensureGuardActive(tab)) return;
+        const route = {
+          scope: tab.kettuScope,
+          profileKey: tab.kettuProfileKey || '',
+        };
+        if (access === 'allowed') {
+          await prepareKettuTab(route, { tabId: tab.id, syncOnly: true });
+          if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) {
+            webContents.reload();
+          }
+        } else if (access === 'reenter') {
+          await prepareKettuTab(route, { tabId: tab.id });
+          const entryUrl =
+            tab.kettuEntryUrl ||
+            new URL(kettuPrefixFor(tab.kettuScope) + '/', config.origin).href;
+          if (activeTab() === tab && !tab.destroyed && ensureGuardActive(tab)) {
+            await webContents.loadURL(entryUrl);
+          }
+        } else if (access === 'login_expired') {
+          if (activeTab() === tab && ensureGuardActive(tab) && typeof webContents.stop === 'function') {
+            webContents.stop();
+          }
+          closeKettuTabs();
+          onRefreshDenied('login_expired');
+        } else {
+          onRefreshDenied(access);
+        }
+      } catch (error) {
+        onRefreshDenied(error?.status === 401 ? 'login_expired' : 'unavailable');
+      } finally {
+        tab.refreshing = false;
+      }
+      return;
+    }
+    const target = orcaRefreshTarget(url, config?.origin);
     try {
       if (target) {
         const status = await checkSession();
@@ -932,6 +1059,8 @@ function createTabManager(options) {
     getActiveTab: activeTab,
     createTab,
     closeTab,
+    closeKettuTabs,
+    hasKettuTabs,
     activateTab,
     navigateTab,
     cycleTab,
