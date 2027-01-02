@@ -7,6 +7,7 @@ export interface WorkspaceRuntimeDraft {
   kettu_command: string
   kettu_enabled: boolean
   idle_timeout_minutes: number
+  client_session_ttl_minutes: number
   base_url: string
   default_model: string
   ai_vision_enabled: boolean
@@ -35,6 +36,7 @@ export function buildWorkspaceRuntimeUpdate(
     kettu_command: draft.kettu_command,
     kettu_enabled: draft.kettu_enabled,
     idle_timeout_minutes: draft.idle_timeout_minutes,
+    client_session_ttl_minutes: draft.client_session_ttl_minutes,
     base_url: draft.base_url.trim(),
     model_configs: draft.models.filter(model => model.id),
     default_model: draft.default_model,

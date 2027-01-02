@@ -24,6 +24,7 @@ class ActorIdentity:
     user_id: str
     user_name: str
     source: IdentitySource
+    expires_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -60,15 +61,16 @@ class RequestIdentityResolver:
     def resolve(self, request: Request) -> ActorIdentity:
         if self.admin_access is not None:
             admin_token = request.cookies.get(self.admin_access.cookie_name, "").strip()
-            subject = self.admin_access.decode_session(admin_token)
-            if subject:
+            session = self.admin_access.decode_session_details(admin_token)
+            if session:
                 admin_actor = self.admin_actor_provider() if self.admin_actor_provider else None
                 if not admin_actor:
                     raise AuthenticationRequired("Agent Bridge 尚未配置维护管理员")
                 return ActorIdentity(
                     user_id=admin_actor,
-                    user_name=f"{subject}（管理员）",
+                    user_name=f"{session.subject_user_id}（管理员）",
                     source="password_admin",
+                    expires_at=session.expires_at,
                 )
         return self.resolve_base(request)
 
@@ -147,4 +149,6 @@ class RequestIdentityResolver:
         if not user_id:
             raise ValidationError("统一登录凭证缺少用户 ID")
         user_name = str(payload.get(self.config.user_name_claim) or user_id).strip() or user_id
-        return ActorIdentity(user_id=user_id, user_name=user_name, source="web_sso")
+        return ActorIdentity(
+            user_id=user_id, user_name=user_name, source="web_sso", expires_at=float(payload["exp"])
+        )

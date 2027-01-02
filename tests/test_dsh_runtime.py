@@ -2571,6 +2571,24 @@ def _dsh_public_config(store) -> tuple[str, list[str]]:
     return (row[0], json.loads(row[1])) if row else ("", [])
 
 
+def test_client_session_ttl_migration_preserves_saved_values(tmp_path) -> None:
+    from agent_bridge.storage.sqlite import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "legacy.db")
+    store.init_schema()
+    with store.connect() as conn:
+        conn.execute("ALTER TABLE dsh_runtime_config DROP COLUMN client_session_ttl_minutes")
+        conn.execute("INSERT INTO dsh_runtime_config (id, idle_timeout_minutes) VALUES (1, 90)")
+    store.migrate_phase2()
+    config = store.dsh_config.get_runtime_config()
+    assert config["client_session_ttl_minutes"] == 720
+    assert config["idle_timeout_minutes"] == 90
+    with store.connect() as conn:
+        conn.execute("UPDATE dsh_runtime_config SET client_session_ttl_minutes = 45")
+    store.migrate_phase2()
+    assert store.dsh_config.get_runtime_config()["client_session_ttl_minutes"] == 45
+
+
 def test_model_vision_migration_preserves_existing_model_catalog(tmp_path) -> None:
     from agent_bridge.storage.sqlite import SQLiteStore
 

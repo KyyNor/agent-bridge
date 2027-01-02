@@ -104,8 +104,8 @@ class DshConfigRepository:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT web_command, pi_web_command, orca_command, kettu_command, kettu_enabled, idle_timeout_minutes, base_url,
-                       available_models_json, model_vision_json, context_window, max_tokens,
+                SELECT web_command, pi_web_command, orca_command, kettu_command, kettu_enabled, idle_timeout_minutes,
+                       client_session_ttl_minutes, base_url, available_models_json, model_vision_json, context_window, max_tokens,
                        model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                        ai_vision_email, ai_vision_password, ai_vision_space_id,
                        ai_vision_collection_mode,
@@ -124,6 +124,7 @@ class DshConfigRepository:
                 "kettu_command": "",
                 "kettu_enabled": 1,
                 "idle_timeout_minutes": 0,
+                "client_session_ttl_minutes": 720,
                 "base_url": "",
                 "available_models": [],
                 "model_vision": {},
@@ -170,6 +171,7 @@ class DshConfigRepository:
         *,
         web_command: str,
         idle_timeout_minutes: int,
+        client_session_ttl_minutes: int = 720,
         base_url: str,
         available_models: list[str],
         model_vision: dict[str, bool],
@@ -196,7 +198,8 @@ class DshConfigRepository:
             conn.execute(
                 """
                 INSERT INTO dsh_runtime_config (
-                  id, web_command, pi_web_command, orca_command, kettu_command, kettu_enabled, idle_timeout_minutes, base_url,
+                  id, web_command, pi_web_command, orca_command, kettu_command, kettu_enabled, idle_timeout_minutes,
+                  client_session_ttl_minutes, base_url,
                   available_models_json, model_vision_json, context_window, max_tokens,
                   model_configs_json, default_model, ai_vision_enabled, ai_vision_url,
                   ai_vision_email, ai_vision_password, ai_vision_space_id,
@@ -204,7 +207,7 @@ class DshConfigRepository:
                   model_sync_enabled, model_sync_interval_minutes, model_sync_api_key,
                   updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   web_command = excluded.web_command,
                   pi_web_command = excluded.pi_web_command,
@@ -212,6 +215,7 @@ class DshConfigRepository:
                   kettu_command = excluded.kettu_command,
                   kettu_enabled = excluded.kettu_enabled,
                   idle_timeout_minutes = excluded.idle_timeout_minutes,
+                  client_session_ttl_minutes = excluded.client_session_ttl_minutes,
                   base_url = excluded.base_url,
                   available_models_json = excluded.available_models_json,
                   model_vision_json = excluded.model_vision_json,
@@ -237,6 +241,7 @@ class DshConfigRepository:
                     kettu_command or "",
                     1 if kettu_enabled else 0,
                     idle_timeout_minutes,
+                    client_session_ttl_minutes,
                     base_url,
                     json.dumps(available_models, ensure_ascii=False),
                     json.dumps(model_vision, ensure_ascii=False, sort_keys=True),

@@ -39,6 +39,10 @@ test('搜索索引引用合法模块，并支持中英文、字段名、多词�
   assert.ok(searchSettingsItems('Hindsight').some(item => item.module === 'memory' && item.anchor === 'memory-backend'))
   assert.ok(searchSettingsItems('mcp_timeout_seconds').some(item => item.module === 'gateway' && item.anchor === 'mcp-timeout'))
   assert.ok(searchSettingsItems('公共模型').some(item => item.module === 'models' && item.anchor === 'public-model'))
+  for (const query of ['隔离客户端登录有效期', 'client_session_ttl_minutes', '直达链接']) {
+    assert.ok(searchSettingsItems(query).some(item =>
+      item.anchor === 'workspace-client-session' && item.module === 'workspace' && item.tab === 'runtime'))
+  }
   assert.deepEqual(searchSettingsItems(''), [])
   assert.deepEqual(searchSettingsItems('不存在的配置项xyz'), [])
 })

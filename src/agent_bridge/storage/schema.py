@@ -610,6 +610,7 @@ CREATE TABLE IF NOT EXISTS dsh_runtime_config (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   web_command TEXT NOT NULL DEFAULT '',
   idle_timeout_minutes INTEGER NOT NULL DEFAULT 0,
+  client_session_ttl_minutes INTEGER NOT NULL DEFAULT 720,
   base_url TEXT NOT NULL DEFAULT '',
   available_models_json TEXT NOT NULL DEFAULT '[]',
   model_vision_json TEXT NOT NULL DEFAULT '{}',

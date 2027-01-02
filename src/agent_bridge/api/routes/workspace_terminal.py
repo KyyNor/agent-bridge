@@ -56,10 +56,12 @@ def create_terminal_routes(service, identity_resolver):
         return runtime_for(agent, user_id).browse_directories(user_id, path)
 
     @router.post('/terminal/{agent}/start')
-    def start(agent: str, payload: TerminalStartRequest, request: Request, user_id: str = Depends(actor)):
+    def start(agent: str, payload: TerminalStartRequest, request: Request):
+        identity = identity_resolver.resolve(request)
         require_same_origin(request)
-        return runtime_for(agent, user_id).start_in_directory(
-            user_id, directory=payload.directory, profile_key=payload.profile_key,
+        return runtime_for(agent, identity.user_id).start_in_directory(
+            identity.user_id, directory=payload.directory, profile_key=payload.profile_key,
+            session_expires_at=identity.expires_at,
         )
 
     @router.get('/terminal/{agent}/files')

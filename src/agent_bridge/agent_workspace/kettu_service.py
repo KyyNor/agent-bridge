@@ -168,9 +168,12 @@ class KettuRuntimeService(WorkspaceRuntimeService):
         profile_key: str | None,
         scope: str = WORKSPACE_SCOPE_PERSONAL,
         directory=None,
+        session_expires_at: float | None = None,
     ) -> dict[str, Any]:
         self.require_access_enabled()
-        return super().authorize_workspace(user_id, profile_key=profile_key, scope=scope, directory=directory)
+        return super().authorize_workspace(
+            user_id, profile_key=profile_key, scope=scope, directory=directory, session_expires_at=session_expires_at
+        )
 
     def _require_profile_read(self, user_id: str, profile_key: str | None) -> dict[str, Any] | None:
         try:

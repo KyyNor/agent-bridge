@@ -2239,6 +2239,16 @@ class AgentBridgeService:
             agent = self.dsh_workspace_merge.resolve(agent, user, scope).adapter.slug
         return self.workspace_runtime(agent, mode=mode)
 
+    def sync_personal_workspace_capabilities_expiry(
+        self, user_id: str, *, expires_at: float | None, web_sso: bool = True
+    ) -> None:
+        """续登时复核每个个人实例，登出时直接吊销所有个人授权。"""
+        for runtime in self.workspace_runtimes.values():
+            if expires_at is None:
+                runtime.capabilities.revoke_for_user(user_id)
+            elif web_sso or not getattr(runtime.adapter, "requires_web_sso", False):
+                runtime.sync_personal_capability_expiry(user_id, expires_at=expires_at)
+
     def require_workspace_capability(self, token: str, *, profile_key: str | None = None) -> Any:
         """校验工作台 capability（DSH 与 Pi 各自签发，未命中即拒绝）。"""
         from agent_bridge.core.domain import AccessDenied

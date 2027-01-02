@@ -60,6 +60,7 @@ class DshRuntimeConfigUpdateRequest(BaseModel):
     kettu_command: str | None = Field(default=None, max_length=1024)
     kettu_enabled: bool | None = None
     idle_timeout_minutes: int = Field(ge=1, le=43200)
+    client_session_ttl_minutes: int | None = Field(default=None, ge=15, le=43200)
     base_url: str = Field(default="", max_length=2048)
     model_configs: list[WorkspaceModelUpdate] | None = Field(default=None, max_length=200)
     default_model: str | None = Field(default=None, max_length=256)

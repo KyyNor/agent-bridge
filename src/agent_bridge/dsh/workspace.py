@@ -2,7 +2,7 @@
 
 能力平面（Agent Bridge Profile）是工作台/session 级选择：进入工作台时由业务
 用户选定（也可以不选，此时不注入任何 MCP）。capability 的签发与记账已抽取到
-:mod:`agent_bridge.agent_workspace.capability`（个人 24h TTL、共享 runtime 级
+:mod:`agent_bridge.agent_workspace.capability`（个人随登录态过期、共享 runtime 级
 稳定 capability、槽位隔离）；本模块只保留 DSH 特有的 ``--patch`` 覆盖文档
 构造与文件读写。
 

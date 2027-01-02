@@ -36,6 +36,7 @@ export interface WorkspaceRuntimeFormState {
   kettu_command: string
   kettu_enabled: boolean
   idle_timeout_minutes: number
+  client_session_ttl_minutes: number
   base_url: string
   default_model: string
   ai_vision_enabled: boolean
@@ -98,6 +99,7 @@ export interface WorkspaceRuntimeState {
 export interface WorkspaceRuntimeContext {
   state: WorkspaceRuntimeState
   readonly idleTimeoutValid: boolean
+  readonly clientSessionTtlValid: boolean
   readonly modelRows: WorkspaceModelRow[]
   readonly modelIds: string[]
   readonly modelOptions: string[]
@@ -137,6 +139,7 @@ function createRuntimeForm(config?: DshRuntimeConfig): WorkspaceRuntimeFormState
     kettu_command: fields.kettu_command,
     kettu_enabled: fields.kettu_enabled,
     idle_timeout_minutes: fields.idle_timeout_minutes,
+    client_session_ttl_minutes: fields.client_session_ttl_minutes,
     base_url: fields.base_url,
     default_model: fields.default_model,
     ai_vision_enabled: fields.ai_vision_enabled,
@@ -207,6 +210,10 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
   const idleTimeoutValid = computed(
     () => Number.isInteger(state.form.idle_timeout_minutes) && state.form.idle_timeout_minutes >= 1,
   )
+  const clientSessionTtlValid = computed(() => {
+    const minutes = state.form.client_session_ttl_minutes
+    return Number.isInteger(minutes) && minutes >= 15 && minutes <= 43200
+  })
   const modelListError = computed(() => workspaceModelListError(
     modelRows.value.map(row => row.config),
     state.form.default_model,
@@ -229,7 +236,7 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       && state.form.model_sync_interval_minutes <= 1440,
   )
   const runtimeValid = computed(
-    () => Boolean(state.runtimeConfig) && idleTimeoutValid.value && !modelListError.value
+    () => Boolean(state.runtimeConfig) && idleTimeoutValid.value && clientSessionTtlValid.value && !modelListError.value
       && aiVisionValid.value && modelSyncIntervalValid.value,
   )
   const configuredGroupKeys = computed(() => new Set(state.groupConfigs.map(item => item.group_key)))
@@ -245,6 +252,7 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
       kettu_command: state.form.kettu_command,
       kettu_enabled: state.form.kettu_enabled,
       idle_timeout_minutes: state.form.idle_timeout_minutes,
+      client_session_ttl_minutes: state.form.client_session_ttl_minutes,
       base_url: state.form.base_url,
       default_model: state.form.default_model,
       ai_vision_enabled: state.form.ai_vision_enabled,
@@ -538,6 +546,7 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
   return {
     state,
     get idleTimeoutValid() { return idleTimeoutValid.value },
+    get clientSessionTtlValid() { return clientSessionTtlValid.value },
     get modelRows() { return modelRows.value },
     get modelIds() { return modelIds.value },
     get modelOptions() { return modelOptions.value },

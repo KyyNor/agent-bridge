@@ -20,6 +20,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
+from agent_bridge.access_control.identity import ActorIdentity
 from agent_bridge.api.routes.workspace_terminal import require_same_origin
 from agent_bridge.core.domain import AuthenticationRequired
 from agent_bridge.agent_workspace.adapters import ADAPTERS
@@ -68,15 +69,18 @@ def create_agent_workspace_handlers(service, actor, identity_resolver=None) -> S
         }
 
     if identity_resolver is not None:
-        def runtime_actor(request: Request, agent: str = "dsh") -> str:
+        def runtime_identity(request: Request, agent: str = "dsh") -> ActorIdentity:
             if getattr(ADAPTERS.get(agent.strip()), "requires_web_sso", False):
-                return identity_resolver.resolve_web_sso(request).user_id
-            return identity_resolver.resolve(request).user_id
+                return identity_resolver.resolve_web_sso(request)
+            return identity_resolver.resolve(request)
     else:
-        def runtime_actor(agent: str = "dsh", fallback: str = Depends(actor)) -> str:
+        def runtime_identity(agent: str = "dsh", fallback: str = Depends(actor)) -> ActorIdentity:
             if getattr(ADAPTERS.get(agent.strip()), "requires_web_sso", False):
                 raise AuthenticationRequired("工作台需要统一登录")
-            return fallback
+            return ActorIdentity(user_id=fallback, user_name=fallback, source="system")
+
+    def runtime_actor(identity: ActorIdentity = Depends(runtime_identity)) -> str:
+        return identity.user_id
 
     def get_runtime(
         agent: str = "dsh",
@@ -91,13 +95,15 @@ def create_agent_workspace_handlers(service, actor, identity_resolver=None) -> S
         request: Request,
         agent: str = "dsh",
         mode: str = "web",
-        current_actor: str = Depends(runtime_actor),
+        identity: ActorIdentity = Depends(runtime_identity),
     ) -> dict[str, Any]:
         require_web_workspace_enabled(
             mode, user_agent=request.headers.get("user-agent")
         )
-        return service.workspace_runtime_for_user(agent, current_actor, mode=mode, scope=payload.scope).authorize_workspace(
-            current_actor, profile_key=payload.profile_key, scope=payload.scope
+        runtime = service.workspace_runtime_for_user(agent, identity.user_id, mode=mode, scope=payload.scope)
+        return runtime.authorize_workspace(
+            identity.user_id, profile_key=payload.profile_key, scope=payload.scope,
+            session_expires_at=identity.expires_at,
         )
 
     def ensure_runtime(
@@ -164,6 +170,7 @@ def create_agent_workspace_handlers(service, actor, identity_resolver=None) -> S
             kettu_command=payload.kettu_command,
             kettu_enabled=payload.kettu_enabled,
             idle_timeout_minutes=payload.idle_timeout_minutes,
+            client_session_ttl_minutes=payload.client_session_ttl_minutes,
             base_url=payload.base_url,
             model_configs=(
                 [model.model_dump(exclude_unset=True) for model in payload.model_configs]

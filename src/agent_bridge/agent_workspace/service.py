@@ -59,7 +59,7 @@ from agent_bridge.agent_workspace.scopes import (
     WORKSPACE_SCOPE_SHARED,
     normalize_workspace_scope,
 )
-from agent_bridge.core.domain import AccessDenied, ValidationError, require_admin_user
+from agent_bridge.core.domain import AccessDenied, AgentBridgeError, ValidationError, require_admin_user
 from agent_bridge.core.timeutil import utc_iso
 
 logger = logging.getLogger(__name__)
@@ -260,6 +260,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         profile_key: str | None,
         scope: str = WORKSPACE_SCOPE_PERSONAL,
         directory: WorkspaceDirectory | None = None,
+        session_expires_at: float | None = None,
     ) -> dict[str, Any]:
         """选定工作空间范围与能力平面（可不选）并确保工作台可用。"""
         normalized_user = self._require_user_id(user_id)
@@ -280,34 +281,13 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             )
             return {**status, "profile_key": None, "workspace_url": self.workspace_url(scope)}
 
-        group_key = self._access.actor_group_key(normalized_user, required=True)
-        # 切换到无权限 Profile 会被拒绝：沿既有资源读取规则校验能力平面。
-        self._require_profile_read(normalized_user, cleaned_profile)
         with self._lock:
+            group_key = self._require_personal_access(normalized_user, cleaned_profile)
             state = self._read_state(WORKSPACE_SCOPE_PERSONAL, normalized_user)
-            capability = self.capabilities.current_for_user(normalized_user)
-            reusable = bool(
-                state
-                and capability
-                and self._pid_alive(int(state.get("pid") or 0))
-                and self._probe_port(int(state.get("port") or 0), state)
-                and state.get("profile_key") == cleaned_profile
-                and state.get("group_key") == group_key
-                and (
-                    not self.require_current_personal_linux_mapping
-                    or state.get("linux_user") == self._linux_user(self._group_config(group_key), group_key)
-                )
-                and capability.profile_key == cleaned_profile
-                and capability.owner_group_key == group_key
-                and state.get("capability_digest")
-                == hashlib.sha256(capability.token.encode()).hexdigest()
+            capability = self._reuse_personal_capability(
+                normalized_user, state, cleaned_profile, group_key, session_expires_at
             )
-            if reusable:
-                # 活进程已加载该 token，不改注入，避免触发后端配置重载。
-                status = self.ensure_running(normalized_user, workspace=WorkspaceSelection(
-                    profile_key=cleaned_profile, capability=capability, directory=directory
-                ))
-            else:
+            if capability is None:
                 # 后端在启动时加载注入配置。旧进程即使看到磁盘上的新 token，
                 # MCP client 仍可能持有旧 token；重签前必须停止旧进程。
                 if state:
@@ -316,13 +296,14 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                     user_id=normalized_user,
                     profile_key=cleaned_profile,
                     owner_group_key=group_key,
+                    session_expires_at=session_expires_at,
                 )
-                status = self.ensure_running(
-                    normalized_user,
-                    workspace=WorkspaceSelection(
-                        profile_key=cleaned_profile, capability=capability, directory=directory
-                    ),
-                )
+            status = self.ensure_running(
+                normalized_user,
+                workspace=WorkspaceSelection(
+                    profile_key=cleaned_profile, capability=capability, directory=directory
+                ),
+            )
         logger.info(
             "%s 工作台授权完成 user=%s profile=%s group=%s runtime_status=%s",
             self.adapter.display_name,
@@ -332,6 +313,63 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             status.get("status"),
         )
         return {**status, "profile_key": cleaned_profile, "workspace_url": self.workspace_url(scope)}
+
+    def _require_personal_access(self, user_id: str, profile_key: str) -> str:
+        """重新进入时先清理失权的个人授权，即使后续启动或切换失败也不保留旧令牌。"""
+        try:
+            group_key = self._access.actor_group_key(user_id, required=True)
+            self._require_active_profile(user_id, profile_key)
+            current = self.capabilities.current_for_user(user_id)
+            if current and current.owner_group_key != group_key:
+                self.capabilities.revoke_for_user(user_id)
+            elif current and current.profile_key != profile_key:
+                self._require_active_profile(user_id, current.profile_key)
+            return group_key
+        except AgentBridgeError:
+            self.capabilities.revoke_for_user(user_id)
+            raise
+
+    def _require_active_profile(self, user_id: str, profile_key: str) -> None:
+        profile = self._require_profile_read(user_id, profile_key)
+        if not profile or profile.get("status") != "active":
+            raise AccessDenied("当前工作台的能力平面已不可用")
+
+    def _reuse_personal_capability(
+        self, user_id: str, state: dict[str, Any] | None, profile_key: str,
+        group_key: str, session_expires_at: float | None,
+    ) -> WorkspaceCapability | None:
+        """调用方持有 runtime 锁并已确认 Profile 可读。只更新活进程已加载的授权。"""
+        if (
+            not state
+            or state.get("user_id") != user_id
+            or state.get("profile_key") != profile_key
+            or state.get("group_key") != group_key
+            or state.get("linux_user") != self._linux_user(self._group_config(group_key), group_key)
+            or not self._running_target(state)
+        ):
+            return None
+        return self.capabilities.renew_for_user(
+            user_id, expected_digest=state.get("capability_digest") or "",
+            profile_key=profile_key, owner_group_key=group_key, session_expires_at=session_expires_at,
+        )
+
+    def sync_personal_capability_expiry(self, user_id: str, *, expires_at: float) -> None:
+        """兑换登录态时逐实例复核，既不拉起进程，也不刷新空闲计时。"""
+        with self._lock:
+            try:
+                state = self._read_state(WORKSPACE_SCOPE_PERSONAL, user_id)
+                profile_key = state.get("profile_key") if state else None
+                if profile_key:
+                    group_key = self._access.actor_group_key(user_id, required=True)
+                    self._require_active_profile(user_id, profile_key)
+                    if self._reuse_personal_capability(user_id, state, profile_key, group_key, expires_at):
+                        return
+            except (AgentBridgeError, OSError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "工作台授权续期失败，撤销个人授权 agent=%s user=%s reason=%s",
+                    self.adapter.slug, user_id, type(exc).__name__,
+                )
+            self.capabilities.revoke_for_user(user_id)
 
     def _authorize_shared_workspace(
         self, user_id: str, *, profile_key: str

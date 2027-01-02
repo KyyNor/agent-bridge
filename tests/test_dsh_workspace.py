@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import threading
@@ -25,6 +26,7 @@ from agent_bridge.api.workspace_proxy import (
     rewrite_workspace_location,
     workspace_escape_path,
 )
+from agent_bridge.core.domain import AccessDenied, NotFound, ValidationError
 from agent_bridge.dsh.injection import model_overlay_path
 from agent_bridge.dsh.workspace import (
     DSH_CAPABILITY_HEADER,
@@ -72,9 +74,23 @@ def test_workspace_capability_expires(monkeypatch) -> None:
         user_id="user1", profile_key="safe", owner_group_key="groupa", ttl_seconds=10
     )
     assert registry.require(capability.token) is capability
-    now["monotonic"] += 11
-    with pytest.raises(Exception):
+    now["monotonic"] += 10
+    with pytest.raises(AccessDenied, match="Workspace capability 无效或已过期"):
         registry.require(capability.token)
+    assert registry.current_for_user("user1") is None
+    renewal = dict(
+        user_id="user1", profile_key="safe", owner_group_key="groupa",
+        expected_digest=hashlib.sha256(capability.token.encode()).hexdigest(),
+        session_expires_at=time.time() + 60,
+    )
+    for field in ("user_id", "profile_key", "owner_group_key", "expected_digest"):
+        assert registry.renew_for_user(**{**renewal, field: "wrong"}) is None
+        with pytest.raises(AccessDenied):
+            registry.require(capability.token)
+    assert registry.renew_for_user(**renewal).token == capability.token
+    assert registry.require(capability.token).expires_at_monotonic == pytest.approx(1070, abs=0.1)
+    registry.revoke_for_user("user1")
+    assert registry.renew_for_user(**renewal) is None
 
 
 # -- 共享 fixture --
@@ -188,6 +204,54 @@ def test_authorize_rejects_profiles_without_access(service, home, passwd_lookup,
         service.dsh.authorize_workspace("user1", profile_key="missing-profile")
 
 
+@pytest.mark.parametrize("change, requested, error", [
+    ("removed", "safe", AccessDenied),
+    ("moved", "safe", AccessDenied),
+    ("transferred", "safe", AccessDenied),
+    ("transferred", "wide", AccessDenied),
+    ("disabled", "safe", AccessDenied),
+    ("missing", "missing-profile", NotFound),
+])
+def test_personal_authorization_failure_revokes_old_token(service, change, requested, error):
+    registry = service.dsh.capabilities
+    old = registry.issue(user_id="user1", profile_key="safe", owner_group_key="groupa")
+    if change in {"removed", "moved"}:
+        service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+        service.access.set_user_group(
+            actor="root", user_id="user1", group_key=None if change == "removed" else "groupb",
+        )
+    elif change == "transferred":
+        with service.store.connect() as conn:
+            conn.execute("UPDATE project_profiles SET owner_group_key = 'groupb' WHERE profile_key = 'safe'")
+    elif change == "disabled":
+        service.governance.upsert_profile("user1", "safe", "安全平面", "", "disabled")
+
+    with pytest.raises(error):
+        service.dsh.authorize_workspace("user1", profile_key=requested)
+    with pytest.raises(AccessDenied, match="无效或已过期"):
+        registry.require(old.token)
+
+
+def test_group_change_revokes_old_token_before_restart(service, home, passwd_lookup, monkeypatch):
+    configure_group(service)
+    install_fakes(service, home, passwd_lookup, monkeypatch)
+    runtime = service.dsh
+    runtime.authorize_workspace("user1", profile_key="safe")
+    old = runtime.capabilities.current_for_user("user1")
+    service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+    service.access.set_user_group(actor="root", user_id="user1", group_key="groupb")
+    service.governance.upsert_profile("user1", "new", "新平面", "", "active")
+
+    def fail_restart(*args):
+        raise ValidationError("旧实例未停止")
+
+    monkeypatch.setattr(runtime, "_stop_before_restart", fail_restart)
+    with pytest.raises(ValidationError, match="旧实例未停止"):
+        runtime.authorize_workspace("user1", profile_key="new")
+    with pytest.raises(AccessDenied):
+        runtime.capabilities.require(old.token)
+
+
 def test_authorize_injects_mcp_overlay_and_switching_profile_restarts(
     service, home, passwd_lookup, monkeypatch
 ) -> None:
@@ -244,7 +308,30 @@ def test_authorize_injects_mcp_overlay_and_switching_profile_restarts(
     assert service.dsh._read_state("personal", "user1")["profile_key"] == "wide"
 
 
-def test_reenter_restarts_when_personal_capability_is_missing_or_expired(
+def test_personal_session_expiry_and_relogin_reuse_running_agent(
+    service, home, passwd_lookup, monkeypatch
+) -> None:
+    configure_group(service)
+    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+    runtime = service.dsh
+    clock = types.SimpleNamespace(monotonic=lambda: 1000, time=lambda: 2000)
+    monkeypatch.setattr("agent_bridge.agent_workspace.capability.time", clock)
+    runtime.authorize_workspace("user1", profile_key="safe", session_expires_at=2300)
+    capability = runtime.capabilities.current_for_user("user1")
+    assert capability.expires_at_monotonic == 1300
+    clock.monotonic = lambda: 1300
+    clock.time = lambda: 2300
+    with pytest.raises(AccessDenied):
+        service.require_workspace_capability(capability.token)
+    assert runtime.capabilities.current_for_user("user1") is None
+    runtime.authorize_workspace("user1", profile_key="safe", session_expires_at=2300 + 172800)
+    assert service.require_workspace_capability(capability.token).expires_at_monotonic == 1300 + 172800
+    runtime.authorize_workspace("user1", profile_key="safe", session_expires_at=2400)
+    assert service.require_workspace_capability(capability.token).expires_at_monotonic == 1400
+    assert len(launcher.starts) == 1
+
+
+def test_reenter_restarts_when_personal_capability_is_missing_or_expired_without_session(
     service, home, passwd_lookup, monkeypatch
 ) -> None:
     configure_group(service)
@@ -263,7 +350,10 @@ def test_reenter_restarts_when_personal_capability_is_missing_or_expired(
     assert refreshed != original
     assert service.dsh.capabilities.require(refreshed).profile_key == "safe"
 
-    # TTL 到期也须重启；只重写 patch 会让进程继续使用已撤销的 token。
+    # 没有新登录期限可续时，兜底 TTL 到期仍须重签并重启。
+    assert service.dsh.capabilities.require(refreshed).expires_at_monotonic == pytest.approx(
+        time.monotonic() + 86400, abs=2
+    )
     current = service.dsh.capabilities.require(refreshed)
     service.dsh.capabilities._items[refreshed] = replace(
         current, expires_at_monotonic=time.monotonic() - 1
