@@ -3,14 +3,17 @@
 Kettu v0.2.4 的 ``remote.direct.web`` 默认关闭且没有环境变量可开启，启动前必须
 在 ``<KETTU_DAEMON_DATA>/settings.json`` 预置离线与回环直连配置。本模块：
 
-- 以安全文件工具（拒绝软链、0600、归属目标用户）合并写入 ``settings.json``，
-  保留用户已有键；用独立 0600 状态文件记录被托管键的原值，恢复时只回写仍等于
-  托管值的键，保留用户运行期间的显式修改；
+- 经 :mod:`agent_bridge.agent_workspace.kettu_paths` 的目录 fd + ``O_NOFOLLOW``
+  安全读写 ``settings.json``（保留用户已有键）和 0600 托管状态；已有文件损坏或
+  不可读时明确失败，绝不当作空配置覆盖；
+- 用独立 0600 状态文件记录被托管键的原值，恢复时只回写仍等于托管值的键，保留
+  用户运行期间的显式修改；恢复失败保留 marker 等待下次重试；
 - 选择能力平面时，把 MetaMCP 端点与 capability 注入 Kettu 派生 Agent 的隔离
   配置（Pi ``mcp.json``、OpenCode ``opencode.json``、DSH ``cordis.patch.yml``），
   token 只经进程环境 ``AGENT_BRIDGE_KETTU_CAPABILITY`` 传递（DSH 协议限制需
   直写 0600 patch），不写入 Kettu 普通设置；
-- 读取 ``remote/identity.json`` 中非敏感公钥，供根导航引导页判断是否已配对。
+- 读取真实 Kettu v0.2.4 ``remote/identity.json``（X25519 32 字节私钥），在服务端
+  派生原始公钥的规范 Base64 供引导页比对；绝不向浏览器泄漏私钥。
 """
 
 from __future__ import annotations
@@ -18,17 +21,19 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import json
 import logging
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.agent_workspace import safe_files
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from agent_bridge.agent_workspace import kettu_paths
 from agent_bridge.agent_workspace.launcher import LinuxIdentity
 from agent_bridge.agent_workspace.orca_harness import (
-    CAPABILITY_HEADER,
-    MCP_TIMEOUT_SECONDS,
-    PROFILE_HEADER,
     cleanup_dsh_shell,
     cleanup_pi_shell,
     prepare_dsh_files,
@@ -36,13 +41,9 @@ from agent_bridge.agent_workspace.orca_harness import (
     prepare_pi_files,
 )
 from agent_bridge.agent_workspace.orca_profile_store import (
-    assert_safe_managed_path,
     capability_dir,
     ensure_safe_managed_dir,
-    managed_root,
     remove_capability_tree,
-    remove_tree,
-    tighten_file_nofollow,
 )
 from agent_bridge.core.domain import ValidationError
 
@@ -54,6 +55,7 @@ __all__ = [
     "apply_kettu_capability_injection",
     "apply_kettu_offline_settings",
     "build_kettu_bootstrap_html",
+    "derive_kettu_public_key",
     "read_kettu_identity_public_key",
     "restore_kettu_capability_injection",
     "restore_kettu_injections",
@@ -62,7 +64,9 @@ __all__ = [
 
 KETTU_CAPABILITY_ENV = "AGENT_BRIDGE_KETTU_CAPABILITY"
 KETTU_SETTINGS_FILENAME = "settings.json"
-_STATE_FILENAME = "kettu-managed-state.json"
+_SETTINGS_REL = (KETTU_SETTINGS_FILENAME,)
+_STATE_REL = (".agent-bridge", "kettu-managed-state.json")
+_IDENTITY_REL = ("remote", "identity.json")
 _STATE_VERSION = 1
 _MISSING = object()
 
@@ -84,36 +88,29 @@ KETTU_OFFLINE_SETTINGS: dict[str, Any] = {
         "officialRelay": False,
         "communityRelay": False,
         "ownRelayEnabled": False,
+        "ownRelays": [],
         "discoverable": False,
         "webRemoteAdmin": False,
     },
 }
-
-_PUBLIC_KEY_FIELDS = (
-    "hostKey",
-    "hostPublicKey",
-    "publicKeyB64",
-    "publicKey",
-    "key",
-)
-
-
-def _settings_path(config_dir: Path) -> Path:
-    return config_dir / KETTU_SETTINGS_FILENAME
-
-
-def _state_path(config_dir: Path) -> Path:
-    return managed_root(config_dir) / _STATE_FILENAME
 
 
 def _resolve_owner(config_dir: Path, uid: int | None, gid: int | None) -> tuple[int, int]:
     if uid is not None and gid is not None:
         return uid, gid
     try:
-        info = config_dir.stat()
-        return int(info.st_uid), int(info.st_gid)
+        info = os.lstat(config_dir)
     except OSError:
-        return os.geteuid(), os.getegid()
+        return (
+            os.geteuid() if uid is None else uid,
+            os.getegid() if gid is None else gid,
+        )
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValidationError(f"Kettu 数据目录不是真实目录：{config_dir}")
+    return (
+        int(info.st_uid) if uid is None else uid,
+        int(info.st_gid) if gid is None else gid,
+    )
 
 
 def _path_key(path: tuple[str, ...]) -> str:
@@ -171,72 +168,60 @@ def _flatten_leaves(payload: dict[str, Any], prefix: tuple[str, ...] = ()) -> di
     return leaves
 
 
-def _load_state(config_dir: Path) -> dict[str, Any]:
-    state_path = _state_path(config_dir)
-    try:
-        if not state_path.exists() and not state_path.is_symlink():
-            return {}
-        assert_safe_managed_path(config_dir, state_path)
-    except ValidationError:
-        logger.warning("拒绝读取软链/越界形式的 Kettu 托管状态 path=%s", state_path)
+def _load_state(config_dir: Path, *, uid: int | None = None) -> dict[str, Any]:
+    """读取托管状态；文件不存在返回空，损坏/不可读明确报错保留 marker。"""
+    config_dir = Path(config_dir)
+    owner = uid if uid is not None else _resolve_owner(config_dir, None, None)[0]
+    if not config_dir.exists():
         return {}
-    payload = safe_files.read_managed_json(state_path, label="Kettu 托管状态")
-    if not isinstance(payload, dict) or payload.get("version") != _STATE_VERSION:
+    payload = kettu_paths.read_json_file(config_dir, _STATE_REL, uid=owner, label="Kettu 托管状态")
+    if payload is None:
         return {}
+    if type(payload.get("version")) is not int or payload["version"] != _STATE_VERSION:
+        raise ValidationError("Kettu 托管状态版本不兼容或损坏")
     return payload
 
 
-def _save_state(
-    config_dir: Path, state: dict[str, Any], *, uid: int, gid: int
-) -> None:
+def _save_state(config_dir: Path, state: dict[str, Any], *, uid: int, gid: int) -> None:
     remaining = {key: value for key, value in state.items() if key != "version"}
     if not remaining:
-        _remove_state(config_dir)
+        kettu_paths.remove_relative_file(config_dir, _STATE_REL, uid=uid, label="Kettu 托管状态")
         return
-    state_path = _state_path(config_dir)
-    ensure_safe_managed_dir(
-        config_dir, managed_root(config_dir), uid=uid, gid=gid, mode=0o700
+    payload = {"version": _STATE_VERSION, **remaining}
+    kettu_paths.write_json_file(
+        config_dir,
+        _STATE_REL,
+        payload,
+        uid=uid,
+        gid=gid,
+        label="Kettu 托管状态",
+        create_parents=True,
     )
-    assert_safe_managed_path(config_dir, state_path)
-    payload = {"version": _STATE_VERSION, **state}
-    safe_files.write_managed_json_atomic(
-        state_path, payload, uid=uid, gid=gid, label="Kettu 托管状态"
-    )
-    tighten_file_nofollow(state_path, uid, gid)
 
 
-def _remove_state(config_dir: Path) -> None:
-    state_path = _state_path(config_dir)
+def _assert_safe_config_dir(config_dir: Path, *, uid: int | None) -> None:
+    """逐段拒绝软链验证配置目录本身（只读打开，不创建/不改权限）。"""
     try:
-        assert_safe_managed_path(config_dir, state_path)
-    except ValidationError:
-        logger.warning("拒绝清理软链/越界形式的 Kettu 托管状态 path=%s", state_path)
-        return
-    remove_tree(state_path)
-    try:
-        managed_root(config_dir).rmdir()
-    except OSError:
-        pass
+        with kettu_paths.open_managed_dir(config_dir, uid=uid, label="Kettu 配置"):
+            return
+    except FileNotFoundError as exc:
+        raise ValidationError(f"Kettu 数据目录不存在：{config_dir}") from exc
 
 
-def _read_settings(config_dir: Path) -> dict[str, Any]:
-    settings_path = _settings_path(config_dir)
-    if safe_files.is_symlink(settings_path):
-        raise ValidationError(f"Kettu settings.json 不能是软链：{settings_path}")
-    payload = safe_files.read_managed_json(settings_path, label="Kettu 设置")
-    return payload if isinstance(payload, dict) else {}
+def _read_settings(config_dir: Path, *, uid: int) -> dict[str, Any] | None:
+    return kettu_paths.read_json_file(config_dir, _SETTINGS_REL, uid=uid, label="Kettu 设置")
 
 
-def _write_settings(
-    config_dir: Path, settings: dict[str, Any], *, uid: int, gid: int
-) -> None:
-    settings_path = _settings_path(config_dir)
-    if safe_files.is_symlink(settings_path):
-        raise ValidationError(f"Kettu settings.json 不能是软链：{settings_path}")
-    safe_files.write_managed_json_atomic(
-        settings_path, settings, uid=uid, gid=gid, label="Kettu 设置"
+def _write_settings(config_dir: Path, settings: dict[str, Any], *, uid: int, gid: int) -> None:
+    kettu_paths.write_json_file(
+        config_dir,
+        _SETTINGS_REL,
+        settings,
+        uid=uid,
+        gid=gid,
+        label="Kettu 设置",
+        create_parents=False,
     )
-    tighten_file_nofollow(settings_path, uid, gid)
 
 
 def restore_kettu_offline_settings(
@@ -245,63 +230,75 @@ def restore_kettu_offline_settings(
     uid: int | None = None,
     gid: int | None = None,
 ) -> bool:
-    """恢复仍等于托管注入值的离线设置键；保留用户运行期间的显式修改。"""
+    """恢复仍等于托管注入值的离线设置键；读取/写回失败保留 marker 并抛出。"""
     config_dir = Path(config_dir)
     if not config_dir.exists():
         return False
     resolved_uid, resolved_gid = _resolve_owner(config_dir, uid, gid)
-    state = _load_state(config_dir)
+    _assert_safe_config_dir(config_dir, uid=resolved_uid)
+    state = _load_state(config_dir, uid=resolved_uid)
+    if "offline" not in state:
+        return False
     offline = state.get("offline")
     if not isinstance(offline, dict):
-        return False
+        raise ValidationError("Kettu 离线设置托管状态字段损坏")
     injected = offline.get("injected")
     previous = offline.get("previous")
     if not isinstance(injected, dict) or not isinstance(previous, dict):
-        logger.warning("Kettu 离线设置托管状态字段缺失 config_dir=%s", config_dir)
-    else:
+        raise ValidationError("Kettu 离线设置托管状态字段缺失")
+    managed_keys = {_path_key(path) for path in _flatten_leaves(KETTU_OFFLINE_SETTINGS)}
+    if (
+        not injected
+        or not injected.keys() <= managed_keys
+        or injected.keys() != previous.keys()
+        or any(
+            not isinstance(entry, dict)
+            or type(entry.get("present")) is not bool
+            or (entry["present"] and "value" not in entry)
+            for entry in previous.values()
+        )
+    ):
+        raise ValidationError("Kettu 离线设置托管原值损坏")
+    # 读取失败（含损坏 JSON）必须保留完整 marker 并抛出，禁止当作空配置完成恢复。
+    current = _read_settings(config_dir, uid=resolved_uid)
+    if current is None:
+        current = {}
+    restored = copy.deepcopy(current)
+    changed = False
+    for key, value in injected.items():
+        path = _path_from_key(key)
+        if not path:
+            continue
+        current_value = _get_path(current, path, _MISSING)
+        if type(current_value) is not type(value) or current_value != value:
+            logger.warning("Kettu 设置 %s 已被修改或缺失，保留当前值并跳过恢复", key)
+            continue
+        entry = previous.get(key)
+        if isinstance(entry, dict) and entry.get("present"):
+            _set_path(restored, path, entry.get("value"))
+        else:
+            _delete_path(restored, path)
+        changed = True
+    parents = offline.get("parents")
+    if changed and isinstance(parents, dict):
+        for parent_key, existed in sorted(parents.items(), key=lambda item: -len(item[0].split("."))):
+            if existed:
+                continue
+            parent_path = _path_from_key(parent_key)
+            if _get_path(restored, parent_path, _MISSING) == {}:
+                _delete_path(restored, parent_path)
+    if changed and restored != current:
         try:
-            current = _read_settings(config_dir)
-        except ValidationError:
-            current = None
-        if current is not None:
-            restored = copy.deepcopy(current)
-            changed = False
-            for key, value in injected.items():
-                path = _path_from_key(key)
-                if not path:
-                    continue
-                current_value = _get_path(current, path, _MISSING)
-                if current_value != value:
-                    logger.warning("Kettu 设置 %s 已被修改或缺失，保留当前值并跳过恢复", key)
-                    continue
-                entry = previous.get(key)
-                if isinstance(entry, dict) and entry.get("present"):
-                    _set_path(restored, path, entry.get("value"))
-                else:
-                    _delete_path(restored, path)
-                changed = True
-            parents = offline.get("parents")
-            if changed and isinstance(parents, dict):
-                for parent_key, existed in sorted(
-                    parents.items(), key=lambda item: -len(item[0].split("."))
-                ):
-                    if existed:
-                        continue
-                    parent_path = _path_from_key(parent_key)
-                    if _get_path(restored, parent_path, _MISSING) == {}:
-                        _delete_path(restored, parent_path)
-            if changed and restored != current:
-                try:
-                    _write_settings(
-                        config_dir, restored, uid=resolved_uid, gid=resolved_gid
-                    )
-                except ValidationError as exc:
-                    logger.warning("Kettu 离线设置恢复失败 config_dir=%s 原因=%s", config_dir, exc)
+            _write_settings(config_dir, restored, uid=resolved_uid, gid=resolved_gid)
+        except Exception:
+            logger.error(
+                "Kettu 离线设置写回失败，保留恢复 marker 等待重试 config_dir=%s",
+                config_dir,
+                exc_info=True,
+            )
+            raise
     state.pop("offline", None)
-    try:
-        _save_state(config_dir, state, uid=resolved_uid, gid=resolved_gid)
-    except ValidationError:
-        logger.warning("Kettu 托管状态更新失败 config_dir=%s", config_dir)
+    _save_state(config_dir, state, uid=resolved_uid, gid=resolved_gid)
     return True
 
 
@@ -314,8 +311,12 @@ def apply_kettu_offline_settings(
     config_dir = Path(config_dir)
     if not config_dir.exists():
         raise ValidationError(f"Kettu 数据目录不存在：{config_dir}")
+    _assert_safe_config_dir(config_dir, uid=identity.uid)
     restore_kettu_offline_settings(config_dir, uid=identity.uid, gid=identity.gid)
-    original = _read_settings(config_dir)
+    # 已有 settings.json 损坏或不可读时 _read_settings 直接抛错，禁止以空字典覆盖。
+    original = _read_settings(config_dir, uid=identity.uid)
+    if original is None:
+        original = {}
     leaves = _flatten_leaves(KETTU_OFFLINE_SETTINGS)
     previous: dict[str, dict[str, Any]] = {}
     parents: dict[str, bool] = {}
@@ -334,33 +335,28 @@ def apply_kettu_offline_settings(
             parent_key = _path_key(parent)
             if parent_key not in parents:
                 existed = _get_path(original, parent, _MISSING)
+                if existed is not _MISSING and not isinstance(existed, dict):
+                    raise ValidationError(f"Kettu 设置 {parent_key} 必须是对象")
                 parents[parent_key] = isinstance(existed, dict)
         _set_path(merged, path, value)
-    state = _load_state(config_dir)
+    state = _load_state(config_dir, uid=identity.uid)
     state["offline"] = {
         "injected": injected,
         "previous": previous,
         "parents": parents,
     }
+    _save_state(config_dir, state, uid=identity.uid, gid=identity.gid)
     try:
-        _save_state(config_dir, state, uid=identity.uid, gid=identity.gid)
-        try:
-            _write_settings(
-                config_dir, merged, uid=identity.uid, gid=identity.gid
-            )
-        except Exception:
-            state.pop("offline", None)
-            try:
-                _save_state(config_dir, state, uid=identity.uid, gid=identity.gid)
-            except Exception:
-                logger.warning("Kettu 托管状态回滚失败 config_dir=%s", config_dir, exc_info=True)
-            raise
+        _write_settings(config_dir, merged, uid=identity.uid, gid=identity.gid)
     except Exception:
+        state.pop("offline", None)
+        try:
+            _save_state(config_dir, state, uid=identity.uid, gid=identity.gid)
+        except Exception:
+            logger.warning("Kettu 托管状态回滚失败 config_dir=%s", config_dir, exc_info=True)
         raise
-    logger.info(
-        "Kettu 离线设置已写入 config_dir=%s keys=%d", config_dir, len(injected)
-    )
-    return {"settings_path": str(_settings_path(config_dir)), "keys": sorted(injected)}
+    logger.info("Kettu 离线设置已写入 config_dir=%s keys=%d", config_dir, len(injected))
+    return {"settings_path": str(config_dir / KETTU_SETTINGS_FILENAME), "keys": sorted(injected)}
 
 
 def restore_kettu_capability_injection(
@@ -369,23 +365,23 @@ def restore_kettu_capability_injection(
     uid: int | None = None,
     gid: int | None = None,
 ) -> None:
-    """移除托管能力平面文件与 Ability shell 注入条目；保留 shell 空壳。"""
+    """移除托管能力平面文件与 shell 注入条目；保留 shell 空壳。"""
     config_dir = Path(config_dir)
     if not config_dir.exists():
         return
     resolved_uid, resolved_gid = _resolve_owner(config_dir, uid, gid)
-    state = _load_state(config_dir)
-    has_capability = isinstance(state.get("capability"), dict)
+    _assert_safe_config_dir(config_dir, uid=resolved_uid)
+    state = _load_state(config_dir, uid=resolved_uid)
+    capability_state = state.get("capability")
+    if capability_state is not None and not isinstance(capability_state, dict):
+        raise ValidationError("Kettu 能力平面托管状态字段损坏")
     if capability_dir(config_dir).exists() or capability_dir(config_dir).is_symlink():
         remove_capability_tree(config_dir)
     cleanup_pi_shell(config_dir, uid=resolved_uid, gid=resolved_gid)
     cleanup_dsh_shell(config_dir, uid=resolved_uid, gid=resolved_gid)
-    if has_capability:
+    if capability_state is not None:
         state.pop("capability", None)
-        try:
-            _save_state(config_dir, state, uid=resolved_uid, gid=resolved_gid)
-        except ValidationError:
-            logger.warning("Kettu 托管状态更新失败 config_dir=%s", config_dir)
+        _save_state(config_dir, state, uid=resolved_uid, gid=resolved_gid)
 
 
 def apply_kettu_capability_injection(
@@ -396,18 +392,17 @@ def apply_kettu_capability_injection(
     mcp_url: str,
     capability_token: str,
 ) -> dict[str, str]:
-    """把能力平面写入 Kettu 派生 Pi/OpenCode/DSH 的隔离配置，返回要追加的环境变量。"""
+    """把能力平面写入 Kettu 派生 Pi/OpenCode/DSH 的隔离配置，返回追加环境变量。"""
     config_dir = Path(config_dir)
     profile_key = str(profile_key or "").strip()
     if not profile_key or not capability_token:
         raise ValidationError("Kettu 能力平面注入缺少 profile_key 或 capability")
     if not mcp_url:
         raise ValidationError("Kettu 能力平面注入缺少 MCP 地址")
+    _assert_safe_config_dir(config_dir, uid=identity.uid)
     restore_kettu_capability_injection(config_dir, uid=identity.uid, gid=identity.gid)
     capability_dir_path = capability_dir(config_dir)
-    ensure_safe_managed_dir(
-        config_dir, capability_dir_path, uid=identity.uid, gid=identity.gid, mode=0o700
-    )
+    ensure_safe_managed_dir(config_dir, capability_dir_path, uid=identity.uid, gid=identity.gid, mode=0o700)
     try:
         pi_dir = prepare_pi_files(
             config_dir=config_dir,
@@ -442,7 +437,7 @@ def apply_kettu_capability_injection(
         dsh_home = str(dsh_info["dsh_home"]) if dsh_info else ""
         if dsh_home:
             env["DSH_HOME"] = dsh_home
-        state = _load_state(config_dir)
+        state = _load_state(config_dir, uid=identity.uid)
         state["capability"] = {
             "profile_key": profile_key,
             "pi_config_dir": str(pi_dir),
@@ -474,7 +469,7 @@ def restore_kettu_injections(
     uid: int | None = None,
     gid: int | None = None,
 ) -> None:
-    """统一恢复能力平面与离线设置；两项都尝试后再抛出首个错误。"""
+    """统一恢复能力平面与离线设置；部分失败保留对应 marker 并抛出首个错误。"""
     first_error: Exception | None = None
     for label, action in (
         ("能力平面注入", restore_kettu_capability_injection),
@@ -483,48 +478,65 @@ def restore_kettu_injections(
         try:
             action(config_dir, uid=uid, gid=gid)
         except Exception as exc:
-            logger.warning(
-                "恢复 Kettu %s 失败 config_dir=%s", label, config_dir, exc_info=True
-            )
+            logger.warning("恢复 Kettu %s 失败 config_dir=%s", label, config_dir, exc_info=True)
             if first_error is None:
                 first_error = exc
     if first_error is not None:
         raise first_error
 
 
-def _collect_public_keys(payload: Any, found: list[str]) -> None:
-    if isinstance(payload, dict):
-        for key, value in payload.items():
-            if key in _PUBLIC_KEY_FIELDS and isinstance(value, str) and value.strip():
-                candidate = value.strip()
-                if candidate not in found:
-                    found.append(candidate)
-            elif isinstance(value, (dict, list)):
-                _collect_public_keys(value, found)
-    elif isinstance(payload, list):
-        for item in payload:
-            _collect_public_keys(item, found)
+def derive_kettu_public_key(private_key_text: str) -> str | None:
+    """把 Kettu identity.json 的 32 字节 X25519 私钥（Base64）派生为公钥 Base64。"""
+    if not isinstance(private_key_text, str) or not private_key_text.strip():
+        return None
+    try:
+        raw = base64.b64decode(private_key_text.strip(), validate=True)
+    except Exception:
+        return None
+    if len(raw) != 32:
+        return None
+    try:
+        private_key = X25519PrivateKey.from_private_bytes(raw)
+        public_bytes = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    except Exception:
+        return None
+    if len(public_bytes) != 32:
+        return None
+    return base64.b64encode(public_bytes).decode("ascii")
 
 
 def read_kettu_identity_public_key(config_dir: Path) -> dict[str, str] | None:
-    """读取 Kettu 实例公钥（非敏感）与 SHA-256 指纹；不下发私钥/secret。"""
+    """读取真实 Kettu identity.json 并在服务端派生 X25519 公钥；失败视为需重新配对。"""
     config_dir = Path(config_dir)
-    identity_path = config_dir / "remote" / "identity.json"
-    payload = safe_files.read_managed_json(identity_path, label="Kettu 实例身份")
-    if not payload:
+    try:
+        owner = _resolve_owner(config_dir, None, None)[0]
+        payload = kettu_paths.read_json_file(config_dir, _IDENTITY_REL, uid=owner, label="Kettu 实例身份")
+    except ValidationError as exc:
+        logger.warning("Kettu 实例身份读取失败，按需重新配对处理 config_dir=%s 原因=%s", config_dir, exc)
         return None
-    found: list[str] = []
-    _collect_public_keys(payload, found)
-    if not found:
+    if payload is None:
         return None
-    host_key = found[0]
+    version = payload.get("version")
+    if (
+        type(version) is not int
+        or version != 1
+        or payload.get("encrypted") is not False
+        or payload.get("plainText") is not True
+    ):
+        logger.warning(
+            "Kettu identity.json 格式不受支持（加密或字段不符），按需重新配对处理 config_dir=%s",
+            config_dir,
+        )
+        return None
+    public_key_b64 = derive_kettu_public_key(payload.get("privateKey"))
+    if not public_key_b64:
+        logger.warning("Kettu identity.json 私钥无法解析为 32 字节 X25519，视为需重新配对 config_dir=%s", config_dir)
+        return None
     fingerprint = (
-        base64.urlsafe_b64encode(hashlib.sha256(host_key.encode("utf-8")).digest())
-        .decode("ascii")
-        .rstrip("=")
+        base64.urlsafe_b64encode(hashlib.sha256(base64.b64decode(public_key_b64)).digest()).decode("ascii").rstrip("=")
     )
     return {
-        "hostKey": host_key,
+        "hostKey": public_key_b64,
         "hostKeyFingerprint": fingerprint,
     }
 
@@ -552,6 +564,19 @@ _BOOTSTRAP_TEMPLATE = """<!doctype html>
         function showError(message) {
           if (statusNode) statusNode.textContent = message;
         }
+        function bytesToBase64(value) {
+          if (!(value instanceof Uint8Array) || value.length !== 32) return "";
+          var bytes = value;
+          var binary = "";
+          for (var index = 0; index < bytes.length; index += 1) {
+            binary += String.fromCharCode(bytes[index]);
+          }
+          return btoa(binary);
+        }
+        function keyToBase64(value) {
+          if (!value || typeof value !== "object") return "";
+          return bytesToBase64(value);
+        }
         function readPairedHostKey() {
           return new Promise(function (resolve) {
             try {
@@ -571,9 +596,10 @@ _BOOTSTRAP_TEMPLATE = """<!doctype html>
                   get.onsuccess = function () {
                     var value = get.result;
                     db.close();
-                    var key = value && value.host && typeof value.host.hostKey === "string"
-                      ? value.host.hostKey : "";
-                    resolve(key);
+                    var host = value && value.host;
+                    var key = host && host.hostKey;
+                    // 32 字节 Uint8Array 才是可用的已配对 hostKey；加密封装对象降级为重新配对。
+                    resolve(keyToBase64(key));
                   };
                   get.onerror = function () { db.close(); resolve(""); };
                 } catch (error) {
@@ -624,14 +650,11 @@ _BOOTSTRAP_TEMPLATE = """<!doctype html>
 
 
 def build_kettu_bootstrap_html(*, host_key: str, prefix: str) -> str:
-    """根导航引导页：已配对直接复连，否则请求一次性配对 payload 并跳转 /pair。"""
-    import json
-
+    """根导航引导页：32 字节 Uint8Array 公钥比对匹配后复连，否则请求配对 payload。"""
     normalized_prefix = "/" + str(prefix or "").strip("/")
     if normalized_prefix == "/":
         raise ValidationError("Kettu 代理前缀不能为空")
     host_json = json.dumps(str(host_key or ""), ensure_ascii=False).replace("</", "<\\/")
-    return (
-        _BOOTSTRAP_TEMPLATE.replace("__PREFIX_JSON__", json.dumps(normalized_prefix))
-        .replace("__HOST_KEY_JSON__", host_json)
+    return _BOOTSTRAP_TEMPLATE.replace("__PREFIX_JSON__", json.dumps(normalized_prefix)).replace(
+        "__HOST_KEY_JSON__", host_json
     )

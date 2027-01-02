@@ -248,7 +248,10 @@ function describeTarget(rawUrl) {
 }
 
 function redactSensitiveText(value) {
-  return String(value || '').replace(/(ticket=)[^&\s'"<>]+/gi, '$1***');
+  return String(value || '')
+    .replace(/(ticket=)[^&\s'"<>]+/gi, '$1***')
+    .replace(/(kettu\.sh\/pair#)[^\s'"<>]*/gi, '$1***')
+    .replace(/(\/pair#)[^\s'"<>]*/gi, '$1***');
 }
 
 function redactUrlForLog(rawUrl) {
@@ -259,7 +262,9 @@ function redactUrlForLog(rawUrl) {
 /** 取 URL 字符串对应的安全展示地址（不暴露 ticket 明文）。 */
 function sanitizeUrlForDisplay(rawUrl) {
   try {
-    const url = new URL(String(rawUrl || ''));
+    const text = String(rawUrl || '');
+    if (/\/pair#|kettu\.sh\/pair#/.test(text)) return redactUrlForLog(text);
+    const url = new URL(text);
     if (url.searchParams.has('ticket')) url.searchParams.set('ticket', '***');
     return url.toString();
   } catch {

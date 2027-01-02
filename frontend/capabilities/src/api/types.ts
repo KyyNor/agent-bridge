@@ -1594,6 +1594,9 @@ export interface KettuVersionStatus {
   binary: string
   binary_path: string
   installed: boolean
+  probe_ok: boolean
+  version_matched: boolean
+  archive_verified: boolean
   available: boolean
   version: string
   expected_version: string

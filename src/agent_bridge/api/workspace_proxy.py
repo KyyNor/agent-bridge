@@ -32,8 +32,6 @@ runtime，``/agent-workspace[-pi|-dshbot]-shared/**`` → 当前用户所属 Lin
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import json
 import logging
 import time
@@ -43,13 +41,23 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from agent_bridge.api.workspace_headers import (
+    WORKSPACE_ROUTE_HEADER as WORKSPACE_ROUTE_HEADER,
+    WORKSPACE_ROUTE_HEADER_VALUES as WORKSPACE_ROUTE_HEADER_VALUES,
+    _forward_headers_for_exchange, _forward_ws_headers, _header_value,
+    _is_same_origin_websocket, _kettu_pair_rejection, _origin_override,
+    _request_host, _request_overrides, _workspace_response_headers, _workspace_route_header,
+    rewrite_workspace_location as rewrite_workspace_location,
+)
+from agent_bridge.api.workspace_socket import pump_workspace_websocket
 from agent_bridge.api.dashboard_proxy import (
-    HOP_BY_HOP_HEADERS,
-    RESPONSE_HEADERS_TO_DROP,
-    _forward_headers,
     _proxy_stream_response,
 )
-from agent_bridge.core.domain import AgentBridgeError, BackendUnavailable
+from agent_bridge.core.domain import (
+    AgentBridgeError,
+    AuthenticationRequired,
+    BackendUnavailable,
+)
 from agent_bridge.server_runtime.server_process import WS_MAX_MESSAGE_BYTES
 from agent_bridge.agent_workspace.adapters import ADAPTERS
 from agent_bridge.agent_workspace.adapters.dshbot import (
@@ -67,12 +75,11 @@ from agent_bridge.agent_workspace.adapters.orca import (
 from agent_bridge.agent_workspace.adapters.pi import (
     PI_PERSONAL_PROXY_PREFIX as PI_PROXY_PREFIX,
     PI_SHARED_PROXY_PREFIX as PI_PROXY_SHARED_PREFIX,
-    PI_SESSION_COOKIE,
-    exchange_session_cookie,
 )
 from agent_bridge.agent_workspace.cookies import dsh_session_cookie_name
 from agent_bridge.agent_workspace.completion_sources import HTTP_SOURCES, WEBSOCKET_SOURCES
 from agent_bridge.agent_workspace.completions import CompletionInbox
+from agent_bridge.agent_workspace import web_mode
 from agent_bridge.agent_workspace.web_mode import (
     WEB_WORKSPACE_CLIENT_REQUIRED_REASON,
     is_isolated_client_user_agent,
@@ -101,7 +108,9 @@ _WS_CLOSE_TIMEOUT_SECONDS = 5.0
 # ``/api/remote.mux`` 会推送更大的帧（文件内容、大段输出），超限即以 1009 断开。
 # 浏览器侧由 uvicorn ``--ws-max-size`` 控制，两处共用 WS_MAX_MESSAGE_BYTES（64 MiB）。
 _EXCHANGE_TIMEOUT_SECONDS = 30.0
-
+# Kettu 长连接 WS 活动时间刷新节流与权限复核间隔；测试可覆盖。
+_WS_TOUCH_INTERVAL_SECONDS = 30.0
+_WS_REVALIDATE_INTERVAL_SECONDS = 20.0
 # Agent Bridge 自身占用的根路径前缀。工作台的逃逸路由（见 workspace_escape_path）
 # 必须让开这些前缀，避免抢走平台自己的接口与静态资源。
 RESERVED_PATH_PREFIXES = (
@@ -166,34 +175,6 @@ PROXY_PREFIX_ROUTES = {
 # 前缀按长度降序匹配：``/agent-workspace-pi-shared`` 必须先于
 # ``/agent-workspace-pi`` 命中，否则共享入口会被个人前缀抢先；dshbot 同理。
 _MATCHED_PREFIXES = sorted(PROXY_PREFIX_ROUTES, key=len, reverse=True)
-
-# 隔离客户端分区路由头：Kettu 前端以根路径（/、/pair、/assets、/channel、
-# /frame、/sandbox/plugin）请求，同一源站下由 Electron 分区注入该头确定性分流
-# 到对应 Kettu 个人/共享实例。头仅用于路由分流，绝不授予权限，转发上游前剥离。
-WORKSPACE_ROUTE_HEADER = "x-agentbridge-workspace-route"
-WORKSPACE_ROUTE_HEADER_VALUES = {
-    "kettu:personal": (WORKSPACE_AGENT_KETTU, WORKSPACE_SCOPE_PERSONAL),
-    "kettu:shared": (WORKSPACE_AGENT_KETTU, WORKSPACE_SCOPE_SHARED),
-}
-
-
-def _workspace_route_header(scope: Scope) -> tuple[str, str] | None:
-    value = (_header_value(scope, WORKSPACE_ROUTE_HEADER) or "").strip().lower()
-    return WORKSPACE_ROUTE_HEADER_VALUES.get(value)
-
-
-def _request_host(scope: Scope) -> str:
-    """浏览器请求 Host（用于 /frame/ CSP 回改写与同源判断）。"""
-    host = _header_value(scope, "host")
-    if host:
-        return host
-    server = scope.get("server") or ("", 0)
-    hostname = str(server[0] or "")
-    port = int(server[1] or 0)
-    if hostname and port:
-        return f"{hostname}:{port}"
-    return hostname
-
 
 def _resolve_runtime_service(service, agent: str):
     """按 agent 取工作台 runtime 服务。
@@ -309,133 +290,6 @@ def _same_authority_referer(scope: Scope, netloc: str) -> bool:
     return netloc.lower() == host.lower()
 
 
-def _header_value(scope: Scope, name: str) -> str | None:
-    wanted = name.encode("latin-1")
-    for raw_name, raw_value in scope.get("headers", []):
-        if bytes(raw_name).lower() == wanted:
-            return bytes(raw_value).decode("latin-1")
-    return None
-
-
-def _origin_override(scope: Scope, target: str) -> dict[str, str]:
-    """把浏览器 Origin 改写为上游 origin（无 Origin 时不注入）。
-
-    DSH 的 ``/api/**`` 浏览器信任栅栏要求 Host 为回环地址且 Origin 与之匹配，
-    透传 Agent Bridge 的 Origin 会被拒绝（403）。
-    """
-    if _header_value(scope, "origin") is None:
-        return {}
-    parts = urlsplit(target)
-    return {"origin": f"{parts.scheme}://{parts.netloc}"}
-
-
-def _browser_marker_override(scope: Scope) -> dict[str, str]:
-    """为缺少浏览器信号的请求补 ``Sec-Fetch-Site: same-origin``。
-
-    部分 DSH 插件（如 task-board）的控制面路由要求请求携带浏览器信号标记：
-    ``Sec-Fetch-Site: same-origin`` 或任意 ``Origin``。真实浏览器的同源请求
-    本就带其一；但 Safari/WebKit 不发 Fetch Metadata、重放工具也不会带，请求
-    会被插件栅栏以 403 拒绝。代理是这些请求的已认证入口（业务身份与 runtime
-    目标都由平台校验），因此在两种信号都缺席时补齐同源标记；浏览器已带值的
-    请求原样透传（含显式的 ``cross-site``，绝不改写成同源）。
-    """
-    if _header_value(scope, "sec-fetch-site") is not None:
-        return {}
-    if _header_value(scope, "origin") is not None:
-        return {}
-    return {"sec-fetch-site": "same-origin"}
-
-
-def _request_overrides(scope: Scope, target: str, adapter) -> dict[str, str | None]:
-    """通用请求头覆盖：Origin 改写 + 浏览器信号补齐 + Cookie 收敛到后端范围。
-
-    Cookie 过滤由 adapter 决定（DSH 保留 ``dsh-*``、Pi 保留 ``pi_*``），平台
-    会话与统计 Cookie 一律不透传。
-    """
-    authority = urlsplit(target).netloc
-    return {
-        **_origin_override(scope, target),
-        **_browser_marker_override(scope),
-        # 路由头仅用于代理分流，绝不透传给上游。
-        WORKSPACE_ROUTE_HEADER: None,
-        "cookie": adapter.filter_request_cookies(
-            _header_value(scope, "cookie"), authority=authority
-        ),
-    }
-
-
-def _forward_headers_for_exchange(scope: Scope, target: str) -> dict[str, str]:  # noqa: D401
-    """构造 token→Cookie 交换请求头：不带任何浏览器 Cookie。
-
-    交换必须从干净会话开始：真实 DSH 在命中旧会话 Cookie 时可能只回 303 而
-    不重新下发 Set-Cookie，代理因此检测不到新 Cookie、把 303 原样转回浏览器，
-    形成根导航的无限重定向。平台会话、统计等无关 Cookie 同样不进上游。
-    """
-    headers = _forward_headers(scope.get("headers", []), urlsplit(target).netloc)
-    headers.pop("cookie", None)
-    headers.update(_origin_override(scope, target))
-    return headers
-
-
-def _is_same_origin_websocket(scope: Scope) -> bool:
-    """WS 握手是否来自本站页面（Origin 与请求 Host 同 authority）。"""
-    origin = _header_value(scope, "origin")
-    if origin is None:
-        return False
-    origin_parts = urlsplit(origin)
-    host = _header_value(scope, "host") or str(scope.get("server", ("", 0))[0])
-    if not origin_parts.netloc:
-        return False
-    return origin_parts.netloc == host
-
-
-def rewrite_workspace_location(location: str, *, target: str, prefix: str = WORKSPACE_PROXY_PREFIX) -> str:
-    """把上游 Location 重写回 Workspace 前缀，浏览器不感知 DSH 端口。"""
-    parts = urlsplit(location)
-    target_parts = urlsplit(target)
-    if parts.scheme or parts.netloc:
-        if parts.scheme not in {"http", "https"} or parts.netloc != target_parts.netloc:
-            return location
-    path = parts.path or "/"
-    if path.startswith(f"{prefix}/") or path == prefix:
-        rewritten_path = path
-    elif path.startswith("/"):
-        rewritten_path = f"{prefix}{path}"
-    else:
-        rewritten_path = f"{prefix}/{path}"
-    return urlunsplit(("", "", rewritten_path, parts.query, parts.fragment))
-
-
-def _workspace_response_headers(
-    headers: httpx.Headers,
-    *,
-    target: str,
-    prefix: str = WORKSPACE_PROXY_PREFIX,
-    request_host: str = "",
-    rewrite_frame_csp: bool = False,
-) -> list[tuple[bytes, bytes]]:
-    upstream_netloc = urlsplit(target).netloc
-    rewritten: list[tuple[bytes, bytes]] = []
-    for name, value in headers.multi_items():
-        lower = name.lower().encode("latin-1")
-        if lower in RESPONSE_HEADERS_TO_DROP:
-            continue
-        if name.lower() == "location":
-            value = rewrite_workspace_location(value, target=target, prefix=prefix)
-        if (
-            rewrite_frame_csp
-            and request_host
-            and name.lower() == "content-security-policy"
-        ):
-            # Kettu /frame/ 沙箱 CSP 写死回环上游 netloc；坐落到平台 Host 才能
-            # 在反代下正常加载预览脚本，其余安全头（含 X-Frame-Options: DENY）保留。
-            value = value.replace(
-                f"{upstream_netloc}/frame/", f"{request_host}/frame/"
-            )
-        rewritten.append((name.encode("latin-1"), value.encode("latin-1")))
-    return rewritten
-
-
 def _session_cookie_pair(headers: httpx.Headers, authority: str) -> str | None:
     """从 DSH 响应中取出 ``dsh-auth-*`` 会话 Cookie 的 ``name=value``。"""
     name = dsh_session_cookie_name(authority)
@@ -519,45 +373,6 @@ def _redirect_target(location: str, *, target: str) -> tuple[str, str]:
 
 # 上游握手由 websockets client 自行生成；下游的握手/协商头必须剥离，
 # 避免重复的 Sec-WebSocket-Key 等导致上游 400。Cookie 需要透传给 DSH。
-_WS_HANDSHAKE_HEADERS = {
-    b"host",
-    b"origin",
-    b"sec-websocket-key",
-    b"sec-websocket-version",
-    b"sec-websocket-protocol",
-    b"sec-websocket-extensions",
-    b"sec-websocket-accept",
-}
-
-
-def _forward_ws_headers(scope: Scope, target: str, adapter) -> list[tuple[str, str]]:
-    """构造上游 WS 握手头：Host/Origin 指向目标，剥离握手与 hop-by-hop 头。
-
-    Cookie 收敛由 adapter 决定（DSH/DSHBOT 保留 ``dsh-*``、Pi 保留 ``pi_*``）：
-    会话 Cookie 必须透传给上游，但平台会话、统计等无关 Cookie 不进上游。
-    """
-    target_parts = urlsplit(target)
-    target_origin = f"{target_parts.scheme}://{target_parts.netloc}"
-    forwarded: list[tuple[str, str]] = [("host", target_parts.netloc)]
-    for name, value in scope.get("headers", []):
-        lower = bytes(name).lower()
-        if lower in HOP_BY_HOP_HEADERS or lower in _WS_HANDSHAKE_HEADERS:
-            continue
-        if lower == WORKSPACE_ROUTE_HEADER.encode("latin-1"):
-            continue
-        if lower == b"cookie":
-            cookies = adapter.filter_request_cookies(
-                bytes(value).decode("latin-1"), authority=target_parts.netloc
-            )
-            if cookies is None:
-                continue
-            forwarded.append(("cookie", cookies))
-            continue
-        forwarded.append((bytes(name).decode("latin-1"), bytes(value).decode("latin-1")))
-    forwarded.append(("origin", target_origin))
-    return forwarded
-
-
 class AgentWorkspaceProxyMiddleware:
     # 前缀外认领路径 → scope 的短期记忆，按 ``(user_id, path)`` 隔离：不同
     # 浏览器用户的认领互不可见，避免一个用户的 shared 工作台认领 ``/studio/``
@@ -580,6 +395,7 @@ class AgentWorkspaceProxyMiddleware:
         path = str(scope.get("path", ""))
         client_ok = is_isolated_client_user_agent(_header_value(scope, "user-agent"))
         route = match_workspace_route(path)
+        explicit_prefix_entry = route is not None
         header_route = None
         if route is None and client_ok and not is_reserved_path(path):
             # 确定性分区路由头：仅隔离客户端 UA 且非保留路径时生效；不改写
@@ -591,6 +407,9 @@ class AgentWorkspaceProxyMiddleware:
             agent, workspace_scope = header_route
             upstream_path = path
         else:
+            if path == "/channel":
+                await self._reject_access(send, receive, scope, 403, "缺少有效的 Kettu 分区路由头")
+                return
             escaped = self._resolve_escape_route(scope, self._current_user_id(scope))
             if escaped is None:
                 await self.app(scope, receive, send)
@@ -649,6 +468,20 @@ class AgentWorkspaceProxyMiddleware:
             await _send_plain(send, 404, b"Not Found")
             return
 
+        if not web_mode.WEB_WORKSPACE_ENABLED:
+            await self._reject_access(
+                send, receive, scope, 403, web_mode.WEB_WORKSPACE_DISABLED_REASON
+            )
+            return
+        runtime = _resolve_runtime_service(self.service, agent)
+        checker = getattr(runtime, "require_access_enabled", None)
+        if callable(checker):
+            try:
+                await asyncio.to_thread(checker)
+            except AgentBridgeError as exc:
+                await self._reject_access(send, receive, scope, exc.status_code, exc.message)
+                return
+
         if scope["type"] == "websocket":
             await self._proxy_websocket(
                 scope, receive, send, upstream_path, workspace_scope, agent
@@ -660,8 +493,22 @@ class AgentWorkspaceProxyMiddleware:
 
         from fastapi import Request
 
+        # Kettu 配对：方法、严格同源 Origin、分区范围一致性必须在
+        # _resolve_target() 之前校验，非法请求绝不触发 runtime 冷启动。
+        if upstream_path == getattr(adapter, "pair_path", None):
+            rejection = _kettu_pair_rejection(scope, workspace_scope)
+            if rejection is not None:
+                status_code, detail, extra_headers = rejection
+                await _send_json(
+                    send,
+                    status_code,
+                    {"detail": detail},
+                    headers=extra_headers or None,
+                )
+                return
+
         try:
-            identity = self.identity_resolver.resolve(Request(scope))
+            identity = self._resolve_request_identity(Request(scope), agent)
             user_id = identity.user_id
             target = await self._resolve_target(user_id, workspace_scope, agent)
         except AgentBridgeError as exc:
@@ -673,15 +520,16 @@ class AgentWorkspaceProxyMiddleware:
             )
             return
         request_host = _request_host(scope)
-        rewrite_frame_csp = (
-            agent == WORKSPACE_AGENT_KETTU and upstream_path.startswith("/frame/")
-        )
+        frame_prefix = getattr(adapter, "sandbox_frame_prefix", None)
+        rewrite_frame_csp = bool(frame_prefix and upstream_path.startswith(frame_prefix))
+        preserve_null_origin = rewrite_frame_csp
 
         # Kettu 同源一次性配对接口：由引导页调用，返回载荷后驻留配对进程。
-        if agent == WORKSPACE_AGENT_KETTU and upstream_path == "/_ab/pair":
+        if upstream_path == getattr(adapter, "pair_path", None):
             await self._handle_kettu_pair(
                 send,
                 scope,
+                runtime=runtime,
                 user_id=user_id,
                 workspace_scope=workspace_scope,
             )
@@ -689,8 +537,13 @@ class AgentWorkspaceProxyMiddleware:
 
         # 可选的后端根导航引导页：需要浏览器端持有一次性配对数据并改写
         # WebSocket endpoint 的后端（Orca / Kettu）由 adapter 返回引导 HTML；
-        # 其他后端不实现该钩子，按原流程转发。
-        if upstream_path == "/" and str(scope.get("method", "GET")) == "GET":
+        # 仅显式工作台前缀入口触发；经分区路由头访问的根路径 ``/`` 必须
+        # 透传给上游 Kettu index.html（否则引导页 location.replace("/") 循环）。
+        if (
+            explicit_prefix_entry
+            and upstream_path == "/"
+            and str(scope.get("method", "GET")) == "GET"
+        ):
             bootstrap = getattr(adapter, "browser_bootstrap_html", None)
             if callable(bootstrap):
                 try:
@@ -764,7 +617,12 @@ class AgentWorkspaceProxyMiddleware:
                     rewrite_frame_csp=rewrite_frame_csp,
                 ),
                 request_header_overrides={
-                    **_request_overrides(scope, target, adapter),
+                    **_request_overrides(
+                        scope,
+                        target,
+                        adapter,
+                        preserve_null_origin=preserve_null_origin,
+                    ),
                     "cookie": upstream_cookie,
                     **({"accept-encoding": "identity"} if observer else {}),
                 },
@@ -807,44 +665,56 @@ class AgentWorkspaceProxyMiddleware:
                 request_host=request_host,
                 rewrite_frame_csp=rewrite_frame_csp,
             ),
-            request_header_overrides=_request_overrides(scope, target, adapter),
+            request_header_overrides=_request_overrides(
+                scope, target, adapter, preserve_null_origin=preserve_null_origin
+            ),
         )
+
+    async def _reject_access(
+        self, send: Send, receive: Receive, scope: Scope, status_code: int, message: str
+    ) -> None:
+        if scope["type"] == "websocket":
+            connect_message = await receive()
+            if connect_message.get("type") == "websocket.connect":
+                await send({
+                    "type": "websocket.close",
+                    "code": 1008,
+                    "reason": message.encode()[:123].decode(errors="ignore") or "工作台不可访问",
+                })
+            return
+        await _send_plain(send, status_code, message.encode("utf-8"))
+
+    def _resolve_request_identity(self, request, agent: str):
+        """Kettu 使用严格 Web SSO（拒绝 CLI Header 与维护管理员 Cookie）。"""
+        if getattr(ADAPTERS.get(agent), "requires_web_sso", False):
+            strict = getattr(self.identity_resolver, "resolve_web_sso", None)
+            if not callable(strict):
+                raise AuthenticationRequired("未识别到有效的统一登录会话")
+            return strict(request)
+        return self.identity_resolver.resolve(request)
 
     async def _handle_kettu_pair(
         self,
         send: Send,
         scope: Scope,
         *,
+        runtime,
         user_id: str,
         workspace_scope: str,
     ) -> None:
         """处理 Kettu 引导页的一次性配对请求；payload 只返回一次且不写日志。"""
-        if str(scope.get("method", "GET")).upper() != "POST":
-            await _send_json(
-                send,
-                405,
-                {"detail": "Kettu 配对接口仅支持 POST"},
-                headers=[(b"allow", b"POST")],
-            )
-            return
-        origin = _header_value(scope, "origin")
-        host = _header_value(scope, "host") or ""
-        if origin is not None:
-            parsed = urlsplit(origin)
-            if not host or parsed.netloc.lower() != host.lower():
-                await _send_json(send, 403, {"detail": "拒绝跨站 Kettu 配对请求"})
-                return
-        if (_header_value(scope, "sec-fetch-site") or "").strip().lower() == "cross-site":
-            await _send_json(send, 403, {"detail": "拒绝跨站 Kettu 配对请求"})
-            return
-        runtime = _resolve_runtime_service(self.service, WORKSPACE_AGENT_KETTU)
         pair = getattr(runtime, "pair_payload", None)
         if not callable(pair):
             await _send_json(send, 503, {"detail": "Kettu 工作台暂不可用"})
             return
         try:
+            from starlette.requests import HTTPConnection
+
+            def check_session():
+                return self.identity_resolver.resolve_web_sso(HTTPConnection(scope)).user_id
+
             payload = await asyncio.to_thread(
-                pair, user_id, scope=workspace_scope
+                pair, user_id, scope=workspace_scope, check_session=check_session
             )
         except AgentBridgeError as exc:
             await _send_json(send, exc.status_code, {"detail": exc.message})
@@ -1162,7 +1032,7 @@ class AgentWorkspaceProxyMiddleware:
         self, user_id: str, workspace_scope: str, agent: str = WORKSPACE_AGENT_DSH
     ) -> str | None:
         runtime = _resolve_runtime_service(self.service, agent)
-        target = runtime.require_runtime_target(user_id, scope=workspace_scope)
+        target = await asyncio.to_thread(runtime.require_runtime_target, user_id, scope=workspace_scope)
         if target is not None:
             return target
         logger.info(
@@ -1222,8 +1092,9 @@ class AgentWorkspaceProxyMiddleware:
         from starlette.requests import HTTPConnection
 
         adapter = self._adapter_for(agent)
+        runtime = _resolve_runtime_service(self.service, agent)
         try:
-            identity = self.identity_resolver.resolve(HTTPConnection(scope))
+            identity = self._resolve_request_identity(HTTPConnection(scope), agent)
             user_id = identity.user_id
             target = await self._resolve_target(user_id, workspace_scope, agent)
         except AgentBridgeError as exc:
@@ -1265,7 +1136,29 @@ class AgentWorkspaceProxyMiddleware:
                     publish = self._completion_publisher(identity, agent, target)
                     if publish:
                         observer = source(publish)
-                await self._pump_websocket(upstream, receive, send, observer)
+                validate_ws = None
+                touch_ws = None
+                if getattr(adapter, "monitor_websocket_access", False):
+                    def validate_ws(*, touch=False):
+                        if not web_mode.WEB_WORKSPACE_ENABLED:
+                            return False
+                        current = self._resolve_request_identity(HTTPConnection(scope), agent)
+                        return current.user_id == user_id and runtime.require_runtime_target(
+                            user_id, scope=workspace_scope, touch=touch
+                        ) == target
+
+                    def touch_ws():
+                        if not validate_ws(touch=True):
+                            raise AuthenticationRequired("工作台授权或实例已变更")
+
+                await self._pump_websocket(
+                    upstream,
+                    receive,
+                    send,
+                    observer,
+                    validate_ws=validate_ws,
+                    touch_ws=touch_ws,
+                )
         except (WebSocketException, OSError, asyncio.TimeoutError) as exc:
             logger.warning(
                 "%s Workspace WebSocket 上游连接失败 user=%s url=%s 原因=%s",
@@ -1281,55 +1174,14 @@ class AgentWorkspaceProxyMiddleware:
                     "reason": f"无法连接 {adapter.display_name} 工作台",
                 })
 
-    async def _pump_websocket(self, upstream, receive: Receive, send: Send, observer=None) -> None:
-        """双向转发：任一方向结束即收尾，双向异常都关闭对端。"""
-
-        async def upstream_to_client() -> None:
-            async for message in upstream:
-                if observer is not None and isinstance(message, str):
-                    observer.server_frame(message)
-                if isinstance(message, str):
-                    await send({"type": "websocket.send", "text": message})
-                else:
-                    await send({"type": "websocket.send", "bytes": message})
-
-        downstream_code: dict[str, int] = {"code": 1000}
-
-        async def client_to_upstream() -> None:
-            while True:
-                message = await receive()
-                if message["type"] == "websocket.receive":
-                    data = message.get("bytes")
-                    if data is None:
-                        text = str(message.get("text") or "")
-                        if observer is not None:
-                            observer.client_frame(text)
-                        await upstream.send(text)
-                    else:
-                        await upstream.send(data)
-                elif message["type"] == "websocket.disconnect":
-                    downstream_code["code"] = int(message.get("code") or 1000)
-                    return
-
-        tasks = [
-            asyncio.create_task(upstream_to_client(), name="dsh-ws-upstream-to-client"),
-            asyncio.create_task(client_to_upstream(), name="dsh-ws-client-to-upstream"),
-        ]
-        try:
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                task.result()
-        except Exception:
-            logger.info("Workspace WebSocket 连接结束", exc_info=True)
-        finally:
-            with suppress(Exception):
-                await send({
-                    "type": "websocket.close",
-                    "code": downstream_code["code"],
-                })
+    async def _pump_websocket(self, upstream, receive, send, observer=None, *,
+                              validate_ws=None, touch_ws=None):
+        await pump_workspace_websocket(
+            upstream, receive, send, observer,
+            validate_ws=validate_ws, touch_ws=touch_ws,
+            touch_interval=_WS_TOUCH_INTERVAL_SECONDS,
+            revalidate_interval=_WS_REVALIDATE_INTERVAL_SECONDS,
+        )
 
 
 def _target_origin(target: str) -> str:

@@ -13,25 +13,27 @@ daemon、Web 客户端（``web/``）、``viewers/`` 与内置 Node 运行时，�
 
 from __future__ import annotations
 
+import base64
+import os
 import re
+import stat
+from pathlib import Path
 import shlex
 import string
 
 from agent_bridge.core.domain import ValidationError
 
 KETTU_VERSION = "0.2.4"
-KETTU_DAEMON_LINUX_X64_SHA256 = (
-    "58e64ac7b3e5f2fa973596a7d14176d9a83f7bbee25d43beb4d3d7e792566bdd"
-)
-KETTU_DAEMON_LINUX_ARM64_SHA256 = (
-    "45b7f49422572d5b142824bcd7f7bec14ba2308c8202405112826c92164e3b3e"
-)
+KETTU_DAEMON_LINUX_X64_SHA256 = "58e64ac7b3e5f2fa973596a7d14176d9a83f7bbee25d43beb4d3d7e792566bdd"
+KETTU_DAEMON_LINUX_ARM64_SHA256 = "45b7f49422572d5b142824bcd7f7bec14ba2308c8202405112826c92164e3b3e"
 DEFAULT_KETTU_COMMAND = "kettu run"
 # 命令模板支持的占位符：端口可选（主要是环境变量传入）。
 COMMAND_PLACEHOLDERS = ("port",)
 _VALIDATION_PORT = 49050
 
-_PAIR_PAYLOAD_RE = re.compile(r"kettu\.sh/pair#([A-Za-z0-9_\-]+)")
+MIN_KETTU_PAIR_PAYLOAD_LENGTH = 65
+MAX_KETTU_PAIR_PAYLOAD_LENGTH = 8192
+_PAIR_PAYLOAD_RE = re.compile(r"(?<!\S)https://kettu\.sh/pair#([A-Za-z0-9_-]+)(?=\s|$)")
 _PAIR_FRAGMENT_RE = re.compile(r"(/pair#)[^\s\"'<>]+")
 _PAIR_URL_RE = re.compile(r"https?://[^\s\"'<>]*kettu\.sh/pair#[^\s\"'<>]*")
 
@@ -44,13 +46,31 @@ def redact_kettu_secrets(text: str) -> str:
     return value
 
 
-def extract_kettu_pair_payload(text: str) -> str | None:
-    """从 ``kettu pair --link --yes`` 输出中提取一次性配对 payload（base64url）。"""
-    match = _PAIR_PAYLOAD_RE.search(str(text or ""))
-    if match is None:
+def validate_kettu_pair_payload(value: str) -> str | None:
+    """校验一次性配对 payload：至少 65 字节且仅含 base64url 字母表字符。"""
+    payload = str(value or "").strip()
+    if not payload or not (MIN_KETTU_PAIR_PAYLOAD_LENGTH <= len(payload) <= MAX_KETTU_PAIR_PAYLOAD_LENGTH):
         return None
-    payload = match.group(1).strip()
-    return payload or None
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", payload):
+        return None
+    try:
+        decoded = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    except ValueError:
+        return None
+    if len(decoded) < MIN_KETTU_PAIR_PAYLOAD_LENGTH:
+        return None
+    if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != payload:
+        return None
+    return payload
+
+
+def extract_kettu_pair_payload(text: str) -> str | None:
+    """从完整输出行中提取一次性配对 payload（base64url，至少 65 字节）。"""
+    for match in _PAIR_PAYLOAD_RE.finditer(str(text or "")):
+        payload = validate_kettu_pair_payload(match.group(1))
+        if payload:
+            return payload
+    return None
 
 
 def normalize_kettu_command(value: str) -> str:
@@ -66,33 +86,22 @@ def normalize_kettu_command(value: str) -> str:
     try:
         parsed = list(string.Formatter().parse(command))
     except ValueError as exc:
-        raise ValidationError(
-            f"Kettu 启动命令模板花括号不匹配：{command!r}"
-        ) from exc
+        raise ValidationError(f"Kettu 启动命令模板花括号不匹配：{command!r}") from exc
     for _, field_name, format_spec, conversion in parsed:
         if field_name is None:
             continue
         if field_name not in COMMAND_PLACEHOLDERS:
-            raise ValidationError(
-                f"Kettu 启动命令模板只支持 {{port}} 占位符，"
-                f"检测到：{field_name or '{}'}"
-            )
+            raise ValidationError(f"Kettu 启动命令模板只支持 {{port}} 占位符，检测到：{field_name or '{}'}")
         if format_spec or conversion:
-            raise ValidationError(
-                f"Kettu 启动命令模板只能使用字面 {{port}} 占位符：{command!r}"
-            )
+            raise ValidationError(f"Kettu 启动命令模板只能使用字面 {{port}} 占位符：{command!r}")
     try:
         rendered = command.format(port=_VALIDATION_PORT)
     except (KeyError, IndexError, ValueError) as exc:
-        raise ValidationError(
-            f"Kettu 启动命令模板不合法：{command!r}（仅支持 {{port}} 占位符）"
-        ) from exc
+        raise ValidationError(f"Kettu 启动命令模板不合法：{command!r}（仅支持 {{port}} 占位符）") from exc
     try:
         parts = shlex.split(rendered)
     except ValueError as exc:
-        raise ValidationError(
-            f"Kettu 启动命令模板引号不匹配：{command!r}"
-        ) from exc
+        raise ValidationError(f"Kettu 启动命令模板引号不匹配：{command!r}") from exc
     if not parts or not parts[0]:
         raise ValidationError(f"Kettu 启动命令模板不合法：{command!r}")
     return command
@@ -104,15 +113,11 @@ def render_kettu_command(template: str, port: int) -> list[str]:
     try:
         rendered = command.format(port=port)
     except (KeyError, IndexError, ValueError) as exc:
-        raise ValidationError(
-            f"Kettu 启动命令模板不合法：{template!r}（仅支持 {{port}} 占位符）"
-        ) from exc
+        raise ValidationError(f"Kettu 启动命令模板不合法：{template!r}（仅支持 {{port}} 占位符）") from exc
     try:
         parts = shlex.split(rendered)
     except ValueError as exc:
-        raise ValidationError(
-            f"Kettu 启动命令模板引号不匹配：{template!r}"
-        ) from exc
+        raise ValidationError(f"Kettu 启动命令模板引号不匹配：{template!r}") from exc
     if not parts or not parts[0]:
         raise ValidationError(f"Kettu 启动命令模板不合法：{template!r}")
     return parts
@@ -122,3 +127,45 @@ def kettu_binary_from_command(template: str) -> str:
     """取模板首个 token 作为 ``kettu`` 可执行文件（``pair`` 子命令复用）。"""
     parts = render_kettu_command(template, _VALIDATION_PORT)
     return parts[0]
+
+
+def trusted_kettu_executable(path: Path) -> bool:
+    """按顺序检查每级父目录、每跳软链及最终文件。禁止从可写目录替换探测命令。"""
+    if not path.is_absolute():
+        return False
+    owners = {0, os.geteuid()}
+    pending = list(path.parts[1:])
+    current = Path("/")
+    links = 0
+    try:
+        while pending:
+            part = pending.pop(0)
+            if part == "..":
+                current = current.parent
+                continue
+            candidate = current / part
+            info = candidate.lstat()
+            if info.st_uid not in owners:
+                return False
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > 40:
+                    return False
+                target = candidate.readlink()
+                if target.is_absolute():
+                    current = Path("/")
+                    pending[:0] = target.parts[1:]
+                else:
+                    pending[:0] = target.parts
+                continue
+            if not pending:
+                return stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022 and os.access(candidate, os.X_OK)
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+            # /tmp 等粘滞目录下，每个已存在的子项仍需归属可信用户。
+            if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+                return False
+            current = candidate
+    except OSError:
+        return False
+    return False

@@ -208,7 +208,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                         if profile_changed
                         else ("小组或 Linux 映射变更" if group_changed else "启动超时或进程退出"),
                     )
-                    self._stop_state(state, scope, runtime_key)
+                    self._stop_before_restart(state, scope, runtime_key)
 
             state = self._start_runtime(
                 normalized_user,
@@ -309,7 +309,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 # 后端在启动时加载注入配置。旧进程即使看到磁盘上的新 token，
                 # MCP client 仍可能持有旧 token；重签前必须停止旧进程。
                 if state:
-                    self._stop_state(state, WORKSPACE_SCOPE_PERSONAL, normalized_user)
+                    self._stop_before_restart(state, WORKSPACE_SCOPE_PERSONAL, normalized_user)
                 capability = self.capabilities.issue(
                     user_id=normalized_user,
                     profile_key=cleaned_profile,
@@ -609,7 +609,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             runtime_key = self._runtime_key(scope, user_id, linux_user)
         identity = resolve_linux_identity(linux_user, self._passwd_lookup)
         runtime_owner = linux_user if scope == WORKSPACE_SCOPE_SHARED else user_id
-        config_dir = self.adapter.config_dir(identity, runtime_owner)
+        config_dir = self.adapter.config_dir(identity, runtime_owner, scope=scope)
         port = self._available_port()
         model_binding = self._configs.model_binding_for(group_key)
         log_path = self._log_path(scope, runtime_key)
@@ -693,19 +693,35 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             # 代理首访鉴权所需的秘密：只落 0600 状态文件，不进日志/用户态响应。
             state["auth_secret"] = plan.auth_secret
         self._processes[int(process.pid)] = process
-        self._write_state(scope, runtime_key, state)
+        try:
+            self._write_state(scope, runtime_key, state)
+            ready = self._wait_until_ready(
+                port, process=process, timeout=plan.startup_timeout_seconds, state=state
+            )
+        except Exception:
+            self._stop_state(state, scope, runtime_key)
+            raise
 
-        if not self._wait_until_ready(
-            port, process=process, timeout=plan.startup_timeout_seconds, state=state
-        ):
+        if not ready:
             exit_code = process.poll()
             tail = "" if redact_startup_failure else self._tail_log(log_path)
-            self._terminate_pid(
+            terminated = self._terminate_pid(
                 int(process.pid),
                 grace_seconds=self.adapter.stop_grace_seconds,
                 mark=mark,
             )
-            self._remove_state(scope, runtime_key)
+            if (
+                not terminated or getattr(self.adapter, "require_clean_stop_before_restart", False)
+            ) and self._runtime_has_live_processes(int(process.pid), mark):
+                logger.warning(
+                    "%s Runtime 启动失败后未能确认进程退出，保留状态等待回收 scope=%s runtime=%s pid=%s",
+                    self.adapter.display_name,
+                    scope,
+                    runtime_key,
+                    process.pid,
+                )
+            else:
+                self._remove_state(scope, runtime_key)
             if redact_startup_failure:
                 if exit_code is not None:
                     raise WorkspaceStartupError("candidate_exited", returncode=exit_code)
@@ -728,6 +744,12 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             time.monotonic() - total_started,
         )
         return state
+
+    def _stop_before_restart(self, state: dict[str, Any], scope: str, runtime_key: str) -> None:
+        self._stop_state(state, scope, runtime_key)
+        # 已自然退出的实例可能不需要发信号，以清理后是否保留状态作为重启依据。
+        if getattr(self.adapter, "require_clean_stop_before_restart", False) and self._read_state(scope, runtime_key):
+            raise ValidationError(f"{self.adapter.display_name} 工作台旧进程或配置未清理完成，无法重启，请稍后重试")
 
     def _stop_state(self, state: dict[str, Any], scope: str, runtime_key: str) -> bool:
         pid = int(state.get("pid") or 0)
@@ -762,6 +784,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             if result is False:
                 cleanup_ok = False
         except Exception:
+            cleanup_ok = False
             logger.warning(
                 "%s Runtime 停止后清理注入失败 scope=%s runtime=%s",
                 self.adapter.display_name,

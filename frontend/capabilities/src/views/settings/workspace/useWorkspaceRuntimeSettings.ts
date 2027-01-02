@@ -309,16 +309,20 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
     }
   }
 
+  let probeGeneration = 0
   async function loadKettuVersion() {
+    const generation = ++probeGeneration
     state.kettuVersionLoading = true
     state.kettuVersionError = ''
     try {
-      state.kettuVersion = await api.getKettuVersion()
+      const status = await api.getKettuVersion()
+      if (generation === probeGeneration) state.kettuVersion = status
     } catch (error: any) {
+      if (generation !== probeGeneration) return
       state.kettuVersion = null
       state.kettuVersionError = error?.message || '无法检查 Kettu 安装状态'
     } finally {
-      state.kettuVersionLoading = false
+      if (generation === probeGeneration) state.kettuVersionLoading = false
     }
   }
 
@@ -442,8 +446,14 @@ export function useWorkspaceRuntimeSettings(): WorkspaceRuntimeContext {
         buildWorkspaceRuntimeUpdate(currentDraft(), state.runtimeConfig?.edit_token),
       )
       // applyConfig 用服务端响应刷新 edit_token、基线快照与 model_sync_api_key_set 等状态。
+      const kettuChanged = saved.kettu_command !== state.runtimeConfig?.kettu_command
+        || saved.kettu_enabled !== state.runtimeConfig?.kettu_enabled
       applyConfig(saved)
-      state.runtimeMessage = '运行配置已保存，下次启动工作台时生效'
+      if (kettuChanged) {
+        state.kettuVersion = null
+        await loadKettuVersion()
+      }
+      state.runtimeMessage = '运行配置已保存'
       return true
     } catch (error: any) {
       state.runtimeSaveError = error?.message || '保存失败'

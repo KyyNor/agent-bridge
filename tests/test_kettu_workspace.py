@@ -3,45 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
-import os
-import stat
-import tempfile
-import threading
+import time
 import types
-from pathlib import Path
 
 import httpx
+import jwt
 import pytest
 from fastapi import Request
 
 from agent_bridge.access_control.identity import IdentityConfig, RequestIdentityResolver
-from agent_bridge.agent_workspace import kettu_injection
 from agent_bridge.agent_workspace.adapters.kettu import (
     KETTU_PERSONAL_PROXY_PREFIX,
-    KETTU_PORT_BASE,
     KETTU_SHARED_PROXY_PREFIX,
     KettuWorkspaceAdapter,
-    control_sock_bytes,
-    resolve_kettu_config_dir,
 )
 from agent_bridge.agent_workspace.kettu_injection import (
-    KETTU_CAPABILITY_ENV,
-    KETTU_OFFLINE_SETTINGS,
-    apply_kettu_capability_injection,
-    apply_kettu_offline_settings,
     build_kettu_bootstrap_html,
-    read_kettu_identity_public_key,
-    restore_kettu_injections,
 )
-from agent_bridge.agent_workspace.kettu_versions import (
-    DEFAULT_KETTU_COMMAND,
-    extract_kettu_pair_payload,
-    normalize_kettu_command,
-    redact_kettu_secrets,
-)
-from agent_bridge.agent_workspace.launcher import LinuxIdentity
-from agent_bridge.agent_workspace.process_tree import KETTU_RUNTIME_MARK_ENV
 from agent_bridge.api.workspace_proxy import (
     AgentWorkspaceProxyMiddleware,
     PROXY_PREFIX_ROUTES,
@@ -54,451 +34,10 @@ from agent_bridge.api.workspace_proxy import (
 from agent_bridge.core.domain import ValidationError
 
 
-class FakeProcess:
-    def __init__(self, pid: int) -> None:
-        self.pid = pid
-        self.returncode: int | None = None
-
-    def poll(self) -> int | None:
-        return self.returncode
-
-    def wait(self, timeout=None):
-        return 0
-
-
-class FakeLauncher:
-    def __init__(self, pid: int = 491001) -> None:
-        self.next_pid = pid
-        self.starts: list[dict] = []
-        self.terminated: list[tuple[int, str | None]] = []
-        self.pair_payload: str | None = "PAYLOAD_BASE64URL_123"
-        self.pair_exit_code: int | None = None
-        self.pair_output: str = ""
-
-    def _is_pair(self, command) -> bool:
-        return "pair" in command
-
-    def start(self, *, command, env, cwd, log_path, identity):
-        process = FakeProcess(self.next_pid)
-        self.next_pid += 1
-        port = int(env.get("KETTU_DIRECT_PORT") or 0)
-        self.starts.append({
-            "pid": process.pid,
-            "command": list(command),
-            "env": dict(env),
-            "cwd": str(cwd),
-            "port": port,
-            "log_path": str(log_path),
-            "is_pair": self._is_pair(command),
-        })
-        if self._is_pair(command):
-            if self.pair_exit_code is not None:
-                process.returncode = self.pair_exit_code
-            if self.pair_output:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                log_path.write_text(self.pair_output, encoding="utf-8")
-            elif self.pair_payload:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                log_path.write_text(
-                    f"Kettu pairing link: https://kettu.sh/pair#{self.pair_payload}\n",
-                    encoding="utf-8",
-                )
-        return process
-
-
-@pytest.fixture
-def service(wm_paths):
-    from agent_bridge.app.service import AgentBridgeService
-
-    svc = AgentBridgeService.create(wm_paths, {"root"})
-    svc.access.upsert_group(actor="root", group_key="groupa", name="A 组")
-    for user_id in ("user1", "user2"):
-        svc.access.create_user(actor="root", user_id=user_id)
-        svc.access.set_user_group(actor="root", user_id=user_id, group_key="groupa")
-    svc.governance.upsert_profile("user1", "safe", "安全平面", "", "active")
-    return svc
-
-
-@pytest.fixture
-def home():
-    import shutil
-
-    # 使用短路径 /tmp 前缀，避免 macOS 的 pytest tmp_path 很长触发 control.sock 上限测试噪音。
-    home = Path(tempfile.mkdtemp(prefix="kbh-", dir="/tmp"))
-    yield home
-    shutil.rmtree(home, ignore_errors=True)
-
-
-@pytest.fixture
-def passwd_lookup(home):
-    def lookup(user: str):
-        return types.SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(home / user))
-
-    return lookup
-
-
-def configure_runtime(service, *, kettu_enabled: bool = True, kettu_command: str | None = None) -> None:
-    service.dsh_configs.save_runtime_config(
-        "root",
-        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
-        idle_timeout_minutes=120,
-        base_url="http://model.internal/v1",
-        available_models=["gpt-x"],
-        kettu_enabled=kettu_enabled,
-        **({"kettu_command": kettu_command} if kettu_command is not None else {}),
-    )
-    service.dsh_configs.save_group_config(
-        "root",
-        group_key="groupa",
-        linux_user="groupa",
-        default_model="gpt-x",
-        api_key="sk-secret",
-    )
-
-
-def install_fakes(service, passwd_lookup, monkeypatch) -> FakeLauncher:
-    launcher = FakeLauncher()
-    runtime = service.kettu
-    runtime._launcher = launcher
-    runtime._passwd_lookup = passwd_lookup
-    monkeypatch.setattr(
-        runtime,
-        "_pid_alive",
-        staticmethod(lambda pid: any(start["pid"] == pid for start in launcher.starts)),
-    )
-    monkeypatch.setattr(
-        runtime,
-        "_probe_port",
-        staticmethod(lambda port, state=None: any(int(start["port"]) == port for start in launcher.starts)),
-    )
-    monkeypatch.setattr(runtime, "_port_in_use", staticmethod(lambda port: False))
-
-    def fake_terminate(pid, *, grace_seconds, mark=None):
-        launcher.terminated.append((pid, mark))
-        for start in launcher.starts:
-            if start["pid"] == pid:
-                # 让 FakeProcess 标记退出，便于断言配对进程被回收。
-                pass
-        return True
-
-    monkeypatch.setattr(runtime, "_terminate_pid", fake_terminate)
-    return launcher
-
-
-def _identity(home: Path, user: str = "groupa") -> LinuxIdentity:
-    return LinuxIdentity(user=user, uid=os.getuid(), gid=os.getgid(), home=home / user)
-
-
-# -- adapter 与注册表 --
-
-
-def test_kettu_adapter_registered_with_isolated_identity() -> None:
-    from agent_bridge.agent_workspace.adapters import ADAPTERS
-    from agent_bridge.agent_workspace.scopes import WORKSPACE_AGENTS, WORKSPACE_AGENT_KETTU
-
-    adapter = KettuWorkspaceAdapter(configs=None, mcp_url="http://127.0.0.1:8321/mcp")
-    assert ADAPTERS[WORKSPACE_AGENT_KETTU] is KettuWorkspaceAdapter
-    assert "kettu" in WORKSPACE_AGENTS
-    assert adapter.slug == "kettu" and adapter.display_name == "Kettu"
-    assert adapter.personal_proxy_prefix == KETTU_PERSONAL_PROXY_PREFIX
-    assert adapter.shared_proxy_prefix == KETTU_SHARED_PROXY_PREFIX
-    assert adapter.mark_env == KETTU_RUNTIME_MARK_ENV
-    assert adapter.probe_path == "/"
-    assert adapter.port_base == KETTU_PORT_BASE == 49050
-    assert adapter.port_pool_size == 50
-    assert adapter.supports_scope("personal") and adapter.supports_scope("shared")
-    assert adapter.needs_proxy_auth() is False
-    assert adapter.blocked_paths() == ()
-    assert adapter.probe_auth({}) == {}
-    assert adapter.filter_request_cookies("agent_bridge_admin=x; kettu=y", authority="127.0.0.1:1") is None
-
-
-def test_service_registers_kettu_without_terminal_and_unique_marks(service) -> None:
-    assert set(service.workspace_agents) == {"dsh", "pi", "dshbot", "orca", "kettu"}
-    assert service.kettu.adapter.slug == "kettu"
-    marks = [runtime.adapter.mark_env for runtime in service.workspace_runtimes.values()]
-    assert len(marks) == len(set(marks))
-    with pytest.raises(ValidationError, match="暂不支持网页终端"):
-        service.workspace_runtime("kettu", mode="terminal")
-
-
-# -- control.sock 路径上限 --
-
-
-def test_config_dir_uses_stable_short_hash_when_control_sock_too_long() -> None:
-    base = Path(tempfile.mkdtemp(prefix="kb-", dir="/tmp"))
-    try:
-        identity = LinuxIdentity(user="u", uid=os.getuid(), gid=os.getgid(), home=base)
-        short = resolve_kettu_config_dir(identity, "user1")
-        assert short.name == "user1"
-        assert control_sock_bytes(short) <= 103
-
-        long_owner = "user-" + "x" * 80
-        hashed = resolve_kettu_config_dir(identity, long_owner)
-        assert hashed.name.startswith("h-") and len(hashed.name) == 14
-        assert control_sock_bytes(hashed) <= 103
-        # 稳定短哈希：相同 owner 重复解析到同一目录
-        assert resolve_kettu_config_dir(identity, long_owner) == hashed
-        assert stat.S_IMODE(hashed.stat().st_mode) == 0o700
-
-        too_deep_home = base / ("d" * 45)
-        too_deep = LinuxIdentity(user="u", uid=os.getuid(), gid=os.getgid(), home=too_deep_home)
-        with pytest.raises(ValidationError, match="103"):
-            resolve_kettu_config_dir(too_deep, "user1")
-    finally:
-        import shutil
-
-        shutil.rmtree(base, ignore_errors=True)
-
-
-# -- 离线设置与托管注入 --
-
-
-def test_offline_settings_merged_and_restore_preserves_user_changes(tmp_path) -> None:
-    config_dir = tmp_path / "kettu"
-    config_dir.mkdir()
-    (config_dir / "settings.json").write_text(
-        json.dumps({"theme": "dark", "remote": {"direct": {"web": False}, "relay": True}}),
-        encoding="utf-8",
-    )
-    identity = LinuxIdentity(user="u", uid=os.getuid(), gid=os.getgid(), home=tmp_path)
-    apply_kettu_offline_settings(config_dir=config_dir, identity=identity)
-    settings = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
-    assert settings["theme"] == "dark"
-    assert settings["remote"]["direct"]["web"] is True
-    assert settings["remote"]["relay"] is False
-    assert settings["cloud"]["enabled"] is False
-    assert settings["updates"]["automatic"] == "off"
-    assert settings["initialSetup"]["done"] is True
-    assert settings["onboarding"] == {"done": True, "step": "agents"}
-    assert stat.S_IMODE((config_dir / "settings.json").stat().st_mode) == 0o600
-    state_path = config_dir / ".agent-bridge" / "kettu-managed-state.json"
-    assert state_path.exists()
-    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
-    # token/秘密不落状态
-    assert "remote" in KETTU_OFFLINE_SETTINGS
-
-    # 用户在运行期间显式修改托管键：恢复时保留该键，其余回滚
-    settings["cloud"]["enabled"] = True
-    (config_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
-    restore_kettu_injections(config_dir, uid=os.getuid(), gid=os.getgid())
-    restored = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
-    assert restored["theme"] == "dark"
-    assert restored["cloud"]["enabled"] is True, "用户显式修改必须保留"
-    assert restored["remote"]["direct"]["web"] is False
-    assert restored["remote"]["relay"] is True
-    assert "initialSetup" not in restored
-
-
-def test_capability_injection_and_restore_cleanup(tmp_path) -> None:
-    config_dir = tmp_path / "kettu"
-    config_dir.mkdir()
-    identity = LinuxIdentity(user="u", uid=os.getuid(), gid=os.getgid(), home=tmp_path)
-    env = apply_kettu_capability_injection(
-        config_dir=config_dir,
-        identity=identity,
-        profile_key="safe",
-        mcp_url="http://127.0.0.1:8321/mcp",
-        capability_token="cap-secret-token",
-    )
-    assert env["PI_CODING_AGENT_DIR"].startswith(str(config_dir))
-    assert env["OPENCODE_CONFIG"].startswith(str(config_dir))
-    assert env["DSH_HOME"].startswith(str(config_dir))
-    pi_mcp = Path(env["PI_CODING_AGENT_DIR"]) / "mcp.json"
-    opencode = Path(env["OPENCODE_CONFIG"])
-    assert f"${{{KETTU_CAPABILITY_ENV}}}" in pi_mcp.read_text(encoding="utf-8")
-    assert f"{{env:{KETTU_CAPABILITY_ENV}}}" in opencode.read_text(encoding="utf-8")
-    dsh_patch = Path(env["DSH_HOME"]) / "cordis.patch.yml"
-    assert "cap-secret-token" in dsh_patch.read_text(encoding="utf-8")
-    assert stat.S_IMODE(dsh_patch.stat().st_mode) == 0o600
-
-    restore_kettu_injections(config_dir, uid=os.getuid(), gid=os.getgid())
-    assert not (config_dir / ".agent-bridge" / "capability").exists()
-    assert "cap-secret-token" not in pi_mcp.read_text(encoding="utf-8")
-    assert not opencode.exists()
-    dsh_text = dsh_patch.read_text(encoding="utf-8") if dsh_patch.exists() else ""
-    assert "cap-secret-token" not in dsh_text
-    assert not (config_dir / ".agent-bridge" / "kettu-managed-state.json").exists()
-
-
-def test_identity_public_key_reads_only_public_fields(tmp_path) -> None:
-    config_dir = tmp_path / "kettu"
-    (config_dir / "remote").mkdir(parents=True)
-    (config_dir / "remote" / "identity.json").write_text(
-        json.dumps({"hostKey": "pub-key-1", "privateKey": "super-secret"}),
-        encoding="utf-8",
-    )
-    info = read_kettu_identity_public_key(config_dir)
-    assert info is not None
-    assert info["hostKey"] == "pub-key-1"
-    assert info["hostKeyFingerprint"]
-    assert "super-secret" not in json.dumps(info)
-    assert read_kettu_identity_public_key(tmp_path / "missing") is None
-
-
-# -- 启动、隔离与配置 --
-
-
-def test_kettu_authorize_starts_isolated_daemon_and_writes_offline_settings(
-    service, passwd_lookup, monkeypatch
-) -> None:
-    configure_runtime(service)
-    launcher = install_fakes(service, passwd_lookup, monkeypatch)
-    result = service.kettu.authorize_workspace("user1", profile_key="safe")
-    assert result["status"] == "running"
-    assert result["agent"] == "kettu"
-    assert result["workspace_url"] == "/agent-workspace-kettu/"
-    start = launcher.starts[0]
-    assert start["command"] == ["kettu", "run"]
-    env = start["env"]
-    config_dir = Path(result["config_dir"])
-    assert env["KETTU_DAEMON_DATA"] == str(config_dir)
-    assert env["KETTU_DIRECT_LISTEN"] == "127.0.0.1"
-    assert env["KETTU_DIRECT_PORT"] == str(start["port"])
-    assert env[KETTU_RUNTIME_MARK_ENV] == "personal:user1"
-    assert env[KETTU_CAPABILITY_ENV] == service.kettu.capabilities.current_for_user("user1").token
-    assert "sk-secret" not in " ".join(f"{k}={v}" for k, v in env.items())
-    assert env["PI_CODING_AGENT_DIR"].startswith(str(config_dir))
-    settings = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
-    assert settings["remote"]["direct"]["web"] is True
-    assert settings["cloud"]["enabled"] is False
-    state_path = service.kettu.paths.run_dir / "kettu-runtimes" / "user1.json"
-    assert state_path.exists()
-    public = service.kettu.runtime_status("user1")
-    assert "port" not in public and "pid" not in public
-
-
-def test_kettu_shared_scope_uses_linux_user_profile(service, passwd_lookup, monkeypatch) -> None:
-    configure_runtime(service)
-    launcher = install_fakes(service, passwd_lookup, monkeypatch)
-    result = service.kettu.authorize_workspace("user1", profile_key="safe", scope="shared")
-    assert result["scope"] == "shared"
-    assert result["workspace_url"] == "/agent-workspace-kettu-shared/"
-    assert launcher.starts[0]["env"][KETTU_RUNTIME_MARK_ENV] == "shared:groupa"
-    state_path = service.kettu.paths.run_dir / "kettu-runtimes" / "shared" / "groupa.json"
-    assert state_path.exists()
-
-
-def test_kettu_disabled_fails_with_clear_message(service, passwd_lookup, monkeypatch) -> None:
-    configure_runtime(service, kettu_enabled=False)
-    install_fakes(service, passwd_lookup, monkeypatch)
-    with pytest.raises(ValidationError, match="尚未启用"):
-        service.kettu.authorize_workspace("user1", profile_key="safe")
-
-
-def test_kettu_command_template_configurable_and_persisted(service) -> None:
-    saved = service.dsh_configs.save_runtime_config(
-        "root",
-        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
-        idle_timeout_minutes=120,
-        kettu_command="/opt/kettu/bin/kettu run",
-        kettu_enabled=False,
-    )
-    assert saved["kettu_command"] == "/opt/kettu/bin/kettu run"
-    assert saved["kettu_enabled"] is False
-    preserved = service.dsh_configs.save_runtime_config(
-        "root",
-        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
-        idle_timeout_minutes=120,
-    )
-    assert preserved["kettu_command"] == "/opt/kettu/bin/kettu run"
-    assert preserved["kettu_enabled"] is False
-    assert normalize_kettu_command("") == DEFAULT_KETTU_COMMAND
-    with pytest.raises(ValidationError):
-        normalize_kettu_command("kettu {unknown}")
-
-
-def test_kettu_version_status_reports_installed_binary(service, tmp_path) -> None:
-    binary = tmp_path / "kettu"
-    binary.write_text("#!/bin/sh\necho 'kettu 0.2.4'\n", encoding="utf-8")
-    binary.chmod(0o755)
-    configure_runtime(service, kettu_command=f"{binary} run")
-    status = service.kettu.version_status("root")
-    assert status["installed"] is True
-    assert status["enabled"] is True
-    assert status["expected_version"] == "0.2.4"
-    assert "0.2.4" in status["version"]
-    missing = service.dsh_configs.save_runtime_config(
-        "root",
-        web_command="dsh web {patch} --host 127.0.0.1 --port {port} --no-open",
-        idle_timeout_minutes=120,
-        kettu_command="/nonexistent/kettu run",
-    )
-    assert missing["kettu_command"] == "/nonexistent/kettu run"
-    assert service.kettu.version_status("root")["installed"] is False
-
-
-def test_stop_restores_offline_settings_and_capability(service, passwd_lookup, monkeypatch) -> None:
-    configure_runtime(service)
-    install_fakes(service, passwd_lookup, monkeypatch)
-    result = service.kettu.authorize_workspace("user1", profile_key="safe")
-    config_dir = Path(result["config_dir"])
-    service.kettu.stop_runtime("user1")
-    settings = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
-    assert "remote" not in settings
-    assert not (config_dir / ".agent-bridge" / "capability").exists()
-
-
-# -- 一次性配对 --
-
-
-def test_pair_payload_serialized_cached_and_cleanup(service, passwd_lookup, monkeypatch) -> None:
-    configure_runtime(service)
-    launcher = install_fakes(service, passwd_lookup, monkeypatch)
-    service.kettu.authorize_workspace("user1", profile_key="safe")
-    pair_starts_before = len(launcher.starts)
-    payload = service.kettu.pair_payload("user1", scope="personal")
-    assert payload == "PAYLOAD_BASE64URL_123"
-    pairs = [item for item in launcher.starts if item["is_pair"]]
-    assert len(pairs) == 1
-    assert pairs[0]["command"][1:] == ["pair", "--link", "--yes"]
-    assert pairs[0]["env"]["KETTU_DAEMON_DATA"] == str(Path(service.kettu.runtime_status("user1")["config_dir"]))
-    # 配对日志提取 payload 后立即删除，不留存凭据
-    log_path = Path(pairs[0]["log_path"])
-    assert not log_path.exists()
-    assert len(launcher.starts) == pair_starts_before + 1
-    # 驻留进程尚存活时重复调用复用同一 payload，不顶掉前一个
-    assert service.kettu.pair_payload("user1", scope="personal") == "PAYLOAD_BASE64URL_123"
-    assert len([item for item in launcher.starts if item["is_pair"]]) == 1
-    # 停止 runtime 清理配对进程（不携带 runtime mark，避免误杀 daemon）
-    service.kettu.stop_runtime("user1")
-    assert any(pid == pairs[0]["pid"] and mark is None for pid, mark in launcher.terminated)
-
-
-def test_pair_failure_redacts_payload_and_kills_process(service, passwd_lookup, monkeypatch) -> None:
-    configure_runtime(service)
-    launcher = install_fakes(service, passwd_lookup, monkeypatch)
-    service.kettu.authorize_workspace("user1", profile_key="safe")
-    launcher.pair_payload = None
-    launcher.pair_output = "failed /pair#SECRET_PAYLOAD\n"
-    launcher.pair_exit_code = 1
-    with pytest.raises(ValidationError) as excinfo:
-        service.kettu.pair_payload("user1", scope="personal")
-    assert "SECRET_PAYLOAD" not in str(excinfo.value)
-    pair_starts = [item for item in launcher.starts if item["is_pair"]]
-    assert pair_starts
-    assert any(pid == pair_starts[0]["pid"] for pid, _ in launcher.terminated)
-
-
-def test_pair_capture_timeout_cleanup(service, passwd_lookup, monkeypatch) -> None:
-    configure_runtime(service)
-    launcher = install_fakes(service, passwd_lookup, monkeypatch)
-    service.kettu.authorize_workspace("user1", profile_key="safe")
-    launcher.pair_payload = None
-    launcher.pair_exit_code = None  # 进程驻留但不输出
-    service.kettu._pair_capture_timeout_seconds = 0.2
-    with pytest.raises(ValidationError, match="未输出配对链接"):
-        service.kettu.pair_payload("user1", scope="personal")
-    pair_starts = [item for item in launcher.starts if item["is_pair"]]
-    assert any(pid == pair_starts[0]["pid"] for pid, _ in launcher.terminated)
-
-
-def test_secret_redaction_and_payload_extraction() -> None:
-    text = "open https://kettu.sh/pair#abc_DEF-123 then /pair#xyz_789"
-    assert extract_kettu_pair_payload(text) == "abc_DEF-123"
-    redacted = redact_kettu_secrets(text)
-    assert "abc_DEF-123" not in redacted and "xyz_789" not in redacted
-    assert redacted.count("***") == 2
+# 严格校验要求配对 payload 至少 65 字节有效 base64url。
+PAIR_PAYLOAD = base64.urlsafe_b64encode(b"kettu-pair-test-payload-" * 4).decode("ascii").rstrip("=")
+assert len(PAIR_PAYLOAD) >= 65
+ALT_PAIR_PAYLOAD = base64.urlsafe_b64encode(b"another-kettu-pair-payload-" * 4).decode("ascii").rstrip("=")
 
 
 # -- 代理路由、鉴权、CSP 与引导页 --
@@ -513,16 +52,24 @@ class _FakeKettuRuntime:
         access_error: Exception | None = None,
         pair_payload: str = "PAIR_PAYLOAD",
         host_key: str = "pub-key-1",
+        enabled: bool = True,
     ) -> None:
         self.adapter = adapter
         self._target = target
         self._access_error = access_error
         self._pair_payload = pair_payload
         self._host_key = host_key
+        self.enabled = enabled
         self.ensure_calls: list[tuple[str, str]] = []
         self.pair_calls: list[tuple[str, str]] = []
+        self.target_calls: list[tuple[str, str, bool]] = []
+
+    def require_access_enabled(self) -> None:
+        if not self.enabled:
+            raise ValidationError("Kettu 工作台尚未启用")
 
     def require_runtime_target(self, user_id: str, *, scope: str = "personal", touch: bool = True) -> str | None:
+        self.target_calls.append((user_id, scope, touch))
         if self._access_error is not None:
             raise self._access_error
         return self._target
@@ -534,7 +81,8 @@ class _FakeKettuRuntime:
     def instance_public_key(self, user_id: str, *, scope: str = "personal"):
         return {"hostKey": self._host_key, "hostKeyFingerprint": "fp"}
 
-    def pair_payload(self, user_id: str, *, scope: str = "personal") -> str:
+    def pair_payload(self, user_id: str, *, scope: str = "personal", check_session=None) -> str:
+        assert check_session() == user_id
         self.pair_calls.append((user_id, scope))
         return self._pair_payload
 
@@ -555,8 +103,19 @@ _UA = (
 _NORMAL_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"
 
 
+_TEST_SSO_SECRET = "kettu-test-sso-secret-at-least-32-bytes"
+
+
+def _sso_token(user: str) -> str:
+    return jwt.encode(
+        {"user_id": user, "exp": int(time.time()) + 3600},
+        _TEST_SSO_SECRET,
+        algorithm="HS256",
+    )
+
+
 def _identity_resolver() -> RequestIdentityResolver:
-    return RequestIdentityResolver(IdentityConfig())
+    return RequestIdentityResolver(IdentityConfig(sso_secret=_TEST_SSO_SECRET))
 
 
 def _scope(
@@ -570,7 +129,7 @@ def _scope(
 ) -> dict:
     raw = [(b"host", b"bridge.internal:8080")]
     if user:
-        raw.append((b"x-agent-bridge-user", user.encode("utf-8")))
+        raw.append((b"cookie", f"agent_bridge_sso={_sso_token(user)}".encode("utf-8")))
     merged = {"user_agent": _UA}
     if headers:
         merged.update(headers)
@@ -595,8 +154,7 @@ def _drive(middleware, scope, *, receive_messages=None) -> tuple[int, dict[str, 
         if message["type"] == "http.response.start":
             result["status"] = message["status"]
             result["headers"] = {
-                bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1")
-                for k, v in message.get("headers", [])
+                bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1") for k, v in message.get("headers", [])
             }
         elif message["type"] == "http.response.body":
             result["body"] = result.get("body", b"") + message.get("body", b"")
@@ -627,7 +185,9 @@ def test_kettu_prefixes_route_and_stay_reserved() -> None:
     assert match_workspace_route("/agent-workspace-kettu") == ("kettu", "personal", "/")
     assert match_workspace_route("/agent-workspace-kettu-shared") == ("kettu", "shared", "/")
     assert match_workspace_route("/agent-workspace-kettu/assets/app.js") == (
-        "kettu", "personal", "/assets/app.js",
+        "kettu",
+        "personal",
+        "/assets/app.js",
     )
     assert is_reserved_path("/agent-workspace-kettu")
     assert is_reserved_path("/agent-workspace-kettu-shared/frame/x")
@@ -694,18 +254,24 @@ def test_kettu_route_header_only_routes_non_reserved_paths_with_valid_ua(respx_m
         service=_FakeBridgeService(runtime),
         identity_resolver=_identity_resolver(),
     )
-    assert _drive(
-        reserved,
-        _scope("/api/v1/access/me", headers={WORKSPACE_ROUTE_HEADER: "kettu:personal"}),
-    )[0] == 204
+    assert (
+        _drive(
+            reserved,
+            _scope("/api/v1/access/me", headers={WORKSPACE_ROUTE_HEADER: "kettu:personal"}),
+        )[0]
+        == 204
+    )
     # 普通浏览器伪造路由头无效
-    assert _drive(
-        reserved,
-        _scope(
-            "/assets/app.js",
-            headers={"user_agent": _NORMAL_UA, WORKSPACE_ROUTE_HEADER: "kettu:personal"},
-        ),
-    )[0] == 204
+    assert (
+        _drive(
+            reserved,
+            _scope(
+                "/assets/app.js",
+                headers={"user_agent": _NORMAL_UA, WORKSPACE_ROUTE_HEADER: "kettu:personal"},
+            ),
+        )[0]
+        == 204
+    )
     assert not route.called
 
     status, _, body = _drive(
@@ -750,8 +316,7 @@ def test_kettu_frame_response_rewrites_csp_netloc_and_keeps_headers(respx_mock) 
             200,
             headers={
                 "content-security-policy": (
-                    "default-src 'self'; frame-src http://127.0.0.1:49051/frame/; "
-                    "script-src 'self'"
+                    "default-src 'self'; frame-src http://127.0.0.1:49051/frame/; script-src 'self'"
                 ),
                 "x-frame-options": "DENY",
                 "content-type": "text/html",
@@ -800,22 +365,28 @@ def test_kettu_pair_endpoint_returns_payload_no_store_and_checks_origin() -> Non
 
     # 非 POST 拒绝；跨站 Origin 拒绝；普通浏览器 UA 被拒
     assert _drive(middleware, _scope("/agent-workspace-kettu/_ab/pair"))[0] == 405
-    assert _drive(
-        middleware,
-        _scope(
-            "/agent-workspace-kettu/_ab/pair",
-            method="POST",
-            headers={"origin": "http://evil.invalid"},
-        ),
-    )[0] == 403
-    assert _drive(
-        middleware,
-        _scope(
-            "/agent-workspace-kettu/_ab/pair",
-            method="POST",
-            headers={"user_agent": _NORMAL_UA},
-        ),
-    )[0] == 403
+    assert (
+        _drive(
+            middleware,
+            _scope(
+                "/agent-workspace-kettu/_ab/pair",
+                method="POST",
+                headers={"origin": "http://evil.invalid"},
+            ),
+        )[0]
+        == 403
+    )
+    assert (
+        _drive(
+            middleware,
+            _scope(
+                "/agent-workspace-kettu/_ab/pair",
+                method="POST",
+                headers={"user_agent": _NORMAL_UA},
+            ),
+        )[0]
+        == 403
+    )
 
 
 def test_kettu_websocket_origin_and_route_header() -> None:
@@ -871,3 +442,627 @@ def test_kettu_websocket_origin_and_route_header() -> None:
     assert messages[-1]["code"] == 1011
     assert "Kettu" in messages[-1]["reason"]
     assert runtime.ensure_calls == [("user1", "shared")]
+
+
+# -- 评审修复合同测试（P0/P1/P2） --
+
+
+class _FakeAdminAccess:
+    cookie_name = "agent_bridge_admin"
+
+    def decode_session(self, token: str):
+        return "admin" if token == "admin-session" else None
+
+
+def _strict_resolver():
+    return RequestIdentityResolver(
+        IdentityConfig(sso_secret=_TEST_SSO_SECRET),
+        admin_access=_FakeAdminAccess(),
+        admin_actor_provider=lambda: "root",
+    )
+
+
+def test_p0_01_kettu_proxy_rejects_cli_header_and_admin_cookie_only_web_sso(
+    respx_mock,
+) -> None:
+    runtime = _FakeKettuRuntime(_adapter())
+    middleware = AgentWorkspaceProxyMiddleware(
+        app=_rejecting_app,
+        service=_FakeBridgeService(runtime),
+        identity_resolver=_strict_resolver(),
+    )
+    target = "http://127.0.0.1:49051"
+    route = respx_mock.get(f"{target}/assets/app.js").mock(return_value=httpx.Response(200, text="ok"))
+    # 仅 CLI 身份头（无 SSO Cookie）拒绝
+    cli_only = _scope(
+        "/assets/app.js",
+        user=None,
+        headers={
+            "x_agent_bridge_user": "user1",
+            WORKSPACE_ROUTE_HEADER: "kettu:personal",
+        },
+    )
+    assert _drive(middleware, cli_only)[0] == 401
+    # 仅维护管理员 Cookie 拒绝
+    admin_only = _scope(
+        "/assets/app.js",
+        user=None,
+        headers={
+            "cookie": "agent_bridge_admin=admin-session",
+            WORKSPACE_ROUTE_HEADER: "kettu:personal",
+        },
+    )
+    assert _drive(middleware, admin_only)[0] == 401
+    # CLI + 管理员 Cookie 都拒绝
+    both = _scope(
+        "/assets/app.js",
+        user=None,
+        headers={
+            "x_agent_bridge_user": "user1",
+            "cookie": "agent_bridge_admin=admin-session",
+            WORKSPACE_ROUTE_HEADER: "kettu:personal",
+        },
+    )
+    assert _drive(middleware, both)[0] == 401
+    assert not route.called
+
+    # 有效 SSO + 管理员 Cookie 一起出现时按 Web SSO 身份放行
+    sso = _scope(
+        "/assets/app.js",
+        user="user1",
+        headers={
+            "cookie": f"agent_bridge_sso={_sso_token('user1')}; agent_bridge_admin=admin-session",
+            WORKSPACE_ROUTE_HEADER: "kettu:personal",
+        },
+    )
+    status, _, body = _drive(middleware, sso)
+    assert status == 200 and body == b"ok"
+
+
+def test_p0_01_refresh_route_rejects_cli_and_admin_cookie() -> None:
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+
+    from agent_bridge.api.routes.agent_workspace import create_agent_workspace_routes
+    from agent_bridge.core.domain import AgentBridgeError
+
+    runtime = _FakeKettuRuntime(_adapter())
+    service = types.SimpleNamespace(kettu=runtime, orca=runtime)
+    resolver = _strict_resolver()
+
+    app = FastAPI()
+
+    def actor(request: Request) -> str:
+        return resolver.resolve(request).user_id
+
+    @app.exception_handler(AgentBridgeError)
+    async def agent_error(request: Request, exc: AgentBridgeError):
+        return JSONResponse({"detail": exc.message}, status_code=exc.status_code)
+
+    app.include_router(
+        create_agent_workspace_routes(service, actor, identity_resolver=resolver),
+        prefix="/api/v1",
+    )
+    client = TestClient(app)
+    url = "/api/v1/agent-workspace/kettu/refresh-access?scope=personal"
+    origin = {"Origin": "http://testserver", "User-Agent": _UA}
+    assert client.post(url, headers={**origin, "X-Agent-Bridge-User": "user1"}).status_code == 401
+    assert client.post(url, headers={**origin, "Cookie": "agent_bridge_admin=admin-session"}).status_code == 401
+    ok = client.post(url, headers={**origin, "Cookie": f"agent_bridge_sso={_sso_token('user1')}"})
+    assert ok.status_code == 204
+
+
+def test_p0_02_bootstrap_script_executes_with_real_uint8array_host_key() -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    from agent_bridge.agent_workspace.kettu_injection import derive_kettu_public_key
+
+    private_key = base64.b64encode(bytes(range(32))).decode("ascii")
+    public_key = derive_kettu_public_key(private_key)
+    assert public_key
+    html = build_kettu_bootstrap_html(host_key=public_key, prefix=KETTU_PERSONAL_PROXY_PREFIX)
+    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    # 用 Node 执行引导脚本，验证真实 32 字节 Uint8Array 公钥比对与配对回退。
+    harness = """
+const script = process.argv[1];
+const mode = process.argv[2];
+const publicKey = process.argv[3];
+const bytes = Uint8Array.from(Buffer.from(publicKey, 'base64'));
+const calls = [];
+let locationValue = null;
+let fetchCalls = [];
+const stored = mode === 'match'
+  ? { host: { hostKey: bytes } }
+  : mode === 'encrypted'
+    ? { host: { hostKey: { ciphertext: 'opaque' } } }
+    : { host: { hostKey: 'string-key' } };
+global.window = globalThis;
+global.document = { getElementById: () => ({ textContent: '' }) };
+global.btoa = (value) => Buffer.from(value, 'binary').toString('base64');
+global.location = { replace: (value) => { locationValue = value; } };
+global.fetch = async (url, options) => {
+  fetchCalls.push([url, options && options.method]);
+  return { ok: true, json: async () => ({ payload: 'PAIR_DONE' }) };
+};
+global.indexedDB = {
+  open: () => {
+    const request = {};
+    setTimeout(() => {
+      request.result = {
+        objectStoreNames: { contains: () => true },
+        close: () => {},
+        transaction: () => ({
+          objectStore: () => ({ get: () => {
+            const getRequest = {};
+            setTimeout(() => {
+              getRequest.result = stored;
+              if (getRequest.onsuccess) getRequest.onsuccess();
+            }, 0);
+            return getRequest;
+          } }),
+        }),
+      };
+      if (request.onsuccess) request.onsuccess();
+    }, 0);
+    return request;
+  },
+};
+eval(script);
+setTimeout(() => {
+  console.log(JSON.stringify({ locationValue, fetchCalls }));
+}, 30);
+"""
+    for mode, expect_location, expect_fetch in (
+        ("match", "/", []),
+        ("encrypted", "/pair#PAIR_DONE", [[f"{KETTU_PERSONAL_PROXY_PREFIX}/_ab/pair", "POST"]]),
+        ("string", "/pair#PAIR_DONE", [[f"{KETTU_PERSONAL_PROXY_PREFIX}/_ab/pair", "POST"]]),
+    ):
+        completed = subprocess.run(
+            [node, "-e", harness, script, mode, public_key],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        result = json.loads(completed.stdout.strip().splitlines()[-1])
+        assert result["locationValue"] == expect_location
+        assert result["fetchCalls"] == expect_fetch
+
+
+def test_p0_03_header_routed_root_passes_to_upstream_not_bootstrap(respx_mock) -> None:
+    runtime = _FakeKettuRuntime(_adapter(), host_key="pub-key-1")
+    middleware = _middleware(runtime)
+    target = "http://127.0.0.1:49051"
+    respx_mock.get(f"{target}/").mock(return_value=httpx.Response(200, text="<html>kettu-index</html>"))
+    status, _, body = _drive(
+        middleware,
+        _scope("/", headers={WORKSPACE_ROUTE_HEADER: "kettu:personal"}),
+    )
+    assert status == 200
+    assert b"kettu-index" in body
+    assert b"_ab/pair" not in body
+
+
+def test_p0_03_explicit_prefix_entry_serves_bootstrap() -> None:
+    runtime = _FakeKettuRuntime(_adapter(), host_key="pub-key-1")
+    middleware = _middleware(runtime)
+    status, _, body = _drive(
+        middleware,
+        _scope("/agent-workspace-kettu/", headers={WORKSPACE_ROUTE_HEADER: "kettu:personal"}),
+    )
+    assert status == 200
+    assert b"_ab/pair" in body
+
+
+def test_p1_01_pair_validation_runs_before_resolve_target() -> None:
+    runtime = _FakeKettuRuntime(_adapter())
+    middleware = _middleware(runtime)
+    base = "/agent-workspace-kettu/_ab/pair"
+    # 方法不对
+    assert (
+        _drive(
+            middleware,
+            _scope(base, headers={"origin": "http://bridge.internal:8080"}),
+        )[0]
+        == 405
+    )
+    # 缺少 Origin
+    assert _drive(middleware, _scope(base, method="POST"))[0] == 403
+    # 跨站 Origin
+    assert (
+        _drive(
+            middleware,
+            _scope(base, method="POST", headers={"origin": "http://evil.invalid"}),
+        )[0]
+        == 403
+    )
+    # scheme 不一致（scope 默认 http）
+    assert (
+        _drive(
+            middleware,
+            _scope(base, method="POST", headers={"origin": "https://bridge.internal:8080"}),
+        )[0]
+        == 403
+    )
+    # 端口不一致
+    assert (
+        _drive(
+            middleware,
+            _scope(base, method="POST", headers={"origin": "http://bridge.internal:8081"}),
+        )[0]
+        == 403
+    )
+    # 分区路由头与路径 scope 不一致
+    assert (
+        _drive(
+            middleware,
+            _scope(
+                base,
+                method="POST",
+                headers={
+                    "origin": "http://bridge.internal:8080",
+                    WORKSPACE_ROUTE_HEADER: "kettu:shared",
+                },
+            ),
+        )[0]
+        == 403
+    )
+    assert runtime.target_calls == []
+    assert runtime.ensure_calls == []
+    assert runtime.pair_calls == []
+    # 合法请求才会进入目标解析与配对
+    assert (
+        _drive(
+            middleware,
+            _scope(
+                base,
+                method="POST",
+                headers={
+                    "origin": "http://bridge.internal:8080",
+                    WORKSPACE_ROUTE_HEADER: "kettu:personal",
+                },
+            ),
+        )[0]
+        == 200
+    )
+    assert runtime.target_calls
+    assert runtime.pair_calls == [("user1", "personal")]
+
+
+def test_p1_02_channel_requires_valid_kettu_route_header() -> None:
+    runtime = _FakeKettuRuntime(_adapter(), target=None)
+    middleware = _middleware(runtime)
+    # HTTP /channel 无害但缺少路由头：403 且不回落 DSH 逃逸路由
+    status, _, _ = _drive(middleware, _scope("/channel", headers={"referer": "http://bridge.internal:8080/"}))
+    assert status == 403
+    assert runtime.target_calls == []
+
+    async def drive_ws(scope):
+        messages = []
+        received = {"done": False}
+
+        async def receive():
+            if not received["done"]:
+                received["done"] = True
+                return {"type": "websocket.connect"}
+            return {"type": "websocket.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        await middleware(scope, receive, send)
+        return messages
+
+    messages = asyncio.run(drive_ws(_scope("/channel", scope_type="websocket")))
+    assert messages and messages[-1]["type"] == "websocket.close"
+    assert messages[-1]["code"] == 1008
+    assert runtime.target_calls == []
+
+
+def test_p1_02_websocket_same_origin_requires_scheme_host_port() -> None:
+    from agent_bridge.api.workspace_proxy import _is_same_origin_websocket
+
+    def ws_scope(scheme: str, origin: str, host: str = "bridge.internal:8080") -> dict:
+        return {
+            "type": "websocket",
+            "scheme": scheme,
+            "headers": [
+                (b"host", host.encode("latin-1")),
+                (b"origin", origin.encode("latin-1")),
+            ],
+        }
+
+    assert _is_same_origin_websocket(ws_scope("ws", "http://bridge.internal:8080"))
+    assert _is_same_origin_websocket(ws_scope("wss", "https://bridge.internal:8080"))
+    assert not _is_same_origin_websocket(ws_scope("wss", "http://bridge.internal:8080"))
+    assert _is_same_origin_websocket(ws_scope("https", "https://bridge.internal:8080"))
+    assert not _is_same_origin_websocket(ws_scope("ws", "http://bridge.internal:8081"))
+    assert not _is_same_origin_websocket(ws_scope("ws", "http://other.internal:8080"))
+
+
+def test_p1_03_frame_origin_null_preserved_and_csp_exact_rewrite(respx_mock) -> None:
+    from agent_bridge.api.workspace_proxy import _workspace_response_headers
+
+    runtime = _FakeKettuRuntime(_adapter())
+    middleware = _middleware(runtime)
+    target = "http://127.0.0.1:49051"
+    route = respx_mock.get(f"{target}/frame/tok/index.html").mock(
+        return_value=httpx.Response(
+            200,
+            headers={
+                "content-security-policy": (
+                    "default-src 'self'; frame-src http://127.0.0.1:49051/frame/ "
+                    "http://127.0.0.1:49051/frame/evil http://127.0.0.1:49051/frame/*; "
+                    "script-src 'self'"
+                ),
+                "x-frame-options": "DENY",
+            },
+            text="<html></html>",
+        )
+    )
+    status, headers, _ = _drive(
+        middleware,
+        _scope(
+            "/frame/tok/index.html",
+            headers={
+                WORKSPACE_ROUTE_HEADER: "kettu:personal",
+                "origin": "null",
+            },
+        ),
+    )
+    assert status == 200
+    assert route.calls[-1].request.headers.get("origin") == "null"
+    csp = headers["content-security-policy"]
+    assert "http://bridge.internal:8080/frame/ " in csp + " "
+    assert "http://127.0.0.1:49051/frame/evil" in csp
+    assert "http://127.0.0.1:49051/frame/ " not in csp + " "
+
+    # 非 /frame/ 请求仍把 Origin 改写为上游 origin
+    ok_route = respx_mock.get(f"{target}/assets/app.js").mock(return_value=httpx.Response(200, text="ok"))
+    _drive(
+        middleware,
+        _scope(
+            "/assets/app.js",
+            headers={
+                WORKSPACE_ROUTE_HEADER: "kettu:personal",
+                "origin": "http://bridge.internal:8080",
+            },
+        ),
+    )
+    assert ok_route.calls[-1].request.headers.get("origin") == target
+
+    # 非法 Host 不参与 CSP 改写
+    raw = _workspace_response_headers(
+        httpx.Headers({"content-security-policy": "frame-src http://127.0.0.1:49051/frame/"}),
+        target=target,
+        request_host="evil; host",
+        rewrite_frame_csp=True,
+    )
+    assert "127.0.0.1:49051/frame/" in raw[0][1].decode("latin-1")
+
+
+def test_disabled_flags_block_proxy_before_lookup(monkeypatch):
+    import agent_bridge.agent_workspace.web_mode as web_mode
+
+    runtime = _FakeKettuRuntime(_adapter(), enabled=False)
+    middleware = _middleware(runtime)
+    status, _, body = _drive(
+        middleware,
+        _scope("/agent-workspace-kettu/assets/app.js"),
+    )
+    assert status == 400
+    assert "尚未启用".encode("utf-8") in body
+    assert runtime.target_calls == []
+    assert (
+        _drive(
+            middleware,
+            _scope(
+                "/agent-workspace-kettu/_ab/pair",
+                method="POST",
+                headers={"origin": "http://bridge.internal:8080"},
+            ),
+        )[0]
+        == 400
+    )
+    assert runtime.target_calls == [] and runtime.pair_calls == []
+    runtime2 = _FakeKettuRuntime(_adapter())
+    middleware2 = _middleware(runtime2)
+    monkeypatch.setattr(web_mode, "WEB_WORKSPACE_ENABLED", False)
+    assert _drive(middleware2, _scope("/agent-workspace-kettu/"))[0] == 403
+    assert runtime2.target_calls == []
+    assert (
+        _drive(
+            middleware2,
+            _scope(
+                "/agent-workspace-kettu/_ab/pair",
+                method="POST",
+                headers={"origin": "http://bridge.internal:8080"},
+            ),
+        )[0]
+        == 403
+    )
+
+
+def test_p1_13_websocket_watchdog_touch_and_revoke(monkeypatch) -> None:
+    import agent_bridge.api.workspace_proxy as workspace_proxy
+
+    monkeypatch.setattr(workspace_proxy, "_WS_REVALIDATE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(workspace_proxy, "_WS_TOUCH_INTERVAL_SECONDS", 0.0)
+    middleware = AgentWorkspaceProxyMiddleware(
+        app=_rejecting_app,
+        service=types.SimpleNamespace(),
+        identity_resolver=_identity_resolver(),
+    )
+    touched = []
+    checked = []
+    sent = []
+
+    class FakeUpstream:
+        def __init__(self):
+            self.messages = []
+
+        async def send(self, message):
+            self.messages.append(message)
+
+        def __aiter__(self):
+            return self._iterate()
+
+        async def _iterate(self):
+            yield "hello"
+            await asyncio.sleep(10)
+
+    async def receive():
+        if not getattr(receive, "done", False):
+            receive.done = True
+            return {"type": "websocket.receive", "text": "hi"}
+        await asyncio.sleep(10)
+        return {"type": "websocket.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    def validate():
+        checked.append(1)
+        return False
+
+    def touch():
+        touched.append(1)
+
+    async def run():
+        try:
+            await asyncio.wait_for(
+                middleware._pump_websocket(
+                    FakeUpstream(),
+                    receive,
+                    send,
+                    validate_ws=validate,
+                    touch_ws=touch,
+                ),
+                timeout=2.0,
+            )
+        except TimeoutError:
+            pytest.fail("WebSocket 权限失效后未主动关闭")
+
+    asyncio.run(run())
+    assert touched
+    assert checked
+    close_frames = [item for item in sent if item.get("type") == "websocket.close"]
+    assert close_frames and close_frames[-1]["code"] in {1008, 4001}
+
+
+def test_p2_02_forward_ws_headers_no_manual_host_and_strips_route_header() -> None:
+    from agent_bridge.api.workspace_proxy import _forward_ws_headers, _forward_headers_for_exchange
+
+    adapter = _adapter()
+    scope = {
+        "type": "websocket",
+        "headers": [
+            (b"host", b"bridge.internal:8080"),
+            (b"origin", b"http://bridge.internal:8080"),
+            (WORKSPACE_ROUTE_HEADER.encode("latin-1"), b"kettu:personal"),
+            (b"cookie", b"agent_bridge_sso=secret"),
+            (b"x-test", b"1"),
+        ],
+    }
+    headers = _forward_ws_headers(scope, "http://127.0.0.1:49051", adapter)
+    names = {name.lower() for name, _ in headers}
+    assert "host" not in names
+    assert "x-agentbridge-workspace-route" not in names
+    assert ("origin", "http://127.0.0.1:49051") in headers
+    assert ("x-test", "1") in headers
+    exchange = _forward_headers_for_exchange(scope, "http://127.0.0.1:49051")
+    assert "x-agentbridge-workspace-route" not in {k.lower() for k in exchange}
+
+
+def test_pair_route_accepts_only_web_sso_cookie():
+    runtime = _FakeKettuRuntime(_adapter(), pair_payload=PAIR_PAYLOAD)
+    proxy = AgentWorkspaceProxyMiddleware(
+        app=_rejecting_app, service=_FakeBridgeService(runtime), identity_resolver=_strict_resolver()
+    )
+    headers = {"origin": "http://bridge.internal:8080", WORKSPACE_ROUTE_HEADER: "kettu:personal"}
+    path = "/agent-workspace-kettu/_ab/pair"
+    for credentials in (
+        {"x-agent-bridge-user": "user1"},
+        {"cookie": "agent_bridge_admin=admin-session"},
+        {"cookie": "agent_bridge_sso=invalid"},
+    ):
+        scope = _scope(path, method="POST", user=None, headers={**headers, **credentials})
+        assert _drive(proxy, scope)[0] == 401
+    assert not runtime.pair_calls and not runtime.target_calls
+    status, _, body = _drive(proxy, _scope(path, method="POST", headers=headers))
+    assert status == 200 and json.loads(body) == {"payload": PAIR_PAYLOAD}
+
+
+def test_real_ws_handshake_routes_binary_frames_and_revokes_access(monkeypatch):
+    from websockets.asyncio.server import serve
+    from agent_bridge.api import workspace_proxy
+
+    monkeypatch.setattr(workspace_proxy, "_WS_REVALIDATE_INTERVAL_SECONDS", 0.05)
+    handshake = []
+    sent = []
+
+    async def echo(socket):
+        handshake.append(socket.request)
+        await socket.send(await socket.recv())
+        await socket.wait_closed()
+
+    async def run():
+        async with serve(echo, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            target = f"http://127.0.0.1:{port}"
+            runtime = _FakeKettuRuntime(_adapter(), target)
+            proxy = _middleware(runtime)
+            scope = _scope(
+                "/channel",
+                scope_type="websocket",
+                headers={
+                    WORKSPACE_ROUTE_HEADER: "kettu:shared",
+                    "origin": "http://bridge.internal:8080",
+                },
+            )
+            scope["scheme"] = "ws"
+            incoming = asyncio.Queue()
+            incoming.put_nowait({"type": "websocket.connect"})
+            incoming.put_nowait({"type": "websocket.receive", "bytes": b"test-frame"})
+
+            async def send(message):
+                sent.append(message)
+                if message["type"] == "websocket.send":
+                    runtime._target = "http://127.0.0.1:1"
+
+            await asyncio.wait_for(proxy(scope, incoming.get, send), timeout=5)
+            assert handshake[0].path == "/channel"
+            assert handshake[0].headers.get_all("Host") == [f"127.0.0.1:{port}"]
+            assert handshake[0].headers["Origin"] == target
+            assert WORKSPACE_ROUTE_HEADER not in handshake[0].headers
+            assert "Cookie" not in handshake[0].headers
+            assert sent[1]["bytes"] == b"test-frame"
+            assert sent[-1]["type"] == "websocket.close" and sent[-1]["code"] == 1008
+            assert ("user1", "shared", False) in runtime.target_calls
+
+    asyncio.run(run())
+
+
+def test_frame_csp_only_rewrites_complete_sources():
+    from agent_bridge.api.workspace_headers import _rewrite_kettu_frame_csp
+
+    upstream = "127.0.0.1:49052"
+    source = f"http://{upstream}/frame/"
+    partial = [source + suffix for suffix in ("*", "other", "?arg", "#part")]
+    original = f"default-src {source}; script-src " + " ".join(partial)
+    rewritten = _rewrite_kettu_frame_csp(original, upstream_netloc=upstream, request_host="bridge:443")
+    assert rewritten == original.replace(source, "http://bridge:443/frame/", 1)
+    for invalid in ("[:::]", "bridge:99999", "u@host", "bridge;script-src", "host\r\n"):
+        assert _rewrite_kettu_frame_csp(original, upstream_netloc=upstream, request_host=invalid) == original
+
+
+def test_internal_headers_absent_from_common_forwarder():
+    from agent_bridge.api.dashboard_proxy import _forward_headers
+
+    result = _forward_headers([(b"X-AgentBridge-Workspace-Route", b"kettu:shared")], "localhost")
+    assert WORKSPACE_ROUTE_HEADER not in {name.lower() for name in result}

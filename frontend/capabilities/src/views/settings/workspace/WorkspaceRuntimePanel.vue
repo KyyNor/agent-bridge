@@ -18,6 +18,8 @@ const kettuStatusText = computed(() => {
   if (!status) return ''
   if (!status.enabled) return `已停用（预期版本 v${status.expected_version}）`
   if (!status.installed) return `未检测到可执行文件「${status.binary || 'kettu'}」（预期版本 v${status.expected_version}）`
+  if (status.probe_ok === false) return `无法执行版本探测：${status.binary_path}（预期版本 v${status.expected_version}）`
+  if (status.version_matched === false) return `版本不匹配：${status.binary_path}${status.version ? `（${status.version}）` : ''}；预期 v${status.expected_version}`
   return `已检测到：${status.binary_path}${status.version ? `（${status.version}）` : ''}；预期 v${status.expected_version}`
 })
 </script>
@@ -100,7 +102,7 @@ const kettuStatusText = computed(() => {
                 :disabled="ctx.state.kettuVersionLoading"
                 @click="ctx.loadKettuVersion()"
               >
-                {{ ctx.state.kettuVersionLoading ? '检查中…' : '检查 Kettu 安装' }}
+                {{ ctx.state.kettuVersionLoading ? '检查中…' : '检查已保存的 Kettu 命令' }}
               </Button>
               <span
                 v-if="ctx.state.kettuVersionError"
@@ -116,7 +118,7 @@ const kettuStatusText = computed(() => {
           </div>
           <template #hint>
             Kettu 工作台基于官方原版 Kettu v0.2.4 离线包（<code class="font-mono">kettu-daemon-linux-x64.tar.gz</code>），
-            仅通过隔离客户端以 Web 模式访问；命令默认 <code class="font-mono">kettu run</code>，可填绝对路径，端口经环境变量注入（模板也可使用可选的 <code class="font-mono">{port}</code> 占位符）。
+            安装检查只核对已保存命令的版本，未校验发行包 SHA-256。命令默认 <code class="font-mono">kettu run</code>，可填绝对路径，端口经环境变量注入（模板也可使用可选的 <code class="font-mono">{port}</code> 占位符）。
           </template>
         </SettingsField>
       </SettingsCard>

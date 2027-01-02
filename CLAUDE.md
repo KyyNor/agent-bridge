@@ -457,43 +457,82 @@ IndexedDB/Service Worker，只能经专用隔离客户端访问：
 - **启动与隔离**：`KettuWorkspaceAdapter` / `KettuRuntimeService`（`kettu_service.py`）；
   `kettu run` 经环境变量 `KETTU_DAEMON_DATA`、`KETTU_DIRECT_LISTEN=127.0.0.1`、
   `KETTU_DIRECT_PORT` 启动，跳过共享 `$XDG_RUNTIME_DIR/kettu/daemon.json`；数据目录
-  `<linux-home>/.config/agent-bridge/kettu/<runtime-owner>/`（0700），若
-  `<dir>/control.sock` UTF-8 字节超过 103 则改用稳定短哈希 `h-<12位sha256>`，仍超限抛
-  `ValidationError`。独立进程标记 `AGENT_BRIDGE_KETTU_RUNTIME`、端口池
-  `49050-49099`、状态目录 `kettu-runtimes`。管理端 `kettu_command`（默认 `kettu run`，
-  可选 `{port}`）、`kettu_enabled` 默认启用；`GET /api/v1/agent-workspace/kettu/version`
-  检查安装/版本与预期 SHA-256，未安装/未启用时启动返回明确中文提示。
-- **离线设置与能力注入**（`kettu_injection.py`）：启动前以安全文件工具合并写入
-  `settings.json`（0600，保留用户键）的离线与 `remote.direct.web=true` 配置（关闭
-  cloud/更新/relay/marketplace，跳过 initialSetup/onboarding）。状态文件
+  固定分范围层级 `<linux-home>/.config/agent-bridge/kettu/<scope>/<owner>/`（`scope` 为
+  `personal`/`shared`，个人按业务用户、共享按 Linux 用户，杜绝业务用户 ID 与 Linux
+  用户名相同时共用目录/密钥；0700）。从可信 `identity.home` 起使用目录 fd +
+  `O_NOFOLLOW` 逐段创建/打开受管目录（`kettu_paths.py`），只对新建目录 chown/chmod，
+  已存在目录只校验归属，拒绝软链/越界路径；读取 `remote/identity.json`、设置与托管
+  状态同样逐段拒软链。若 `<dir>/control.sock` UTF-8 字节超过 103 则改用同 scope 下稳定
+  短哈希 `h-<12位sha256>`（哈希输入包含 scope），仍超限抛 `ValidationError`。独立进程
+  标记 `AGENT_BRIDGE_KETTU_RUNTIME`、端口池 `49050-49099`、状态目录 `kettu-runtimes`。
+  管理端 `kettu_command`（默认 `kettu run`，可选 `{port}`）、`kettu_enabled` 默认启用；
+  `GET /api/v1/agent-workspace/kettu/version` 检查安装/版本与预期 SHA-256：可执行文件
+  及其父目录（含可信符号链接目标）必须归属可信且非组/全局可写，降权以无特权身份探测
+  退出码与输出，区分 `installed`/`probe_ok`/`version_matched`/`available`；`kettu_enabled`
+  关闭时不执行外部探测命令。`kettu_enabled` 与 `WEB_WORKSPACE_ENABLED` 在代理访问
+  （HTTP/WS）、配对、刷新与启动入口统一生效，关闭即拒绝新配对并停止访问。启动/重启
+  必须确认旧进程及标记后代退出后才恢复或重写托管注入，未确认退出时保留状态等待重试。
+- **离线设置与能力注入**（`kettu_injection.py`）：启动前以 `kettu_paths` 安全工具合并
+  写入 `settings.json`（0600，保留用户键）的离线与 `remote.direct.web=true` 配置（关闭
+  cloud/更新/relay/marketplace，托管 `remote.ownRelays=[]` 与 `ownRelayEnabled=false`
+  阻止既有自建 relay 外连，跳过 initialSetup/onboarding）。状态文件
   `<dir>/.agent-bridge/kettu-managed-state.json`（0600）记录托管键原值；停止/回收/
   启动失败/切 Profile 时只恢复仍等于托管值的键，运行期间用户显式修改保留，下次启动
-  重新注入。能力平面写入 Pi `mcp.json`（`${AGENT_BRIDGE_KETTU_CAPABILITY}`）、
+  重新注入。已有 `settings.json` 缺失才按空配置处理；损坏/不可读/解析失败立即拒绝
+  启动且绝不覆盖，恢复读写失败时保留完整 marker 等待下次重试（损坏 marker 直接报错）。
+  能力平面写入 Pi `mcp.json`（`${AGENT_BRIDGE_KETTU_CAPABILITY}`）、
   OpenCode `opencode.json`（`{env:AGENT_BRIDGE_KETTU_CAPABILITY}`）与 DSH
   `cordis.patch.yml`（0600）；token 经进程环境 `AGENT_BRIDGE_KETTU_CAPABILITY` 传递，
   不落普通设置或 Pi/OpenCode 配置。子进程继承 `managed_subprocess_trust_env` 合并 CA 与
   代理环境。
 - **配对**：`kettu pair --link --yes` 是驻留进程；`POST /agent-workspace-kettu[-shared]/_ab/pair`
-  经代理 UA/SSO/归属/active Profile 校验后按 `(scope, runtime_key)` 加锁串行拉起，
-  提取 `https://kettu.sh/pair#<payload>` 的 payload 后立即删除私有日志，90 秒超时清理，
-  停止/回收/启动失败清理配对进程（清理时不得传 runtime mark，避免误杀 daemon）。返回
+  的仅 POST、严格同源（scheme+host+port，缺 Origin 拒绝）、前缀/分区路由头一致性校验
+  全部在 `_resolve_target()` 之前完成，非法请求不触发 runtime 冷启动；随后经严格 Web SSO、
+  归属与 active Profile 校验，按 `(scope, runtime_key)` 加锁后在同一 Runtime 锁内重新
+  核验身份、组归属、active Profile、实例代次与目录，再以独立 session 管道启动并以
+  有界逐行读取（单行上限，只接受完整换行行）提取 `https://kettu.sh/pair#<payload>`，
+  严格校验 payload 长度 ≥65 字节有效 base64url。Popen 后立即以唯一代次登记跟踪表，
+  超时/失败/停止清理时按代次原子摘除并做有界 `wait()` 回收（清理时不得传 runtime
+  mark，避免误杀 daemon）；`stop_all()` 收尾全部配对进程。共享实例同一时刻只允许
+  发起用户读取一次性 payload，另一用户请求返回 409，绝不回传他人 payload。返回
   `no-store` JSON `{"payload":"<base64url>"}`；payload 不进 URL 查询串、访问日志、状态
-  API 或失败摘要，日志脱敏 `kettu.sh/pair#` 与 `/pair#`。根导航引导页（`no-store`、
-  `Referrer-Policy: no-referrer`）只下发非敏感实例公钥，页面检查 IndexedDB `kettu` →
-  `device['this'].host.hostKey`，匹配直接 `location.replace('/')`，否则请求配对接口并
-  `location.replace('/pair#' + payload)`。
+  API、原始进程输出或失败摘要（失败仅安全分类与退出码），日志与桌面客户端均脱敏
+  `kettu.sh/pair#` 与 `/pair#`。
+- **实例公钥与引导页**：真实 Kettu v0.2.4 `remote/identity.json` 格式为
+  `{"version":1,"privateKey":"<base64 32B X25519 私钥>","encrypted":false,"plainText":true}`；
+  服务端严格校验字段后用 X25519 派生 32 字节原始公钥的规范 Base64 下发，失败/加密/
+  格式不符一律视为需重新配对，绝不递归猜测字段或下发私钥。引导页（`no-store`、
+  `Referrer-Policy: no-referrer`）检查 IndexedDB `kettu` → `device['this'].host.hostKey`，
+  将其按 32 字节 `Uint8Array` 转规范 Base64 与下发的公钥精确比较（加密对象/字符串等
+  降级重新配对），匹配则 `location.replace('/')`，否则请求配对接口并
+  `location.replace('/pair#' + payload)`。引导页只在显式前缀入口 `/agent-workspace-kettu[-shared]/`
+  触发；经 `X-AgentBridge-Workspace-Route` 访问的原生根路径 `GET /` 必须透传到
+  Kettu `index.html`，避免复连后无限重定向循环。
 - **代理与安全**：前缀 `/agent-workspace-kettu` 与 `/agent-workspace-kettu-shared`
-  登记路由表与 `RESERVED_PATH_PREFIXES`。隔离客户端 Kettu 分区对发往目标源的所有
-  HTTP/WS 请求注入 `X-AgentBridge-Workspace-Route: kettu:personal|shared`；代理仅在
-  `AgentBridgeClient/` UA 且非保留路径时用它确定性分流，**不授予权限**，仍完整校验
-  SSO/归属/Profile 与 WS 同源 Origin；转发前剥离路由头与全部平台 Cookie（
-  `filter_request_cookies -> None`）。对 `/frame/` 响应把 CSP 中
-  `<upstream_netloc>/frame/` 改写为 `<request-host>/frame/`，保留 `X-Frame-Options: DENY`
+  登记路由表与 `RESERVED_PATH_PREFIXES`。Kettu 代理 HTTP/WS、配对与刷新鉴权只接受
+  有效 Web SSO Cookie（`RequestIdentityResolver.resolve_web_sso`），显式拒绝
+  `X-Agent-Bridge-User` CLI 头与维护管理员 Cookie 旁路。隔离客户端 Kettu 分区对发往
+  目标源的所有 HTTP/WS 请求注入 `X-AgentBridge-Workspace-Route: kettu:personal|shared`；
+  代理仅在 `AgentBridgeClient/` UA 且非保留路径时用它确定性分流，**不授予权限**；
+  根路径 `/channel` 缺失或无效 Kettu 路由头明确拒绝（HTTP 403 / WS 1008），绝不落入
+  DSH `(dsh, personal)` 逃逸兜底；WS 同源校验完整比较 scheme（http↔ws/https↔wss）、
+  host 与 port；转发前剥离路由头（含换票请求）与全部平台 Cookie（`filter_request_cookies -> None`），
+  WS 转发不再手工重复注入 Host。Kettu 长连接 WS 增加消息节流的活动时间刷新，并周期性
+  复核当前用户授权、组归属、active Profile 与实例切换状态，失效时主动关闭。对
+  `/frame/` 请求透传浏览器 `Origin: null` 以便上游返回 `Access-Control-Allow-Origin: null`；
+  响应 CSP 在校验请求 Host 为严格 authority 后，仅按完整 CSP source 边界将
+  `<upstream_netloc>/frame/` 替换为 `<request-host>/frame/`，保留 `X-Frame-Options: DENY`
   等原版安全头。普通浏览器访问被 UA 守门拒绝（HTTP 403 / WS 1008）。隔离客户端为
   Kettu 建两个持久分区 `persist:agent-bridge-kettu-personal` / `shared`，均复用完整
-  四层网络锁与权限/下载/WebRTC 守卫，按分区绑定业务 `user_id` 换号清存储并同步 SSO
-  Cookie，以顶层 `WebContentsView` 直接加载前缀（不套 iframe），`tabs.json` 仍存逻辑
-  live URL，刷新前校验会话与 `kettu/refresh-access`。
+  四层网络锁、权限/下载与 WebRTC 守卫：bootstrap 303、顶栏 `+`、`window.open` 与恢复
+  `tabs.json` 中的 Kettu live URL 统一迁移到对应分区顶层 `WebContentsView`（不套 iframe），
+  流程为严格 SSO 身份复核、同步和换号清理 → 调 `POST /api/v1/agent-workspace/authorize` 绑定
+  范围与 `profile` 并启动/复用 runtime → 加载前缀引导入口。同步前清理目标分区旧
+  Cookie，只复制 `agent_bridge_sso`（绝不复制管理员 Cookie）；换号/切号时清空
+  `indexdb`/`localstorage`/`serviceworkers`/`cachestorage`、`clearCache()` 与旧 Cookie，
+  绑定记录持久化成功后才加载内页；检测到默认分区用户切换立即关闭两分区 Kettu 标签。
+  刷新时 401 禁止重载并提示重新登录、停止加载；409 重跑完整授权 + SSO 同步 + 引导
+  入口流程，绝不在 reenter 分支直接 `reload()`；`tabs.json` 仍存逻辑 live URL。
 
 DSH 插件版本钉在兼容 `@deepseek-ai/dsh@0.2.2-rc.5`（不升 0.3.0）的最新版本：
 `dsh-better-sidebar@0.33.0`、task-board/skill-explorer `0.4.21` 等（0.35.x / 0.4.28

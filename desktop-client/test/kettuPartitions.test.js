@@ -9,9 +9,12 @@ const test = require('node:test');
 
 const {
   KETTU_PARTITIONS,
+  KETTU_SSO_COOKIE_NAME,
   KETTU_STORAGE_TYPES,
   WORKSPACE_ROUTE_HEADER,
+  authorizeKettuWorkspace,
   buildKettuLiveUrl,
+  clearKettuPartitionData,
   kettuPartitionFor,
   kettuRouteHeaderFor,
   resolveKettuRoute,
@@ -19,9 +22,11 @@ const {
 } = require('../src/kettuPartitions');
 const {
   configureSessionNetworkLock,
+  redactUrlForLog,
+  sanitizeUrlForDisplay,
   setUserAgentHeader,
 } = require('../src/networkLock');
-const { createTabManager } = require('../src/tabManager');
+const { createTabManager, installNavigationGuards } = require('../src/tabManager');
 
 const ORIGIN = 'http://127.0.0.1:18765';
 const CONFIG = { origin: ORIGIN, host: '127.0.0.1', port: 18765 };
@@ -47,6 +52,13 @@ test('resolveKettuRoute：live URL 映射到对应分区与顶层文档，保留
   assert.equal(shared.partition, KETTU_PARTITIONS.shared);
   assert.equal(shared.documentUrl, `${ORIGIN}/agent-workspace-kettu-shared/`);
   assert.deepEqual(shared.header, { [WORKSPACE_ROUTE_HEADER]: 'kettu:shared' });
+  const profiled = resolveKettuRoute(
+    `${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=shared&mode=web&profile=plane-a`,
+    ORIGIN,
+  );
+  assert.equal(profiled.profileKey, 'plane-a');
+  assert.equal(profiled.isWorkspaceLive, true);
+  assert.equal(profiled.entryUrl, `${ORIGIN}/agent-workspace-kettu-shared/`);
 
   const direct = resolveKettuRoute(`${ORIGIN}/agent-workspace-kettu-shared/pair`, ORIGIN);
   assert.equal(direct.scope, 'shared');
@@ -132,13 +144,29 @@ test('configureSessionNetworkLock：Kettu 分区在所有 HTTP/WS 请求注入�
   assert.equal(result.requestHeaders['X-AgentBridge-Workspace-Route'], undefined);
 });
 
-test('syncKettuPartition：换号清空分区存储并同步 SSO Cookie，同号不清', async () => {
-  const cleared = [];
+test('syncKettuPartition：换号清空存储/缓存/Cookie，只同步 SSO，不复制管理员 Cookie', async () => {
+  const storageClears = [];
+  const cacheClears = [];
+  const removed = [];
   const stored = [];
+  let targetCookies = [
+    { name: 'agent_bridge_admin', value: 'must-not-survive' },
+    { name: 'agent_bridge_sso', value: 'old-sso' },
+  ];
   const kettuSession = {
-    clearStorageData: async (options) => cleared.push(options),
+    clearStorageData: async (options) => storageClears.push(options),
+    clearCache: async () => cacheClears.push(true),
     cookies: {
-      set: async (cookie) => stored.push(cookie),
+      get: async () => [...targetCookies],
+      remove: async (_url, name) => {
+        removed.push(name);
+        targetCookies = targetCookies.filter((cookie) => cookie.name !== name);
+        return true;
+      },
+      set: async (cookie) => {
+        targetCookies.push(cookie);
+        stored.push(cookie);
+      },
     },
   };
   const workspaceSession = {
@@ -146,14 +174,16 @@ test('syncKettuPartition：换号清空分区存储并同步 SSO Cookie，同号
       get: async ({ url }) => {
         assert.equal(url, ORIGIN);
         return [
-          { name: 'agent_bridge_sso', value: 'token-1', path: '/', httpOnly: true, secure: false, sameSite: 'lax' },
+          { name: 'agent_bridge_admin', value: 'admin-secret', path: '/', httpOnly: true, secure: false },
+          { name: 'posthog', value: 'ph', path: '/', httpOnly: false, secure: false },
+          { name: KETTU_SSO_COOKIE_NAME, value: 'token-1', path: '/', httpOnly: true, secure: false, sameSite: 'lax' },
         ];
       },
     },
   };
   const bindings = {};
   const saved = [];
-  const clearedFirst = await syncKettuPartition({
+  const changed = await syncKettuPartition({
     kettuSession,
     workspaceSession,
     config: CONFIG,
@@ -162,16 +192,21 @@ test('syncKettuPartition：换号清空分区存储并同步 SSO Cookie，同号
     bindings,
     onBindingsChange: async (value) => saved.push({ ...value }),
   });
-  assert.equal(clearedFirst, true);
-  assert.equal(cleared.length, 1);
-  assert.deepEqual(cleared[0], { storages: KETTU_STORAGE_TYPES });
+  assert.equal(changed, true);
+  assert.equal(storageClears.length, 1);
+  assert.deepEqual(storageClears[0], { storages: KETTU_STORAGE_TYPES });
+  assert.equal(cacheClears.length, 1);
+  assert.ok(removed.includes('agent_bridge_admin'));
+  assert.ok(removed.includes('agent_bridge_sso'));
   assert.equal(bindings.personal, 'user1');
   assert.equal(saved.length, 1);
-  assert.equal(stored[0].name, 'agent_bridge_sso');
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].name, KETTU_SSO_COOKIE_NAME);
   assert.equal(stored[0].value, 'token-1');
   assert.equal(stored[0].httpOnly, true);
+  assert.ok(!stored.some((cookie) => cookie.name === 'agent_bridge_admin' || cookie.name === 'posthog'));
 
-  const clearedAgain = await syncKettuPartition({
+  const changedAgain = await syncKettuPartition({
     kettuSession,
     workspaceSession,
     config: CONFIG,
@@ -180,11 +215,12 @@ test('syncKettuPartition：换号清空分区存储并同步 SSO Cookie，同号
     bindings,
     onBindingsChange: async (value) => saved.push({ ...value }),
   });
-  assert.equal(clearedAgain, true);
-  assert.equal(cleared.length, 2);
+  assert.equal(changedAgain, true);
+  assert.equal(storageClears.length, 2);
+  assert.equal(cacheClears.length, 2);
   assert.equal(bindings.personal, 'user2');
 
-  const clearedSame = await syncKettuPartition({
+  const same = await syncKettuPartition({
     kettuSession,
     workspaceSession,
     config: CONFIG,
@@ -193,9 +229,109 @@ test('syncKettuPartition：换号清空分区存储并同步 SSO Cookie，同号
     bindings,
     onBindingsChange: async (value) => saved.push({ ...value }),
   });
-  assert.equal(clearedSame, false);
-  assert.equal(cleared.length, 2);
+  assert.equal(same, false);
+  assert.equal(storageClears.length, 2);
+  assert.equal(cacheClears.length, 2);
+  // 同号也会在同步前清理目标分区旧 Cookie，再只写入 SSO
   assert.equal(stored.length, 3);
+  assert.ok(!stored.some((cookie) => cookie.name === 'agent_bridge_admin'));
+});
+
+test('syncKettuPartition：绑定持久化失败时不保留失败绑定并抛出阻止加载', async () => {
+  const kettuSession = {
+    clearStorageData: async () => {},
+    clearCache: async () => {},
+    cookies: {
+      get: async () => [],
+      remove: async () => true,
+      set: async () => {},
+    },
+  };
+  const workspaceSession = {
+    cookies: {
+      get: async () => [{ name: 'agent_bridge_sso', value: 'token', path: '/', httpOnly: true }],
+    },
+  };
+  const bindings = { personal: 'old-user' };
+  await assert.rejects(
+    () => syncKettuPartition({
+      kettuSession,
+      workspaceSession,
+      config: CONFIG,
+      scope: 'personal',
+      userId: 'new-user',
+      bindings,
+      onBindingsChange: async () => false,
+    }),
+    /绑定记录/,
+  );
+  assert.equal(bindings.personal, 'old-user');
+});
+
+test('authorizeKettuWorkspace：按 scope 与 profile 调用授权接口并拒绝失败', async () => {
+  const calls = [];
+  const workspaceSession = {
+    fetch: async (url, options) => {
+      calls.push({ url, options });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ status: 'running', profile_key: 'plane-a' }),
+      };
+    },
+  };
+  await authorizeKettuWorkspace({
+    workspaceSession,
+    config: CONFIG,
+    scope: 'shared',
+    profileKey: 'plane-a',
+  });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/api\/v1\/agent-workspace\/authorize\?agent=kettu&mode=web$/);
+  assert.equal(calls[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    scope: 'shared',
+    profile_key: 'plane-a',
+  });
+
+  const deniedSession = {
+    fetch: async () => ({
+      ok: false,
+      status: 403,
+      json: async () => ({ detail: '当前工作台的能力平面已不可访问' }),
+    }),
+  };
+  await assert.rejects(
+    () => authorizeKettuWorkspace({ workspaceSession: deniedSession, config: CONFIG, scope: 'personal', profileKey: '' }),
+    /能力平面已不可访问/,
+  );
+});
+
+test('clearKettuPartitionData：清理存储、缓存与旧 Cookie', async () => {
+  const events = [];
+  const session = {
+    clearStorageData: async (options) => events.push(['storage', options]),
+    clearCache: async () => events.push(['cache']),
+    cookies: {
+      get: async () => [{ name: 'agent_bridge_sso' }, { name: 'agent_bridge_admin' }],
+      remove: async (url, name) => events.push(['remove', url, name]),
+    },
+  };
+  await clearKettuPartitionData(session, ORIGIN);
+  assert.equal(events.filter((event) => event[0] === 'storage').length, 1);
+  assert.equal(events.filter((event) => event[0] === 'cache').length, 1);
+  assert.deepEqual(
+    events.filter((event) => event[0] === 'remove').map((event) => event[2]),
+    ['agent_bridge_sso', 'agent_bridge_admin'],
+  );
+});
+
+test('配对片段脱敏：/pair# 与 kettu.sh/pair# 不进入日志与展示地址', () => {
+  const url = 'https://kettu.sh/pair#TOP_SECRET_PAYLOAD';
+  assert.ok(!redactUrlForLog(url).includes('TOP_SECRET_PAYLOAD'));
+  assert.ok(!sanitizeUrlForDisplay(url).includes('TOP_SECRET_PAYLOAD'));
+  const local = `${ORIGIN}/pair#ANOTHER_SECRET`;
+  assert.ok(!redactUrlForLog(local).includes('ANOTHER_SECRET'));
 });
 
 function makeFakeElectronWebContents() {
@@ -265,19 +401,22 @@ test('tabManager：Kettu live URL 以顶层 WebContentsView 在对应分区加�
     getContentTop: () => 0,
     onStateChange: () => {},
     onShortcut: () => {},
-    prepareKettuTab: async (scope) => {
-      prepared.push(scope);
-      return { scope };
+    prepareKettuTab: async (route) => {
+      prepared.push(route);
+      return route;
     },
   });
-  const liveUrl = `${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=shared&mode=web`;
+  const liveUrl = `${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=shared&mode=web&profile=plane-a`;
   const tab = manager.createTab(liveUrl, { activate: true });
   assert.ok(tab);
   await new Promise((resolve) => setTimeout(resolve, 10));
 
   assert.equal(created[0].options.webPreferences.partition, 'persist:agent-bridge-kettu-shared');
-  assert.deepEqual(prepared, ['shared']);
-  assert.ok(created[0].webContents.loadedUrls.includes(`${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=shared&mode=web`) === false);
+  assert.equal(prepared.length, 1);
+  assert.equal(prepared[0].scope, 'shared');
+  assert.equal(prepared[0].profileKey, 'plane-a');
+  assert.equal(tab.kettuProfileKey, 'plane-a');
+  assert.ok(created[0].webContents.loadedUrls.includes(liveUrl) === false);
   assert.ok(created[0].webContents.loadedUrls.includes(`${ORIGIN}/agent-workspace-kettu-shared/`));
   assert.equal(tab.logicalUrl, liveUrl);
   assert.equal(tab.kettuScope, 'shared');
@@ -292,7 +431,66 @@ test('tabManager：Kettu live URL 以顶层 WebContentsView 在对应分区加�
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
-test('Kettu 标签刷新前校验平台会话与工作台授权，拒绝时不重载', async () => {
+test('tabManager：默认分区 bootstrap 303 落地 Kettu live URL 时迁移到 Kettu 分区顶层', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-kettu-redirect-'));
+  const created = [];
+  class FakeWebContentsView {
+    constructor(options) {
+      this.options = options;
+      this.webContents = makeFakeElectronWebContents();
+      created.push(this);
+    }
+  }
+  const prepared = [];
+  const manager = createTabManager({
+    app: { getPath: () => tempDir },
+    WebContentsView: FakeWebContentsView,
+    workspacePartition: 'persist:agent-bridge-workspace',
+    config: CONFIG,
+    userAgent: 'Chrome/1 AgentBridgeClient/1.0',
+    getShellWindow: () => null,
+    getContentTop: () => 0,
+    onStateChange: () => {},
+    onShortcut: () => {},
+    prepareKettuTab: async (route) => {
+      prepared.push(route);
+      return route;
+    },
+  });
+  const bootstrapUrl = `${ORIGIN}/agent-client/bootstrap?ticket=ticket-1`;
+  const bootstrapTab = manager.createTab(bootstrapUrl, { activate: true });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].options.webPreferences.partition, 'persist:agent-bridge-workspace');
+
+  const liveUrl = `${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=personal&mode=web&profile=p1`;
+  const event = {
+    url: liveUrl,
+    isMainFrame: true,
+    prevented: false,
+    preventDefault() {
+      this.prevented = true;
+    },
+  };
+  created[0].webContents.emit('will-redirect', event);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(event.prevented, true);
+  assert.equal(bootstrapTab.destroyed, true);
+  assert.equal(created.length, 2);
+  assert.equal(created[1].options.webPreferences.partition, 'persist:agent-bridge-kettu-personal');
+  assert.equal(prepared.length, 1);
+  assert.equal(prepared[0].scope, 'personal');
+  assert.equal(prepared[0].profileKey, 'p1');
+  assert.ok(
+    created[1].webContents.loadedUrls.includes(`${ORIGIN}/agent-workspace-kettu/`),
+    JSON.stringify(created[1].webContents.loadedUrls),
+  );
+  manager.shutdown();
+  fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+test('Kettu 标签刷新：401 禁止重载，409 重跑授权/同步/引导入口，不直接 reload', async () => {
   const calls = [];
   const setup = ({ status = 'valid', access = 'allowed' } = {}) => {
     calls.length = 0;
@@ -314,21 +512,25 @@ test('Kettu 标签刷新前校验平台会话与工作台授权，拒绝时不�
         calls.push(`access:${scope}`);
         return access;
       },
-      async prepareKettuTab(scope) {
-        calls.push(`prepare:${scope}`);
+      async prepareKettuTab(route) {
+        calls.push(`prepare:${route.scope}:${route.profileKey}`);
       },
       onRefreshDenied: result => calls.push(result),
     });
     const webContents = {
       getURL: () => `${ORIGIN}/agent-workspace-kettu-shared/`,
       reload: () => calls.push('reload'),
+      stop: () => calls.push('stop'),
+      loadURL: async (url) => calls.push(`load:${url}`),
     };
     manager.tabs.push({
       id: 1,
       destroyed: false,
       attached: false,
       kettuScope: 'shared',
-      logicalUrl: `${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=shared&mode=web`,
+      kettuProfileKey: 'plane-a',
+      kettuEntryUrl: `${ORIGIN}/agent-workspace-kettu-shared/`,
+      logicalUrl: `${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=shared&mode=web&profile=plane-a`,
       webRtcGuardInstalled: true,
       guard: { isAttached: () => true },
       view: { webContents },
@@ -338,14 +540,52 @@ test('Kettu 标签刷新前校验平台会话与工作台授权，拒绝时不�
   };
 
   await setup().reloadActive();
-  assert.deepEqual(calls, ['me', 'access:shared', 'prepare:shared', 'reload']);
+  assert.deepEqual(calls, ['me', 'access:shared', 'prepare:shared:plane-a', 'reload']);
 
   await setup({ status: 'expired' }).reloadActive();
-  assert.deepEqual(calls, ['me', 'reenter']);
+  assert.deepEqual(calls, ['me', 'stop', 'login_expired']);
+
+  await setup({ access: 'reenter' }).reloadActive();
+  assert.deepEqual(calls, [
+    'me',
+    'access:shared',
+    'prepare:shared:plane-a',
+    `load:${ORIGIN}/agent-workspace-kettu-shared/`,
+  ]);
+
+  await setup({ access: 'login_expired' }).reloadActive();
+  assert.deepEqual(calls, ['me', 'access:shared', 'stop', 'login_expired']);
 
   await setup({ access: 'denied' }).reloadActive();
   assert.deepEqual(calls, ['me', 'access:shared', 'denied']);
 
-  await setup({ access: 'reenter' }).reloadActive();
-  assert.deepEqual(calls, ['me', 'access:shared', 'reload']);
+  await setup({ access: 'unavailable' }).reloadActive();
+  assert.deepEqual(calls, ['me', 'access:shared', 'unavailable']);
+});
+
+test('导航守卫：bootstrap 303 落地 Kettu live URL 时拦截并交给顶层分区迁移', () => {
+  const wc = new EventEmitter();
+  wc.setWindowOpenHandler = () => {};
+  const handled = [];
+  installNavigationGuards({
+    webContents: wc,
+    config: CONFIG,
+    isGuardActive: () => true,
+    onKettuLiveNavigation: (url) => {
+      handled.push(url);
+      return true;
+    },
+  });
+  const liveUrl = `${ORIGIN}/agent-bridge/workspace/live?agent=kettu&scope=personal&mode=web&profile=p1`;
+  const event = {
+    url: liveUrl,
+    isMainFrame: true,
+    prevented: false,
+    preventDefault() {
+      this.prevented = true;
+    },
+  };
+  wc.emit('will-redirect', event);
+  assert.equal(event.prevented, true);
+  assert.deepEqual(handled, [liveUrl]);
 });

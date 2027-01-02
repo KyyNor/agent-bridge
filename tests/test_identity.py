@@ -82,3 +82,43 @@ def test_sso_cookie_supplies_actor_to_api(wm_paths) -> None:
     response = client.get("/api/v1/capabilities/mcp-services")
 
     assert response.status_code == 200
+
+
+def test_strict_web_sso_rejects_cli_header_and_admin_cookie() -> None:
+    from agent_bridge.core.domain import AuthenticationRequired
+
+    class _Admin:
+        cookie_name = "agent_bridge_admin"
+
+        def decode_session(self, token: str):
+            return "admin" if token == "admin-session" else None
+
+    resolver = RequestIdentityResolver(
+        IdentityConfig(sso_secret="strict-sso-secret-at-least-32-bytes"),
+        admin_access=_Admin(),
+        admin_actor_provider=lambda: "root",
+    )
+    app = FastAPI()
+
+    @app.get("/web-actor")
+    def web_actor(request: Request):
+        try:
+            identity = resolver.resolve_web_sso(request)
+        except AuthenticationRequired as exc:
+            return {"error": exc.status_code}
+        return {"user_id": identity.user_id, "source": identity.source}
+
+    client = TestClient(app)
+    assert client.get("/web-actor", headers={"X-Agent-Bridge-User": "alice"}).json() == {"error": 401}
+    assert client.get("/web-actor", cookies={"agent_bridge_admin": "admin-session"}).json() == {"error": 401}
+    # 管理员 Cookie 与 CLI 头同时存在也拒绝
+    assert client.get(
+        "/web-actor",
+        headers={"X-Agent-Bridge-User": "alice"},
+        cookies={"agent_bridge_admin": "admin-session"},
+    ).json() == {"error": 401}
+    token = _token("strict-sso-secret-at-least-32-bytes", user_id="alice")
+    assert client.get("/web-actor", cookies={"agent_bridge_sso": token}).json() == {
+        "user_id": "alice",
+        "source": "web_sso",
+    }

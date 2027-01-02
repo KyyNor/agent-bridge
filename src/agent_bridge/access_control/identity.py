@@ -66,6 +66,17 @@ class RequestIdentityResolver:
                 )
         return self.resolve_base(request)
 
+    def resolve_web_sso(self, request: Request) -> ActorIdentity:
+        """严格 Web SSO：只接受有效 SSO Cookie，拒绝 CLI Header 与维护管理员 Cookie。
+
+        工作台代理、配对与刷新接口面向隔离客户端内的浏览器页面，不能借用内部
+        CLI 身份头或管理员旁路 Cookie 冒充业务用户。
+        """
+        token = request.cookies.get(self.config.cookie_name, "").strip()
+        if not token:
+            raise AuthenticationRequired("未识别到有效的统一登录会话")
+        return self.decode_sso_token(token, strict_web=True)
+
     def resolve_base(self, request: Request) -> ActorIdentity:
         token = request.cookies.get(self.config.cookie_name, "").strip()
         if token:
@@ -78,7 +89,7 @@ class RequestIdentityResolver:
 
         raise AuthenticationRequired("未识别到 Agent Bridge 调用者")
 
-    def decode_sso_token(self, token: str) -> ActorIdentity:
+    def decode_sso_token(self, token: str, *, strict_web: bool = False) -> ActorIdentity:
         if not self.config.sso_secret:
             raise AuthenticationRequired("Agent Bridge 尚未配置统一登录密钥")
         try:
@@ -93,6 +104,8 @@ class RequestIdentityResolver:
         except jwt.InvalidTokenError as exc:
             raise AuthenticationRequired("统一登录凭证无效") from exc
 
+        if strict_web and payload.get("ab_handoff_web_sso", True) is not True:
+            raise AuthenticationRequired("请使用统一登录身份重新签发直达链接")
         user_id = str(payload.get(self.config.user_id_claim) or "").strip()
         if not user_id:
             raise ValidationError("统一登录凭证缺少用户 ID")

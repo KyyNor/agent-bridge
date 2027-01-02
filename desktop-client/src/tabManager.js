@@ -9,7 +9,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { orcaRefreshTarget, refreshPairedOrca } = require('./orcaRefresh');
-const { resolveKettuRoute } = require('./kettuPartitions');
+const { kettuPrefixFor, resolveKettuRoute } = require('./kettuPartitions');
 
 const {
   isUrlAllowed,
@@ -231,6 +231,7 @@ function installNavigationGuards(options) {
     config,
     onBlock = () => {},
     onSameOriginOpen = () => {},
+    onKettuLiveNavigation = null,
     isGuardActive = null,
     onGuardFailure = null,
   } = options;
@@ -266,6 +267,22 @@ function installNavigationGuards(options) {
           }
         }
         return false;
+      }
+    }
+    if (typeof onKettuLiveNavigation === 'function' && isUrlAllowed(url, config) && url !== 'about:blank') {
+      const mainFrame =
+        details && typeof details.isMainFrame === 'boolean' ? details.isMainFrame : fallbackIsMainFrame;
+      if (mainFrame) {
+        let intercepted = false;
+        try {
+          intercepted = onKettuLiveNavigation(url, { layer, details }) === true;
+        } catch {
+          intercepted = false;
+        }
+        if (intercepted) {
+          if (details && typeof details.preventDefault === 'function') details.preventDefault();
+          return false;
+        }
       }
     }
     if (isUrlAllowed(url, config)) return true;
@@ -607,6 +624,20 @@ function createTabManager(options) {
       config,
       onBlock,
       onSameOriginOpen: (url) => setImmediate(() => createTab(url, { activate: true })),
+      onKettuLiveNavigation: (url) => {
+        const route = resolveKettuRoute(url, config.origin);
+        if (!route) return false;
+        // Kettu 分区顶层标签加载前缀文档时允许正常导航；其余情况（bootstrap 303
+        // 落地、默认分区 window.open/跳转到 Kettu live URL 等）迁移到对应分区顶层。
+        if (!route.isWorkspaceLive && tab.kettuScope === route.scope) return false;
+        const activate = tab.id === activeTabId;
+        setImmediate(() => {
+          if (tab.destroyed || shuttingDown) return;
+          closeTab(tab.id);
+          createTab(url, { activate });
+        });
+        return true;
+      },
       isGuardActive: () => isTabGuardActive(tab),
       onGuardFailure: () => handleGuardFailure(tab, 'guard-missing-navigation'),
     });
@@ -665,6 +696,10 @@ function createTabManager(options) {
       webRtcGuardInstalled: false,
       webRtcGuardError: '',
       kettuScope: kettuRoute ? kettuRoute.scope : null,
+      kettuProfileKey: kettuRoute ? kettuRoute.profileKey || '' : '',
+      kettuEntryUrl: kettuRoute
+        ? kettuRoute.entryUrl || new URL(kettuPrefixFor(kettuRoute.scope) + '/', config.origin).href
+        : null,
       logicalUrl: kettuRoute ? kettuRoute.logicalUrl : null,
     };
     const view = new WebContentsView({
@@ -772,7 +807,7 @@ function createTabManager(options) {
       if (tab.destroyed || shuttingDown) return;
       if (kettuRoute) {
         try {
-          await prepareKettuTab(kettuRoute.scope);
+          await prepareKettuTab(kettuRoute, { tabId: tab.id, initializing: true });
         } catch (error) {
           if (!tab.destroyed) {
             tab.initializing = false;
@@ -830,6 +865,21 @@ function createTabManager(options) {
     persistTabs();
   }
 
+  function closeKettuTabs(exceptId = null) {
+    let closed = 0;
+    for (const tab of [...tabs]) {
+      if (!tab.kettuScope) continue;
+      if (tab.initializing && exceptId != null && tab.id === exceptId) continue;
+      closeTab(tab.id);
+      closed += 1;
+    }
+    return closed;
+  }
+
+  function hasKettuTabs() {
+    return tabs.some((tab) => Boolean(tab.kettuScope) && !tab.destroyed);
+  }
+
   function activateTab(id) {
     if (!tabs.some((tab) => tab.id === id)) return;
     activeTabId = id;
@@ -850,6 +900,10 @@ function createTabManager(options) {
     const tab = tabs.find((item) => item.id === id);
     if (!tab || tab.destroyed) return false;
     if (!isUrlAllowed(url, config) || !ensureGuardActive(tab)) throw new Error('工作台标签无法安全跳转');
+    if (resolveKettuRoute(url, config.origin) || tab.kettuScope) {
+      closeTab(tab.id);
+      return Boolean(createTab(url, { activate: true }));
+    }
     activateTab(id);
     await tab.view.webContents.loadURL(url);
     return true;
@@ -869,27 +923,47 @@ function createTabManager(options) {
     const url = tabUrl(tab);
     tab.refreshing = true;
     if (tab.kettuScope) {
-      // Kettu 顶层标签刷新前先校验平台会话与当前工作台授权；已配对分区换号时
-      // 还会清理存储并同步 SSO Cookie，再重载当前文档。
+      // Kettu 顶层标签刷新前先校验平台会话与当前工作台授权；401 禁止重载，
+      // 409 重跑完整授权/SSO 同步/引导页入口流程，绝不在 reenter 分支直接 reload。
       try {
         const status = await checkSession();
         if (activeTab() !== tab || !ensureGuardActive(tab)) return;
         if (status !== 'valid') {
-          onRefreshDenied('reenter');
+          if (typeof webContents.stop === 'function') webContents.stop();
+          if (status === 'expired') closeKettuTabs();
+          onRefreshDenied(status === 'expired' ? 'login_expired' : 'unavailable');
           return;
         }
         const access = await checkKettuRefreshAccess(tab.kettuScope);
         if (activeTab() !== tab || !ensureGuardActive(tab)) return;
+        const route = {
+          scope: tab.kettuScope,
+          profileKey: tab.kettuProfileKey || '',
+        };
         if (access === 'allowed') {
-          await prepareKettuTab(tab.kettuScope);
-          if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) webContents.reload();
+          await prepareKettuTab(route, { tabId: tab.id, syncOnly: true });
+          if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) {
+            webContents.reload();
+          }
         } else if (access === 'reenter') {
-          if (activeTab() === tab && tabUrl(tab) === url && ensureGuardActive(tab)) webContents.reload();
+          await prepareKettuTab(route, { tabId: tab.id });
+          const entryUrl =
+            tab.kettuEntryUrl ||
+            new URL(kettuPrefixFor(tab.kettuScope) + '/', config.origin).href;
+          if (activeTab() === tab && !tab.destroyed && ensureGuardActive(tab)) {
+            await webContents.loadURL(entryUrl);
+          }
+        } else if (access === 'login_expired') {
+          if (activeTab() === tab && ensureGuardActive(tab) && typeof webContents.stop === 'function') {
+            webContents.stop();
+          }
+          closeKettuTabs();
+          onRefreshDenied('login_expired');
         } else {
           onRefreshDenied(access);
         }
-      } catch {
-        // 刷新前校验失败时不重载内页。
+      } catch (error) {
+        onRefreshDenied(error?.status === 401 ? 'login_expired' : 'unavailable');
       } finally {
         tab.refreshing = false;
       }
@@ -981,6 +1055,8 @@ function createTabManager(options) {
     getActiveTab: activeTab,
     createTab,
     closeTab,
+    closeKettuTabs,
+    hasKettuTabs,
     activateTab,
     navigateTab,
     cycleTab,

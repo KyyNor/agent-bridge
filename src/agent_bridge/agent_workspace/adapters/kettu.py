@@ -29,7 +29,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.agent_workspace import kettu_injection, process_tree
+from agent_bridge.agent_workspace import kettu_injection, kettu_paths, process_tree
 from agent_bridge.agent_workspace.adapter import WorkspaceLaunchPlan
 from agent_bridge.agent_workspace.capability import WorkspaceSelection
 from agent_bridge.agent_workspace.kettu_versions import (
@@ -38,7 +38,7 @@ from agent_bridge.agent_workspace.kettu_versions import (
     normalize_kettu_command,
     render_kettu_command,
 )
-from agent_bridge.agent_workspace.launcher import LinuxIdentity, ensure_user_config_dir
+from agent_bridge.agent_workspace.launcher import LinuxIdentity
 from agent_bridge.core.config import managed_subprocess_trust_env
 from agent_bridge.core.domain import ValidationError
 
@@ -62,19 +62,26 @@ def control_sock_bytes(config_dir: Path) -> int:
     return len(str(Path(config_dir) / _CONTROL_SOCK_NAME).encode("utf-8"))
 
 
-def resolve_kettu_config_dir(identity: LinuxIdentity, runtime_owner: str) -> Path:
-    """解析并创建 Kettu 数据目录，必要时使用稳定短哈希子目录满足 103 字节上限。
+def resolve_kettu_config_dir(
+    identity: LinuxIdentity, runtime_owner: str, *, scope: str = "personal"
+) -> Path:
+    """解析并安全创建 Kettu 数据目录，必要时使用稳定短哈希满足 103 字节上限。
 
-    默认 ``<linux home>/.config/agent-bridge/kettu/<runtime-owner>/``。若
-    ``<dir>/control.sock`` 超过 103 字节，改用同一父目录下稳定的
-    ``h-<12 位 sha256>`` 子目录；仍超限时抛出明确 ``ValidationError``。
+    目录层级固定为 ``<linux home>/.config/agent-bridge/kettu/<scope>/<owner>/``
+    （个人与共享分目录，杜绝业务用户 ID 与 Linux 用户名相同时共用目录/密钥）；
+    若 ``<dir>/control.sock`` 超过 103 字节，改用同 scope 下稳定的
+    ``h-<12 位 sha256>`` 目录之外，绝不跟随软链或 chown/chmod 非新建目录。
     """
-    base = identity.home / ".config" / "agent-bridge" / "kettu"
+    if scope not in {"personal", "shared"}:
+        raise ValidationError(f"Kettu 数据目录范围不合法：{scope!r}")
+    if not runtime_owner or runtime_owner in {".", ".."} or "/" in runtime_owner or "\\" in runtime_owner:
+        raise ValidationError(f"Kettu 数据目录所有者标识不合法：{runtime_owner!r}")
+    base = identity.home / ".config" / "agent-bridge" / "kettu" / scope
     candidate_name = runtime_owner
     candidate_dir = base / candidate_name
     if control_sock_bytes(candidate_dir) > KETTU_CONTROL_SOCK_MAX_BYTES:
         digest = hashlib.sha256(
-            f"{runtime_owner}|{candidate_dir}".encode("utf-8")
+            f"{scope}|{runtime_owner}|{candidate_dir}".encode("utf-8")
         ).hexdigest()[:12]
         candidate_name = f"h-{digest}"
         candidate_dir = base / candidate_name
@@ -86,12 +93,17 @@ def resolve_kettu_config_dir(identity: LinuxIdentity, runtime_owner: str) -> Pat
                 f"Linux 用户 home={identity.home}）；请缩短 home 路径或使用更短的 Linux 用户名"
             )
         logger.info(
-            "Kettu 数据目录路径超过 control.sock 上限，使用短哈希目录 owner=%s dir=%s",
+            "Kettu 数据目录路径超过 control.sock 上限，使用短哈希目录 scope=%s owner=%s dir=%s",
+            scope,
             runtime_owner,
             candidate_dir,
         )
-    return ensure_user_config_dir(
-        identity, ".config", "agent-bridge", "kettu", owner_name=candidate_name
+    return kettu_paths.ensure_dir_chain(
+        identity.home,
+        (".config", "agent-bridge", "kettu", scope, candidate_name),
+        uid=identity.uid,
+        gid=identity.gid,
+        label="Kettu 配置",
     )
 
 
@@ -115,6 +127,12 @@ class KettuWorkspaceAdapter:
     startup_timeout_seconds = KETTU_STARTUP_TIMEOUT_SECONDS
     stop_grace_seconds = KETTU_STOP_GRACE_SECONDS
     probe_path = "/"
+    # Kettu 启动/重启必须在确认旧进程与标记后代退出后才恢复或重写托管注入。
+    require_clean_stop_before_restart = True
+    requires_web_sso = True
+    pair_path = "/_ab/pair"
+    sandbox_frame_prefix = "/frame/"
+    monitor_websocket_access = True
 
     def __init__(self, *, configs, launcher=None, mcp_url: str = "", memory=None, paths=None) -> None:
         self._configs = configs
@@ -126,8 +144,10 @@ class KettuWorkspaceAdapter:
     def supports_scope(self, scope: str) -> bool:
         return True
 
-    def config_dir(self, identity: LinuxIdentity, runtime_owner: str) -> Path:
-        return resolve_kettu_config_dir(identity, runtime_owner)
+    def config_dir(
+        self, identity: LinuxIdentity, runtime_owner: str, *, scope: str = "personal"
+    ) -> Path:
+        return resolve_kettu_config_dir(identity, runtime_owner, scope=scope)
 
     def build_launch_plan(
         self,
@@ -151,7 +171,7 @@ class KettuWorkspaceAdapter:
             str(runtime_config.get("kettu_command") or DEFAULT_KETTU_COMMAND)
         )
         command = render_kettu_command(template, port)
-        config_dir = self.config_dir(identity, runtime_owner)
+        config_dir = self.config_dir(identity, runtime_owner, scope=scope)
         mark = process_tree.runtime_mark_value(scope, runtime_key)
         env = self._build_env(identity, config_dir, port=port, mark=mark)
         capability = workspace.capability if workspace is not None else None
@@ -218,7 +238,7 @@ class KettuWorkspaceAdapter:
             str(runtime_config.get("kettu_command") or DEFAULT_KETTU_COMMAND)
         )
         binary = kettu_binary_from_command(template)
-        config_dir = self.config_dir(identity, runtime_owner)
+        config_dir = self.config_dir(identity, runtime_owner, scope=scope)
         mark = process_tree.runtime_mark_value(scope, runtime_key)
         env = self._build_env(identity, config_dir, port=port, mark=mark)
         return WorkspaceLaunchPlan(

@@ -84,7 +84,9 @@ class WorkspaceAgentAdapter(Protocol):
     def supports_scope(self, scope: str) -> bool:
         """该 adapter 是否支持此工作空间范围。"""
 
-    def config_dir(self, identity: LinuxIdentity, runtime_owner: str) -> Path:
+    def config_dir(
+        self, identity: LinuxIdentity, runtime_owner: str, *, scope: str = "personal"
+    ) -> Path:
         """该 runtime 的配置/会话目录（个人用业务用户，共享用 Linux 用户）。"""
 
     def build_launch_plan(

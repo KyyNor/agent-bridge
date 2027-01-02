@@ -28,8 +28,8 @@ const { createCompletionNotifications, createCompletionRequest } = require('./co
 const {
   KETTU_PARTITIONS,
   kettuRouteHeaderFor,
-  syncKettuPartition,
 } = require('./kettuPartitions');
+const { createKettuAccess } = require('./kettuAccess');
 
 const ASSETS_DIR = path.join(__dirname, 'assets');
 const APP_ICON_PATHS = {
@@ -168,6 +168,7 @@ async function startClient(electron, loaded, options = {}) {
   let kettuSessions = {};
   const kettuBindings = {};
   let kettuBindingsLoaded = false;
+  let kettuAccess;
   let userAgent = '';
   let tabManager = null;
   let completionNotifications = null;
@@ -263,55 +264,25 @@ async function startClient(electron, loaded, options = {}) {
     try {
       fs.mkdirSync(app.getPath('userData'), { recursive: true });
       fs.writeFileSync(kettuBindingsPath(), JSON.stringify({ ...kettuBindings }), 'utf8');
+      return true;
     } catch {
-      /* 绑定记录写入失败不阻塞打开，下次打开会保守清理该分区存储 */
+      /* 绑定记录写入失败返回 false，由同步流程阻止加载内页 */
+      return false;
     }
-  }
-
-  async function fetchCurrentUserId() {
-    if (!config || !workspaceSession) return '';
-    try {
-      const response = await workspaceSession.fetch(`${config.origin}/api/v1/access/me`, {
-        credentials: 'include',
-        cache: 'no-store',
-        redirect: 'error',
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!response.ok) return '';
-      const payload = await response.json();
-      return payload && typeof payload.user_id === 'string' ? payload.user_id : '';
-    } catch {
-      return '';
-    }
-  }
-
-  async function prepareKettuTab(scope) {
-    if (!config || !kettuSessions[scope]) throw new Error('Kettu 工作台配置无效');
-    loadKettuBindings();
-    const userId = await fetchCurrentUserId();
-    if (!userId) throw new Error(LOGIN_EXPIRED_MESSAGE);
-    await syncKettuPartition({
-      kettuSession: kettuSessions[scope],
-      workspaceSession,
-      config,
-      scope,
-      userId,
-      bindings: kettuBindings,
-      onBindingsChange: persistKettuBindings,
-    });
-    return { scope, userId };
   }
 
   async function checkKettuRefreshAccess(scope) {
     try {
+      const headers = userAgent ? { 'User-Agent': userAgent } : {};
       const response = await workspaceSession.fetch(
         `${config.origin}/api/v1/agent-workspace/kettu/refresh-access?scope=${scope}`,
         { method: 'POST', credentials: 'include', cache: 'no-store', redirect: 'error',
-          signal: AbortSignal.timeout(5000) },
+          headers, signal: AbortSignal.timeout(5000) },
       );
       if (response.status === 204) return 'allowed';
-      if (response.status === 409 || response.status === 401) return 'reenter';
-      if (response.status === 403) return 'denied';
+      if (response.status === 409) return 'reenter';
+      if (response.status === 401) return 'login_expired';
+      if (response.status === 403 || response.status === 400) return 'denied';
     } catch {
       // 无法确认权限时不重载 Kettu 内页。
     }
@@ -697,10 +668,11 @@ async function startClient(electron, loaded, options = {}) {
     checkSession,
     checkOrcaRefreshAccess,
     checkKettuRefreshAccess,
-    prepareKettuTab,
+    prepareKettuTab: (route, context) => kettuAccess.prepare(route, context),
     onRefreshDenied: status => sendNotice(
-      status === 'denied' ? '当前工作台已不可访问，请从工作台入口重新进入。'
-        : '暂时无法确认工作台访问权限，请稍后重试。',
+      status === 'login_expired' ? LOGIN_EXPIRED_MESSAGE
+        : status === 'denied' ? '当前工作台已不可访问，请从工作台入口重新进入。'
+          : '暂时无法确认工作台访问权限，请稍后重试。',
       { kind: 'error', duration: 6000 },
     ),
   });
@@ -755,6 +727,11 @@ async function startClient(electron, loaded, options = {}) {
         tabManager.openBootstrapUrl(url);
       },
       onNotice: (message, noticeOptions) => sendNotice(message, noticeOptions),
+    });
+    loadKettuBindings();
+    kettuAccess = createKettuAccess({
+      config, workspaceSession, kettuSessions, tabManager, userAgent,
+      bindings: kettuBindings, persist: persistKettuBindings,
     });
   } else {
     await configureDenyAllNetworkLock({
@@ -854,6 +831,7 @@ async function startClient(electron, loaded, options = {}) {
       if (stateTimer) clearTimeout(stateTimer);
       if (clipboardTimer) clearInterval(clipboardTimer);
       clipboardTimer = null;
+      kettuAccess?.dispose();
       closeAgentsMenu();
       tabManager.shutdown();
       if (shellWindow && !shellWindow.isDestroyed()) shellWindow.destroy();

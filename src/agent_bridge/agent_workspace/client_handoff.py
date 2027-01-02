@@ -90,6 +90,7 @@ class ClientHandoffTicketRegistry:
         user_id: str,
         user_name: str,
         next_path: str,
+        web_sso: bool = False,
     ) -> str:
         normalized_path = validate_client_handoff_next_path(next_path)
         now = time.monotonic()
@@ -99,6 +100,7 @@ class ClientHandoffTicketRegistry:
             "user_id": user_id,
             "user_name": user_name or user_id,
             "next_path": normalized_path,
+            "web_sso": web_sso,
             "expires_at": now + self._ttl_seconds,
         }
         with self._lock:

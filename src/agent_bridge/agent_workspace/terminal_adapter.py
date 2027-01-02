@@ -66,7 +66,7 @@ class DshTerminalAdapter(TerminalAdapter, DshWorkspaceAdapter):
     ai_vision_block_key = "tui"
     ai_vision_profiles: tuple[str, ...] = ("tui",)
 
-    def config_dir(self, identity, runtime_owner):
+    def config_dir(self, identity, runtime_owner, *, scope="personal"):
         return ensure_user_config_dir(identity, ".config", "agent-bridge", "dsh-terminal", owner_name=runtime_owner)
 
     def build_launch_plan(self, *, identity, runtime_owner, scope, runtime_key, port,
@@ -151,7 +151,7 @@ class PiTerminalAdapter(TerminalAdapter, PiWorkspaceAdapter):
     port_base = 48700
     ai_vision_block_key = "tui"
 
-    def config_dir(self, identity, runtime_owner):
+    def config_dir(self, identity, runtime_owner, *, scope="personal"):
         return ensure_user_config_dir(identity, ".config", "agent-bridge", "pi-terminal", owner_name=runtime_owner)
 
     def build_launch_plan(self, **kwargs):

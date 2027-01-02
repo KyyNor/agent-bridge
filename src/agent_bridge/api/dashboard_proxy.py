@@ -402,7 +402,7 @@ def _forward_headers(raw_headers: Any, host: str) -> dict[str, str]:
     headers: dict[str, str] = {"host": host, "accept-encoding": "identity"}
     for name, value in raw_headers:
         lower = bytes(name).lower()
-        if lower in HOP_BY_HOP_HEADERS or lower in {b"host", b"accept-encoding"}:
+        if lower in HOP_BY_HOP_HEADERS or lower in {b"host", b"accept-encoding", b"x-agentbridge-workspace-route"}:
             continue
         headers[bytes(name).decode("latin-1")] = bytes(value).decode("latin-1")
     return headers

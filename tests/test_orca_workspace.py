@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
+import jwt
 import pytest
 from fastapi import Request
 
@@ -1177,7 +1178,7 @@ def test_orca_defaults_apply_without_profile_and_restore_on_stop(
     from agent_bridge.agent_workspace import orca_injection
 
     configure_runtime(service)
-    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+    install_fakes(service, home, passwd_lookup, monkeypatch)
 
     started = service.orca.authorize_workspace("user1", profile_key=None)
     assert started["status"] == "running"
@@ -1430,7 +1431,15 @@ def test_orca_refresh_and_proxy_reject_disabled_runtime_profile(
 
     configure_runtime(service)
     launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
-    resolver = _identity_resolver()
+    resolver = RequestIdentityResolver(IdentityConfig(sso_secret="orca-test-sso-secret-at-least-32-bytes"))
+    def sso_cookie(user: str) -> str:
+        token = jwt.encode(
+            {"user_id": user, "exp": int(time.time()) + 3600},
+            "orca-test-sso-secret-at-least-32-bytes",
+            algorithm="HS256",
+        )
+        return f"agent_bridge_sso={token}"
+
     app = FastAPI()
     app.add_middleware(AgentWorkspaceProxyMiddleware, service=service, identity_resolver=resolver)
 
@@ -1441,10 +1450,19 @@ def test_orca_refresh_and_proxy_reject_disabled_runtime_profile(
     async def agent_error(request: Request, exc: AgentBridgeError):
         return JSONResponse({"detail": exc.message}, status_code=exc.status_code)
 
-    app.include_router(create_agent_workspace_routes(service, actor), prefix="/api/v1")
+    app.include_router(
+        create_agent_workspace_routes(service, actor, identity_resolver=resolver),
+        prefix="/api/v1",
+    )
     client = TestClient(app)
-    headers = {"User-Agent": _CLIENT_UA, "X-Agent-Bridge-User": "user1", "Origin": "http://testserver"}
+    headers = {
+        "User-Agent": _CLIENT_UA,
+        "X-Agent-Bridge-User": "user1",
+        "Origin": "http://testserver",
+        "Cookie": sso_cookie("user1"),
+    }
     preflight = f"/api/v1/agent-workspace/orca/refresh-access?scope={scope}"
+    assert client.post(preflight, headers={k: v for k, v in headers.items() if k != "Cookie"}).status_code == 401
     assert client.post(preflight, headers=headers).status_code == 409
     assert launcher.starts == []
 
@@ -1461,7 +1479,11 @@ def test_orca_refresh_and_proxy_reject_disabled_runtime_profile(
         service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
         service.dsh_configs.save_group_config("root", group_key="groupb", linux_user="groupa")
         service.access.set_user_group(actor="root", user_id="user2", group_key="groupb")
-        other_member = {**headers, "X-Agent-Bridge-User": "user2"}
+        other_member = {
+            **headers,
+            "X-Agent-Bridge-User": "user2",
+            "Cookie": sso_cookie("user2"),
+        }
         assert client.post(preflight, headers=other_member).status_code == 403
 
     service.governance.upsert_profile("user1", "safe", "安全平面", "", "disabled")
