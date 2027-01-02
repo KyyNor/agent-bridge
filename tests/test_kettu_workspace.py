@@ -74,6 +74,11 @@ class _FakeKettuRuntime:
             raise self._access_error
         return self._target
 
+    generation = 1
+
+    def websocket_snapshot(self, user_id, *, scope, touch=False):
+        return self.require_runtime_target(user_id, scope=scope, touch=touch), (self.generation,)
+
     def ensure_running(self, user_id: str, *, workspace=None, scope: str = "personal", **kwargs):
         self.ensure_calls.append((user_id, scope))
         return {"status": "running"}
@@ -226,7 +231,7 @@ def test_kettu_proxy_root_serves_bootstrap_without_leaking_internal_endpoint() -
         middleware,
         _scope(
             "/agent-workspace-kettu-shared/",
-            headers={WORKSPACE_ROUTE_HEADER: "kettu:personal"},
+            headers={WORKSPACE_ROUTE_HEADER: "kettu:shared"},
         ),
     )
     assert status == 200
@@ -343,7 +348,7 @@ def test_kettu_pair_endpoint_returns_payload_no_store_and_checks_origin() -> Non
     scope = _scope(
         "/agent-workspace-kettu/_ab/pair",
         method="POST",
-        headers={"origin": "http://bridge.internal:8080"},
+        headers={"origin": "http://bridge.internal:8080", WORKSPACE_ROUTE_HEADER: "kettu:personal"},
     )
     status, headers, body = _drive(middleware, scope)
     assert status == 200
@@ -357,7 +362,7 @@ def test_kettu_pair_endpoint_returns_payload_no_store_and_checks_origin() -> Non
         _scope(
             "/agent-workspace-kettu-shared/_ab/pair",
             method="POST",
-            headers={"origin": "http://bridge.internal:8080"},
+            headers={"origin": "http://bridge.internal:8080", WORKSPACE_ROUTE_HEADER: "kettu:shared"},
         ),
     )
     assert status == 200 and json.loads(body)["payload"] == "ONE_TIME_PAYLOAD"
@@ -853,7 +858,7 @@ def test_disabled_flags_block_proxy_before_lookup(monkeypatch):
     middleware = _middleware(runtime)
     status, _, body = _drive(
         middleware,
-        _scope("/agent-workspace-kettu/assets/app.js"),
+        _scope("/agent-workspace-kettu/assets/app.js", headers={WORKSPACE_ROUTE_HEADER: "kettu:personal"}),
     )
     assert status == 400
     assert "尚未启用".encode("utf-8") in body
@@ -864,7 +869,7 @@ def test_disabled_flags_block_proxy_before_lookup(monkeypatch):
             _scope(
                 "/agent-workspace-kettu/_ab/pair",
                 method="POST",
-                headers={"origin": "http://bridge.internal:8080"},
+                headers={"origin": "http://bridge.internal:8080", WORKSPACE_ROUTE_HEADER: "kettu:personal"},
             ),
         )[0]
         == 400
@@ -881,7 +886,7 @@ def test_disabled_flags_block_proxy_before_lookup(monkeypatch):
             _scope(
                 "/agent-workspace-kettu/_ab/pair",
                 method="POST",
-                headers={"origin": "http://bridge.internal:8080"},
+                headers={"origin": "http://bridge.internal:8080", WORKSPACE_ROUTE_HEADER: "kettu:personal"},
             ),
         )[0]
         == 403
@@ -998,7 +1003,8 @@ def test_pair_route_accepts_only_web_sso_cookie():
     assert status == 200 and json.loads(body) == {"payload": PAIR_PAYLOAD}
 
 
-def test_real_ws_handshake_routes_binary_frames_and_revokes_access(monkeypatch):
+@pytest.mark.parametrize("cause", ["target", "restart", "logout", "access"])
+def test_real_ws_handshake_routes_binary_frames_and_revokes_access(monkeypatch, cause):
     from websockets.asyncio.server import serve
     from agent_bridge.api import workspace_proxy
 
@@ -1033,7 +1039,16 @@ def test_real_ws_handshake_routes_binary_frames_and_revokes_access(monkeypatch):
             async def send(message):
                 sent.append(message)
                 if message["type"] == "websocket.send":
-                    runtime._target = "http://127.0.0.1:1"
+                    if cause == "restart":
+                        runtime.generation += 1
+                    elif cause == "logout":
+                        from starlette.requests import HTTPConnection
+                        proxy.identity_resolver.revoke_session(HTTPConnection(scope))
+                    elif cause == "access":
+                        from agent_bridge.core.domain import AccessDenied
+                        runtime._access_error = AccessDenied("权限变更")
+                    else:
+                        runtime._target = "http://127.0.0.1:1"
 
             await asyncio.wait_for(proxy(scope, incoming.get, send), timeout=5)
             assert handshake[0].path == "/channel"
@@ -1066,3 +1081,40 @@ def test_internal_headers_absent_from_common_forwarder():
 
     result = _forward_headers([(b"X-AgentBridge-Workspace-Route", b"kettu:shared")], "localhost")
     assert WORKSPACE_ROUTE_HEADER not in {name.lower() for name in result}
+
+
+@pytest.mark.parametrize("suffix", ["/channel", "/_ab/pair", "/"])
+@pytest.mark.parametrize("route", ["", "kettu:shared", "kettu:personal"])
+def test_partition_required_before_protocol_dispatch(suffix, route):
+    runtime = _FakeKettuRuntime(_adapter())
+    proxy = _middleware(runtime)
+    path = KETTU_PERSONAL_PROXY_PREFIX + suffix
+    headers = {"origin": "http://bridge.internal:8080"}
+    if route:
+        headers[WORKSPACE_ROUTE_HEADER] = route
+    if route != "kettu:personal":
+        assert _drive(proxy, _scope(path, method="POST", headers=headers))[0] == 403
+    if route != "kettu:personal" or suffix == "/_ab/pair":
+        async def run():
+            messages = []
+            async def send(message):
+                messages.append(message)
+            async def receive():
+                return {"type": "websocket.connect"}
+            await proxy(_scope(path, scope_type="websocket", headers=headers), receive, send)
+            assert messages[-1]["code"] == 1008
+        asyncio.run(run())
+    assert not runtime.target_calls and not runtime.pair_calls and not runtime.ensure_calls
+
+
+def test_tokenized_frame_csp_preserves_token_and_source_boundary():
+    from agent_bridge.api.workspace_headers import _rewrite_kettu_frame_csp
+    token = "aZ_-" * 10 + "123"
+    upstream = "127.0.0.1:49051"
+    path = f"/frame/{token}/"
+    valid = f"http://{upstream}{path}"
+    invalid = f"{valid}x {upstream}/frame/{token}x/ https://bad{upstream}{path}"
+    original = f"connect-src {valid} {upstream}{path}; img-src {invalid}"
+    assert _rewrite_kettu_frame_csp(original, upstream_netloc=upstream, request_host="bridge:443") == (
+        f"connect-src http://bridge:443{path} bridge:443{path}; img-src {invalid}"
+    )

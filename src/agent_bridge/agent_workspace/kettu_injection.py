@@ -24,7 +24,6 @@ import hashlib
 import json
 import logging
 import os
-import stat
 from pathlib import Path
 from typing import Any
 
@@ -33,18 +32,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from agent_bridge.agent_workspace import kettu_paths
 from agent_bridge.agent_workspace.launcher import LinuxIdentity
-from agent_bridge.agent_workspace.orca_harness import (
-    cleanup_dsh_shell,
-    cleanup_pi_shell,
-    prepare_dsh_files,
-    prepare_opencode_files,
-    prepare_pi_files,
-)
-from agent_bridge.agent_workspace.orca_profile_store import (
-    capability_dir,
-    ensure_safe_managed_dir,
-    remove_capability_tree,
-)
+from agent_bridge.agent_workspace import kettu_harness
 from agent_bridge.core.domain import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -98,15 +86,8 @@ KETTU_OFFLINE_SETTINGS: dict[str, Any] = {
 def _resolve_owner(config_dir: Path, uid: int | None, gid: int | None) -> tuple[int, int]:
     if uid is not None and gid is not None:
         return uid, gid
-    try:
-        info = os.lstat(config_dir)
-    except OSError:
-        return (
-            os.geteuid() if uid is None else uid,
-            os.getegid() if gid is None else gid,
-        )
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise ValidationError(f"Kettu 数据目录不是真实目录：{config_dir}")
+    with kettu_paths.open_managed_dir(config_dir, uid=uid) as fd:
+        info = os.fstat(fd)
     return (
         int(info.st_uid) if uid is None else uid,
         int(info.st_gid) if gid is None else gid,
@@ -172,8 +153,6 @@ def _load_state(config_dir: Path, *, uid: int | None = None) -> dict[str, Any]:
     """读取托管状态；文件不存在返回空，损坏/不可读明确报错保留 marker。"""
     config_dir = Path(config_dir)
     owner = uid if uid is not None else _resolve_owner(config_dir, None, None)[0]
-    if not config_dir.exists():
-        return {}
     payload = kettu_paths.read_json_file(config_dir, _STATE_REL, uid=owner, label="Kettu 托管状态")
     if payload is None:
         return {}
@@ -232,10 +211,13 @@ def restore_kettu_offline_settings(
 ) -> bool:
     """恢复仍等于托管注入值的离线设置键；读取/写回失败保留 marker 并抛出。"""
     config_dir = Path(config_dir)
-    if not config_dir.exists():
+    try:
+        with kettu_paths.open_managed_dir(config_dir, uid=uid) as fd:
+            info = os.fstat(fd)
+            resolved_uid = info.st_uid
+            resolved_gid = info.st_gid if gid is None else gid
+    except FileNotFoundError:
         return False
-    resolved_uid, resolved_gid = _resolve_owner(config_dir, uid, gid)
-    _assert_safe_config_dir(config_dir, uid=resolved_uid)
     state = _load_state(config_dir, uid=resolved_uid)
     if "offline" not in state:
         return False
@@ -309,8 +291,6 @@ def apply_kettu_offline_settings(
 ) -> dict[str, Any]:
     """合并写入离线/回环直连设置，并记录被托管键的原值（保留用户其它键）。"""
     config_dir = Path(config_dir)
-    if not config_dir.exists():
-        raise ValidationError(f"Kettu 数据目录不存在：{config_dir}")
     _assert_safe_config_dir(config_dir, uid=identity.uid)
     restore_kettu_offline_settings(config_dir, uid=identity.uid, gid=identity.gid)
     # 已有 settings.json 损坏或不可读时 _read_settings 直接抛错，禁止以空字典覆盖。
@@ -367,21 +347,22 @@ def restore_kettu_capability_injection(
 ) -> None:
     """移除托管能力平面文件与 shell 注入条目；保留 shell 空壳。"""
     config_dir = Path(config_dir)
-    if not config_dir.exists():
+    try:
+        with kettu_paths.open_managed_dir(config_dir, uid=uid) as fd:
+            info = os.fstat(fd)
+            resolved_uid = info.st_uid
+            resolved_gid = info.st_gid if gid is None else gid
+    except FileNotFoundError:
         return
-    resolved_uid, resolved_gid = _resolve_owner(config_dir, uid, gid)
-    _assert_safe_config_dir(config_dir, uid=resolved_uid)
     state = _load_state(config_dir, uid=resolved_uid)
     capability_state = state.get("capability")
     if capability_state is not None and not isinstance(capability_state, dict):
         raise ValidationError("Kettu 能力平面托管状态字段损坏")
-    if capability_dir(config_dir).exists() or capability_dir(config_dir).is_symlink():
-        remove_capability_tree(config_dir)
-    cleanup_pi_shell(config_dir, uid=resolved_uid, gid=resolved_gid)
-    cleanup_dsh_shell(config_dir, uid=resolved_uid, gid=resolved_gid)
-    if capability_state is not None:
-        state.pop("capability", None)
-        _save_state(config_dir, state, uid=resolved_uid, gid=resolved_gid)
+    if capability_state is None:
+        return
+    kettu_harness.cleanup(config_dir, uid=resolved_uid, gid=resolved_gid, env_name=KETTU_CAPABILITY_ENV)
+    state.pop("capability", None)
+    _save_state(config_dir, state, uid=resolved_uid, gid=resolved_gid)
 
 
 def apply_kettu_capability_injection(
@@ -401,66 +382,17 @@ def apply_kettu_capability_injection(
         raise ValidationError("Kettu 能力平面注入缺少 MCP 地址")
     _assert_safe_config_dir(config_dir, uid=identity.uid)
     restore_kettu_capability_injection(config_dir, uid=identity.uid, gid=identity.gid)
-    capability_dir_path = capability_dir(config_dir)
-    ensure_safe_managed_dir(config_dir, capability_dir_path, uid=identity.uid, gid=identity.gid, mode=0o700)
+    # 在第一笔写入前记录恢复意图。即使中途失败也能重试清理。
+    state = _load_state(config_dir, uid=identity.uid)
+    state["capability"] = {"profile_key": profile_key}
+    _save_state(config_dir, state, uid=identity.uid, gid=identity.gid)
     try:
-        pi_dir = prepare_pi_files(
-            config_dir=config_dir,
-            identity=identity,
-            source_setting="",
-            profile_key=profile_key,
-            mcp_url=mcp_url,
-            capability_env=KETTU_CAPABILITY_ENV,
+        return kettu_harness.prepare(
+            config_dir, identity, profile_key, mcp_url, capability_token, KETTU_CAPABILITY_ENV
         )
-        opencode_file, opencode_state_dir = prepare_opencode_files(
-            config_dir=config_dir,
-            capability_dir=capability_dir_path,
-            identity=identity,
-            source_config="",
-            profile_key=profile_key,
-            mcp_url=mcp_url,
-            capability_env=KETTU_CAPABILITY_ENV,
-        )
-        dsh_info = prepare_dsh_files(
-            config_dir=config_dir,
-            identity=identity,
-            source_home_setting="",
-            profile_key=profile_key,
-            mcp_url=mcp_url,
-            capability_token=capability_token,
-        )
-        env = {
-            "PI_CODING_AGENT_DIR": str(pi_dir),
-            "OPENCODE_CONFIG": str(opencode_file),
-            "XDG_STATE_HOME": str(opencode_state_dir),
-        }
-        dsh_home = str(dsh_info["dsh_home"]) if dsh_info else ""
-        if dsh_home:
-            env["DSH_HOME"] = dsh_home
-        state = _load_state(config_dir, uid=identity.uid)
-        state["capability"] = {
-            "profile_key": profile_key,
-            "pi_config_dir": str(pi_dir),
-            "opencode_config": str(opencode_file),
-            "opencode_state_dir": str(opencode_state_dir),
-            "dsh_home": dsh_home,
-            "dsh_patch": str(dsh_info["dsh_patch"]) if dsh_info else "",
-        }
-        _save_state(config_dir, state, uid=identity.uid, gid=identity.gid)
     except Exception:
-        remove_capability_tree(config_dir)
-        cleanup_pi_shell(config_dir, uid=identity.uid, gid=identity.gid)
-        cleanup_dsh_shell(config_dir, uid=identity.uid, gid=identity.gid)
+        restore_kettu_capability_injection(config_dir, uid=identity.uid, gid=identity.gid)
         raise
-    logger.info(
-        "Kettu 能力平面注入完成 config_dir=%s profile=%s pi=%s opencode=%s dsh=%s",
-        config_dir,
-        profile_key,
-        pi_dir,
-        opencode_file,
-        dsh_home or "skipped",
-    )
-    return env
 
 
 def restore_kettu_injections(
@@ -511,7 +443,7 @@ def read_kettu_identity_public_key(config_dir: Path) -> dict[str, str] | None:
     try:
         owner = _resolve_owner(config_dir, None, None)[0]
         payload = kettu_paths.read_json_file(config_dir, _IDENTITY_REL, uid=owner, label="Kettu 实例身份")
-    except ValidationError as exc:
+    except (ValidationError, OSError) as exc:
         logger.warning("Kettu 实例身份读取失败，按需重新配对处理 config_dir=%s 原因=%s", config_dir, exc)
         return None
     if payload is None:

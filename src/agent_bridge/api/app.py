@@ -268,7 +268,10 @@ def create_app(paths: AgentBridgePaths | None = None, admins: set[str] | None = 
         return response
 
     @app.post("/api/v1/auth/logout")
-    def logout() -> RedirectResponse:
+    def logout(request: Request) -> RedirectResponse:
+        user_id = identity_resolver.revoke_session(request)
+        if user_id:
+            service.workspace_client_handoff.revoke_for_user(user_id)
         response = RedirectResponse(url="/agent-bridge/", status_code=303)
         response.delete_cookie(identity_resolver.config.cookie_name, path="/")
         response.delete_cookie(admin_access.cookie_name, path="/")

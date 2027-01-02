@@ -274,7 +274,7 @@ def create_agent_workspace_routes(
     def check_orca_refresh_access(
         request: Request,
         scope: Literal["personal", "shared"],
-        current_actor: str = Depends(strict_web_sso_actor),
+        current_actor: str = Depends(actor),
     ) -> Response:
         require_same_origin(request)
         require_web_workspace_enabled("web", user_agent=request.headers.get("user-agent"))

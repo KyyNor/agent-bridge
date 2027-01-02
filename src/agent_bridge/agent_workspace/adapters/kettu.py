@@ -67,7 +67,7 @@ def resolve_kettu_config_dir(
 ) -> Path:
     """解析并安全创建 Kettu 数据目录，必要时使用稳定短哈希满足 103 字节上限。
 
-    目录层级固定为 ``<linux home>/.config/agent-bridge/kettu/<scope>/<owner>/``
+    目录层级固定为 ``<linux home>/.config/agent-bridge/kettu/<scope>/u-<owner>/``
     （个人与共享分目录，杜绝业务用户 ID 与 Linux 用户名相同时共用目录/密钥）；
     若 ``<dir>/control.sock`` 超过 103 字节，改用同 scope 下稳定的
     ``h-<12 位 sha256>`` 目录之外，绝不跟随软链或 chown/chmod 非新建目录。
@@ -77,11 +77,11 @@ def resolve_kettu_config_dir(
     if not runtime_owner or runtime_owner in {".", ".."} or "/" in runtime_owner or "\\" in runtime_owner:
         raise ValidationError(f"Kettu 数据目录所有者标识不合法：{runtime_owner!r}")
     base = identity.home / ".config" / "agent-bridge" / "kettu" / scope
-    candidate_name = runtime_owner
+    candidate_name = f"u-{runtime_owner}"
     candidate_dir = base / candidate_name
     if control_sock_bytes(candidate_dir) > KETTU_CONTROL_SOCK_MAX_BYTES:
         digest = hashlib.sha256(
-            f"{scope}|{runtime_owner}|{candidate_dir}".encode("utf-8")
+            f"{scope}|{runtime_owner}|{base / runtime_owner}".encode("utf-8")
         ).hexdigest()[:12]
         candidate_name = f"h-{digest}"
         candidate_dir = base / candidate_name
@@ -130,6 +130,7 @@ class KettuWorkspaceAdapter:
     # Kettu 启动/重启必须在确认旧进程与标记后代退出后才恢复或重写托管注入。
     require_clean_stop_before_restart = True
     requires_web_sso = True
+    requires_partition_route = True
     pair_path = "/_ab/pair"
     sandbox_frame_prefix = "/frame/"
     monitor_websocket_access = True
@@ -309,7 +310,7 @@ class KettuWorkspaceAdapter:
             )
             return False
         try:
-            kettu_injection.restore_kettu_injections(Path(config_dir))
+            kettu_injection.restore_kettu_injections(Path(config_dir), uid=state.get("uid"), gid=state.get("gid"))
             return True
         except Exception:
             logger.warning(
@@ -373,6 +374,7 @@ class KettuWorkspaceAdapter:
                 self._paths,
                 base_env=env,
                 bundle_dir=config_dir,
+                bundle_writer=kettu_paths.write_ca_bundle,
                 target_uid=identity.uid,
                 target_gid=identity.gid,
             )

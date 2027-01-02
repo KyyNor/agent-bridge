@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlencode
@@ -62,6 +63,8 @@ def _sign_client_session(identity_resolver: RequestIdentityResolver, entry: dict
         config.user_id_claim: entry["user_id"],
         config.user_name_claim: entry["user_name"],
         "iat": now,
+        "ab_client_handoff": True,
+        "jti": uuid.uuid4().hex,
         "ab_handoff_web_sso": entry["web_sso"],
         "exp": now + timedelta(minutes=CLIENT_HANDOFF_SESSION_TTL_MINUTES),
     }

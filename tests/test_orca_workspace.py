@@ -1462,13 +1462,18 @@ def test_orca_refresh_and_proxy_reject_disabled_runtime_profile(
         "Cookie": sso_cookie("user1"),
     }
     preflight = f"/api/v1/agent-workspace/orca/refresh-access?scope={scope}"
-    assert client.post(preflight, headers={k: v for k, v in headers.items() if k != "Cookie"}).status_code == 401
+    assert client.post(preflight, headers={k: v for k, v in headers.items() if k != "Cookie"}).status_code == 409
     assert client.post(preflight, headers=headers).status_code == 409
     assert launcher.starts == []
 
     service.orca.authorize_workspace("user1", scope=scope, profile_key="safe")
     state_path = next((service.paths.run_dir / "orca-runtimes").rglob("*.json"))
     before = state_path.read_bytes()
+    now = int(time.time())
+    token = jwt.encode({"user_id": "user1", "user_name": "user1", "iat": now, "exp": now + 43200},
+                       resolver.config.sso_secret, algorithm="HS256")
+    legacy = {**headers, "Cookie": f"agent_bridge_sso={token}"}
+    assert client.post(preflight, headers=legacy).status_code == 204
     result = client.post(preflight, headers=headers)
     assert result.status_code == 204
     assert result.content == b""

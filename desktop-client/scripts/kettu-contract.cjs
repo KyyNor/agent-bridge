@@ -31,6 +31,7 @@ async function run() {
     path: req.url.split('?')[0], route: req.headers['x-agentbridge-workspace-route'],
     cookie: req.headers.cookie, origin: req.headers.origin,
   });
+  const frame = '/frame/' + 'J'.repeat(43) + '/';
   const live = '/agent-bridge/workspace/live?agent=kettu&scope=personal&mode=web&profile=plane-a';
   const server = http.createServer(async (req, res) => {
     record(req);
@@ -39,8 +40,18 @@ async function run() {
       res.writeHead(303, { Location: live, 'Set-Cookie': 'agent_bridge_sso=' + user + '; HttpOnly; Path=/' });
       return res.end();
     }
+    const token = /(?:^|; )agent_bridge_sso=(alice2?|bob)(?:;|$)/.exec(req.headers.cookie || '')?.[1];
+    const route = req.headers['x-agentbridge-workspace-route'];
+    if (!token || !req.headers['user-agent']?.includes('AgentBridgeClient/')) {
+      res.writeHead(401);
+      return res.end('login required');
+    }
     if (req.url.endsWith('/kettu/identity')) {
       return res.end(JSON.stringify({ user_id: req.headers.cookie?.includes('sso=bob') ? 'bob' : 'alice' }));
+    }
+    if (!['kettu:personal', 'kettu:shared'].includes(route) || req.headers.cookie !== 'agent_bridge_sso=' + token) {
+      res.writeHead(403);
+      return res.end('invalid partition');
     }
     if (req.url.includes('/authorize?')) {
       let body = '';
@@ -62,11 +73,23 @@ async function run() {
       };
     </script>`);
     if (req.url === '/' || req.url === '/agent-workspace-kettu-shared/') {
-      return res.end(`<script>new WebSocket('ws://' + location.host + '/channel')</script>
-        <iframe sandbox="allow-scripts" src="/frame/test"></iframe>`);
+      return res.end(`<script>
+        new WebSocket('ws://' + location.host + '/channel');
+        onmessage = e => { if (e.origin === 'null') window.frameResult = e.data; };
+        </script><iframe sandbox="allow-scripts" src="${frame}"></iframe>`);
     }
-    if (req.url === '/frame/test') return res.end('<script>fetch("/frame/cors")</script>');
-    res.setHeader('Access-Control-Allow-Origin', 'null');
+    if (req.url === frame) return res.end(`<script>
+      fetch('${frame}data.json').then(async r => {
+        const data = await r.json();
+        parent.postMessage({status:r.status, value:data.value}, '*');
+      });
+    </script>`);
+    if (req.url === frame + 'data.json') {
+      assert.equal(req.headers.origin, 'null');
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Access-Control-Allow-Origin', 'null');
+      return res.end(JSON.stringify({ value: 'preview-ok' }));
+    }
     res.end('ok');
   });
   server.on('upgrade', (req, socket) => {
@@ -104,32 +127,46 @@ async function run() {
   try {
     await workspaceSession.cookies.set({ url: origin, name: 'agent_bridge_admin', value: 'test-admin' });
     tabManager.openBootstrapUrl(origin + '/agent-client/bootstrap?ticket=test');
-    const seen = scope => ['/channel', '/frame/cors'].every(url =>
+    const seen = scope => ['/channel', frame + 'data.json'].every(url =>
       requests.some(r => r.path === url && r.route === 'kettu:' + scope));
     await until(() => seen('personal'));
+    async function checkPreview(contents) {
+      await until(() => contents.executeJavaScript('!!window.frameResult'));
+      assert.deepEqual(await contents.executeJavaScript('window.frameResult'), { status: 200, value: 'preview-ok' });
+    }
     const first = tabManager.tabs[0].view.webContents;
+    await checkPreview(first);
     await workspaceSession.cookies.set({ url: origin, name: 'agent_bridge_sso', value: 'alice2', httpOnly: true });
-    await until(async () => (await kettuSessions.personal.cookies.get({ name: 'agent_bridge_sso' }))[0]?.value === 'alice2');
-    assert(!first.isDestroyed());
-    await first.executeJavaScript('window.open(' + JSON.stringify(origin + live.replace('personal', 'shared')) + '); true');
+    await until(() => first.isDestroyed());
+    tabManager.createTab(origin + live);
+    await until(() => requests.filter(r => r.path === '/').length === 2);
+    const renewed = tabManager.tabs.find(tab => tab.kettuScope === 'personal').view.webContents;
+    await checkPreview(renewed);
+    await renewed.executeJavaScript('window.open(' + JSON.stringify(origin + live.replace('personal', 'shared')) + '); true');
     await until(() => seen('shared'));
+    await checkPreview(tabManager.tabs.find(tab => tab.kettuScope === 'shared').view.webContents);
     assert.equal(requests.filter(r => r.path.endsWith('/_ab/pair')).length, 1);
-    assert.equal(requests.filter(r => r.path === '/').length, 1);
+    assert.equal(requests.filter(r => r.path === '/').length, 2);
     assert(!requests.some(r => r.path === '/agent-bridge/workspace/live'));
-    assert(requests.filter(r => r.path === '/frame/cors').every(r => r.origin === 'null'));
+    assert(requests.filter(r => r.path === frame + 'data.json').every(r => r.origin === 'null' && r.cookie));
     assert(requests.filter(r => r.route).every(r => !r.cookie?.includes('admin')));
     assert.deepEqual(authorizations, [
+      { scope: 'personal', profile_key: 'plane-a' },
       { scope: 'personal', profile_key: 'plane-a' }, { scope: 'shared', profile_key: 'plane-a' },
     ]);
     assert.equal(tabManager.loadSavedTabs().length, 2);
     const contents = tabManager.tabs.map(tab => tab.view.webContents);
     tabManager.openBootstrapUrl(origin + '/agent-client/bootstrap?ticket=second');
-    await until(() => contents.every(wc => wc.isDestroyed()) && requests.filter(r => r.path === '/').length === 2);
+    await until(() => contents.every(wc => wc.isDestroyed()) && requests.filter(r => r.path === '/').length === 3);
     assert.equal(requests.filter(r => r.path.endsWith('/_ab/pair')).length, 2);
     assert.equal(tabManager.tabs.length, 1);
     assert.equal(bindings.personal, 'bob');
     assert.equal((await kettuSessions.shared.cookies.get({})).length, 0);
     assert.deepEqual((await kettuSessions.personal.cookies.get({})).map(cookie => cookie.value), ['bob']);
+    await checkPreview(tabManager.tabs[0].view.webContents);
+    await workspaceSession.cookies.remove(origin, 'agent_bridge_sso');
+    await until(async () => !tabManager.hasKettuTabs() && !bindings.personal &&
+      (await kettuSessions.personal.cookies.get({})).length === 0);
     console.log('Electron Kettu 303, IndexedDB, frame, WS routing and account switch passed');
   } finally {
     access.dispose();

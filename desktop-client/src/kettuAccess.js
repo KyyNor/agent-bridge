@@ -2,7 +2,7 @@
 
 const {
   KETTU_SSO_COOKIE_NAME, authorizeKettuWorkspace, clearKettuPartitionData,
-  clearOriginCookies, copyOriginCookies, syncKettuPartition,
+  clearOriginCookies, setPartitionEnabled, syncKettuPartition,
 } = require('./kettuPartitions');
 
 /** 两个分区共享账号和绑定文件。换号、同步和授权按顺序执行，Cookie 变更立即中断旧页面。 */
@@ -14,6 +14,11 @@ function createKettuAccess({ config, workspaceSession, kettuSessions, tabManager
   let currentToken = '';
   let disposed = false;
 
+  function freeze() {
+    for (const scope of scopes) setPartitionEnabled(kettuSessions[scope], false);
+  }
+  freeze();
+
   function serialize(action) {
     const task = pending.then(action);
     pending = task.catch(() => {});
@@ -21,17 +26,18 @@ function createKettuAccess({ config, workspaceSession, kettuSessions, tabManager
   }
 
   async function reset(closeTabs = () => tabManager.closeKettuTabs()) {
+    freeze();
     closeTabs();
     currentUser = '';
     currentToken = '';
     for (const scope of scopes) delete bindings[scope];
-    const saved = persist(bindings);
+    const saved = Promise.resolve().then(() => persist(bindings));
     const results = await Promise.allSettled(
-      scopes.map(scope => clearKettuPartitionData(kettuSessions[scope], config.origin)),
+      [saved, ...scopes.map(scope => clearKettuPartitionData(kettuSessions[scope], config.origin))],
     );
     const failure = results.find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
-    if (saved === false) throw new Error('无法保存 Kettu 分区绑定记录');
+    if (results[0].value === false) throw new Error('无法保存 Kettu 分区绑定记录');
   }
 
   async function readIdentity() {
@@ -48,11 +54,18 @@ function createKettuAccess({ config, workspaceSession, kettuSessions, tabManager
     return { user, token };
   }
 
-  async function identify(epoch, closeTabs, snapshot) {
-    const { user, token } = snapshot || await readIdentity();
+  async function identify(epoch, closeTabs) {
+    let identity;
+    try {
+      identity = await readIdentity();
+    } catch (error) {
+      if (epoch === generation && !disposed) await reset(closeTabs);
+      throw error;
+    }
+    const { user, token } = identity;
     if (epoch !== generation || disposed) throw new Error('登录状态已经变化');
     if (!user || !token) {
-      await reset();
+      await reset(closeTabs);
       throw Object.assign(new Error('登录已失效，请重新登录'), { status: 401 });
     }
     if ((currentUser && currentUser !== user) ||
@@ -65,11 +78,14 @@ function createKettuAccess({ config, workspaceSession, kettuSessions, tabManager
     return user;
   }
 
-  function prepare(route, context = {}) {
+  function prepare(route, context = {}, attempts = 0) {
     const epoch = generation;
     return serialize(async () => {
+      if (disposed || context.isClosed?.() || epoch !== generation) throw new Error('登录状态已经变化');
       const { scope, profileKey } = route;
+      const previousUser = currentUser;
       const userId = await identify(epoch, () => tabManager.closeKettuTabs(context.initializing ? context.tabId : null));
+      if (!context.initializing && previousUser && previousUser !== userId) throw new Error('登录状态已经变化');
       const kettuSession = kettuSessions[scope];
       try {
         await syncKettuPartition({
@@ -77,6 +93,7 @@ function createKettuAccess({ config, workspaceSession, kettuSessions, tabManager
           bindings, onBindingsChange: persist, expectedToken: currentToken,
         });
         if (disposed || epoch !== generation) throw new Error('登录状态已经变化');
+        setPartitionEnabled(kettuSession, true);
         if (!context.syncOnly) {
           await authorizeKettuWorkspace({ workspaceSession: kettuSession, config, scope, profileKey, userAgent });
         }
@@ -84,44 +101,45 @@ function createKettuAccess({ config, workspaceSession, kettuSessions, tabManager
       } catch (error) {
         if (disposed || epoch !== generation || error.status === 401) {
           await clearOriginCookies(kettuSession, config.origin);
-          if (epoch === generation) tabManager.closeKettuTabs();
-          else tabManager.closeTab(context.tabId);
+          if (epoch === generation) await reset();
+          else if (!context.handoff) tabManager.closeTab(context.tabId);
         }
         throw error;
       }
+    }).catch(error => {
+      // Chromium 的 303 导航和 Cookie 通知来自不同事件队列。仅重试尚未加载文档的直达入口。
+      if (context.handoff && !disposed && !context.isClosed?.() && epoch !== generation && attempts < 2) {
+        return prepare(route, context, attempts + 1);
+      }
+      throw error;
     });
   }
 
   function changed(_event, cookie, cause, removed) {
-    if (disposed || cookie.name !== KETTU_SSO_COOKIE_NAME || (removed && cause === 'overwrite')) return;
-    if (!removed && currentToken === cookie.value) return;
-    generation += 1;
-    if (!currentUser && !tabManager.hasKettuTabs()) return;
-    const epoch = generation;
-    // 只销毁发生变化时已存在的标签，保留此次 303 紧接着创建的新账号入口。
-    const previousIds = tabManager.tabs.filter(tab => tab.kettuScope).map(tab => tab.id);
-    const closePrevious = () => previousIds.forEach(id => tabManager.closeTab(id));
-    if (removed) {
-      closePrevious();
-      serialize(() => reset(closePrevious)).catch(() => {});
-      return;
-    }
-    // 再次兑换同一账号的直达票据也会刷新 Cookie。先核对本人，不能误关另一范围的标签。
-    readIdentity().then(snapshot => {
-      if (epoch !== generation || disposed) return;
-      if (snapshot.user !== currentUser || !snapshot.token) closePrevious();
-      return serialize(async () => {
-        const user = await identify(epoch, closePrevious, snapshot);
-        for (const scope of scopes) {
-          if (bindings[scope] !== user) continue;
-          await copyOriginCookies(workspaceSession, kettuSessions[scope], config.origin, {
-            expectedToken: snapshot.token,
-          });
-        }
-      });
-    }).catch(() => {
-      if (epoch === generation && !disposed) closePrevious();
-    });
+    if (disposed || cookie.name !== KETTU_SSO_COOKIE_NAME) return;
+    const epoch = ++generation;
+    // Electron 的 Cookie API 是异步的。先同步阻断请求、销毁旧页，立即发起两边的删除。
+    freeze();
+    tabManager.closeKettuTabs(null, !removed || cause === 'overwrite');
+    const removals = Promise.allSettled(scopes.map(scope =>
+      kettuSessions[scope].cookies.remove(config.origin, KETTU_SSO_COOKIE_NAME)));
+    serialize(async () => {
+      const results = await removals;
+      if (disposed || epoch !== generation) return;
+      // 303 跳转可能已排队创建新标签，不能误关新一代的入口。
+      const closed = () => {};
+      if ((removed && cause !== 'overwrite') || results.some(r => r.status === 'rejected')) {
+        await reset(closed);
+        return;
+      }
+      try {
+        await Promise.all(scopes.map(scope => clearOriginCookies(kettuSessions[scope], config.origin)));
+      } catch {
+        await reset(closed);
+        return;
+      }
+      await identify(epoch, closed);
+    }).catch(() => {});
   }
 
   workspaceSession.cookies.on('changed', changed);
@@ -135,6 +153,7 @@ function createKettuAccess({ config, workspaceSession, kettuSessions, tabManager
     prepare,
     dispose() {
       disposed = true;
+      freeze();
       generation += 1;
       clearInterval(timer);
       workspaceSession.cookies.removeListener('changed', changed);

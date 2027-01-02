@@ -407,7 +407,7 @@ class AgentWorkspaceProxyMiddleware:
             agent, workspace_scope = header_route
             upstream_path = path
         else:
-            if path == "/channel":
+            if path in {"/channel", "/_ab/pair"}:
                 await self._reject_access(send, receive, scope, 403, "缺少有效的 Kettu 分区路由头")
                 return
             escaped = self._resolve_escape_route(scope, self._current_user_id(scope))
@@ -459,6 +459,18 @@ class AgentWorkspaceProxyMiddleware:
         # 由 adapter 声明必须硬拦的上游资源（例如以 scope "/" 注册、会接管
         # 整个源站的 service worker）。代理只执行拦截，不含后端知识。
         adapter = self._adapter_for(agent)
+        if upstream_path == getattr(adapter, "pair_path", None):
+            rejection = _kettu_pair_rejection(scope, workspace_scope)
+            if rejection is not None:
+                status, detail, headers = rejection
+                if scope["type"] == "http":
+                    await _send_json(send, status, {"detail": detail}, headers=headers or None)
+                else:
+                    await self._reject_access(send, receive, scope, status, detail)
+                return
+        if getattr(adapter, "requires_partition_route", False) and _workspace_route_header(scope) != (agent, workspace_scope):
+            await self._reject_access(send, receive, scope, 403, "工作台分区路由头缺失或与路径不符")
+            return
         if is_blocked_asset(adapter, path):
             logger.warning(
                 "已拦截 %s 的越界资源请求 path=%s",
@@ -492,20 +504,6 @@ class AgentWorkspaceProxyMiddleware:
             return
 
         from fastapi import Request
-
-        # Kettu 配对：方法、严格同源 Origin、分区范围一致性必须在
-        # _resolve_target() 之前校验，非法请求绝不触发 runtime 冷启动。
-        if upstream_path == getattr(adapter, "pair_path", None):
-            rejection = _kettu_pair_rejection(scope, workspace_scope)
-            if rejection is not None:
-                status_code, detail, extra_headers = rejection
-                await _send_json(
-                    send,
-                    status_code,
-                    {"detail": detail},
-                    headers=extra_headers or None,
-                )
-                return
 
         try:
             identity = self._resolve_request_identity(Request(scope), agent)
@@ -1097,6 +1095,11 @@ class AgentWorkspaceProxyMiddleware:
             identity = self._resolve_request_identity(HTTPConnection(scope), agent)
             user_id = identity.user_id
             target = await self._resolve_target(user_id, workspace_scope, agent)
+            monitor = getattr(adapter, "monitor_websocket_access", False)
+            if monitor and target:
+                snapshot = await asyncio.to_thread(runtime.websocket_snapshot, user_id, scope=workspace_scope)
+                if snapshot[0] != target:
+                    raise AuthenticationRequired("工作台实例已变更")
         except AgentBridgeError as exc:
             await send({"type": "websocket.close", "code": 1008, "reason": exc.message})
             return
@@ -1138,14 +1141,14 @@ class AgentWorkspaceProxyMiddleware:
                         observer = source(publish)
                 validate_ws = None
                 touch_ws = None
-                if getattr(adapter, "monitor_websocket_access", False):
+                if monitor:
                     def validate_ws(*, touch=False):
                         if not web_mode.WEB_WORKSPACE_ENABLED:
                             return False
                         current = self._resolve_request_identity(HTTPConnection(scope), agent)
-                        return current.user_id == user_id and runtime.require_runtime_target(
+                        return current.user_id == user_id and runtime.websocket_snapshot(
                             user_id, scope=workspace_scope, touch=touch
-                        ) == target
+                        ) == snapshot
 
                     def touch_ws():
                         if not validate_ws(touch=True):

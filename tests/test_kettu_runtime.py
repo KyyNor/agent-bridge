@@ -43,10 +43,9 @@ from agent_bridge.agent_workspace.process_tree import KETTU_RUNTIME_MARK_ENV
 from agent_bridge.core.domain import ValidationError
 
 
-# 严格校验要求配对 payload 至少 65 字节有效 base64url。
-PAIR_PAYLOAD = base64.urlsafe_b64encode(b"kettu-pair-test-payload-" * 4).decode("ascii").rstrip("=")
-assert len(PAIR_PAYLOAD) >= 65
-ALT_PAIR_PAYLOAD = base64.urlsafe_b64encode(b"another-kettu-pair-payload-" * 4).decode("ascii").rstrip("=")
+# 实测 v1 direct 布局，版本字节 + 两段 32 字节。
+PAIR_PAYLOAD = base64.urlsafe_b64encode(bytes([1]) + bytes(range(64))).decode().rstrip("=")
+ALT_PAIR_PAYLOAD = base64.urlsafe_b64encode(bytes([1]) + b"x" * 64).decode().rstrip("=")
 
 
 class FakeProcess:
@@ -243,11 +242,12 @@ def test_config_dir_uses_stable_short_hash_when_control_sock_too_long() -> None:
     try:
         identity = LinuxIdentity(user="u", uid=os.getuid(), gid=os.getgid(), home=base)
         short = resolve_kettu_config_dir(identity, "user1")
-        assert short.name == "user1"
+        assert short.name == "u-user1"
         assert control_sock_bytes(short) <= 103
 
         long_owner = "user-" + "x" * 80
         hashed = resolve_kettu_config_dir(identity, long_owner)
+        assert resolve_kettu_config_dir(identity, hashed.name) != hashed
         assert hashed.name.startswith("h-") and len(hashed.name) == 14
         assert control_sock_bytes(hashed) <= 103
         # 稳定短哈希：相同 owner 重复解析到同一目录
@@ -797,8 +797,8 @@ def test_p0_06_symlink_parent_rejected_and_personal_shared_dirs_separate() -> No
         personal = resolve_kettu_config_dir(clean, "alice", scope="personal")
         shared = resolve_kettu_config_dir(clean, "alice", scope="shared")
         assert personal != shared
-        assert personal.parts[-2:] == ("personal", "alice")
-        assert shared.parts[-2:] == ("shared", "alice")
+        assert personal.parts[-2:] == ("personal", "u-alice")
+        assert shared.parts[-2:] == ("shared", "u-alice")
 
         # remote 子目录软链时身份读取不得跟随
         (personal / "remote").symlink_to(outside, target_is_directory=True)
@@ -834,9 +834,9 @@ def test_pair_real_pipe_exit_timeout_and_stop(service, passwd_lookup, monkeypatc
         'test "$AGENT_BRIDGE_KETTU_RUNTIME" = personal:user1 || exit 31\n'
         'test -d "$KETTU_DAEMON_DATA" || exit 32\n'
         "test ! -t 0 || exit 33\n"
-        f"printf 'https://kettu.sh/pair#{PAIR_PAYLOAD[:90]}'\n"
+        f"printf 'https://kettu.sh/pair#{PAIR_PAYLOAD[:42]}'\n"
         "sleep 0.05\n"
-        f"printf '%s\\n' '{PAIR_PAYLOAD[90:]}'\n"
+        f"printf '%s\\n' '{PAIR_PAYLOAD[42:]}'\n"
         'while [ ! -e "$KETTU_DAEMON_DATA/approved" ]; do sleep 0.02; done\n',
         encoding="utf-8",
     )
@@ -880,10 +880,10 @@ def test_pair_real_pipe_exit_timeout_and_stop(service, passwd_lookup, monkeypatc
 
 
 def test_pair_payload_rejects_invalid_or_partial_binary():
-    for size in (48, 64, 65, 66):
-        payload = base64.urlsafe_b64encode(bytes(size)).decode().rstrip("=")
+    for version, size in ((0, 65), (2, 65), (1, 48), (1, 64), (1, 65), (1, 66), (1, 97)):
+        payload = base64.urlsafe_b64encode(bytes([version]) + bytes(size - 1)).decode().rstrip("=")
         link = "https://kettu.sh/pair#" + payload
-        assert extract_kettu_pair_payload(link) == (payload if size >= 65 else None)
+        assert extract_kettu_pair_payload(link) == (payload if version == 1 and size == 65 else None)
         assert extract_kettu_pair_payload(link + "!") is None
         assert extract_kettu_pair_payload(link + "=extra") is None
     assert extract_kettu_pair_payload("https://kettu.sh/pair#" + "a" * 89) is None
@@ -935,6 +935,12 @@ def test_shared_pair_race_and_group_boundary(service, passwd_lookup, monkeypatch
             runtime.pair_payload("user2", scope="shared")
         with pytest.raises(AccessDenied):
             runtime.require_runtime_target("user2", scope="shared")
+        for action in (runtime.runtime_status, runtime.stop_runtime, runtime.touch_runtime,
+                       runtime.ensure_running):
+            with pytest.raises(AccessDenied):
+                action("user2", scope="shared")
+        assert runtime.require_runtime_target("user1", scope="shared")
+        assert not launcher.terminated
     finally:
         runtime.stop_all()
 
@@ -961,3 +967,127 @@ def test_runtime_probe_fails_closed_without_unprivileged_identity(service, monke
     monkeypatch.setattr(kettu_service.os, "geteuid", lambda: 0)
     monkeypatch.setattr(service.kettu, "_passwd_lookup", lambda name: (_ for _ in ()).throw(KeyError(name)))
     assert service.kettu._probe_version("/bin/echo") == (False, "")
+
+
+def test_pair_registration_survives_failed_wait_and_orphan_exit(service, passwd_lookup, monkeypatch):
+    import subprocess
+    from agent_bridge.agent_workspace.process_tree import KETTU_PAIR_MARK_ENV
+    from agent_bridge.core.domain import ConflictError
+
+    configure_runtime(service)
+    launcher = install_fakes(service, passwd_lookup, monkeypatch)
+    runtime = service.kettu
+    runtime.authorize_workspace("user1", profile_key=None)
+    runtime.pair_payload("user1")
+    key = ("personal", "user1")
+    entry = runtime._pair_processes[key]
+    token = launcher.starts[-1]["env"][KETTU_PAIR_MARK_ENV]
+    assert token == entry["generation"]
+    assert KETTU_PAIR_MARK_ENV not in launcher.starts[0]["env"]
+    with monkeypatch.context() as mock:
+        def fail(*args, **kwargs):
+            raise subprocess.TimeoutExpired("pair", 0)
+        mock.setattr(runtime, "_terminate_pid", lambda *a, **kw: False)
+        mock.setattr(entry["process"], "wait", fail)
+        mock.setattr(entry["process"], "kill", fail, raising=False)
+        runtime.shutdown_pair_processes()
+        assert runtime._pair_processes[key] is entry and entry["payload"] is None
+        with pytest.raises(ConflictError):
+            runtime.pair_payload("user1")
+        assert len(launcher.starts) == 2
+    with monkeypatch.context() as mock:
+        entry["process"].returncode = 0
+        controller = runtime._pair_controller
+        calls = []
+        mock.setattr(controller, "_terminate_pid", lambda pid, **kw: calls.append((pid, kw["mark"])))
+        mock.setattr(controller, "_collect_runtime_pids", lambda pid, mark: {123})
+        mock.setattr(controller, "_alive_targets", lambda targets: targets)
+        runtime.shutdown_pair_processes()
+        assert calls == [(0, token)] and runtime._pair_processes[key] is entry
+    runtime.shutdown_pair_processes()
+    assert not runtime._pair_processes
+    assert runtime.require_runtime_target("user1")
+
+
+def test_dead_daemon_requires_successful_restore_before_reuse(service, passwd_lookup, monkeypatch):
+    configure_runtime(service)
+    launcher = install_fakes(service, passwd_lookup, monkeypatch)
+    runtime = service.kettu
+    runtime.authorize_workspace("user1", profile_key="safe")
+    old = runtime._read_state("personal", "user1")
+    launcher.starts[0]["_process"].terminated = True
+    with monkeypatch.context() as mock:
+        mock.setattr(runtime, "_runtime_has_live_processes", lambda *a: True)
+        with pytest.raises(ValidationError, match="无法重启"):
+            runtime.ensure_running("user1")
+        assert runtime._read_state("personal", "user1") == old
+    with monkeypatch.context() as mock:
+        mock.setattr(runtime.adapter, "on_stopped", lambda *a, **kw: False)
+        with pytest.raises(ValidationError, match="无法重启"):
+            runtime.ensure_running("user1")
+        assert runtime._read_state("personal", "user1") == old
+        assert len(launcher.starts) == 1
+    runtime.ensure_running("user1")
+    assert len(launcher.starts) == 2
+
+
+def test_failed_launch_retains_recovery_state(service, passwd_lookup, monkeypatch):
+    configure_runtime(service)
+    launcher = install_fakes(service, passwd_lookup, monkeypatch)
+    runtime = service.kettu
+    def fail(**kwargs):
+        raise OSError("start failed")
+    with monkeypatch.context() as mock:
+        mock.setattr(launcher, "start", fail)
+        mock.setattr(runtime.adapter, "on_stopped", lambda *a, **kw: False)
+        with pytest.raises(OSError):
+            runtime.authorize_workspace("user1", profile_key="safe")
+        pending = runtime._read_state("personal", "user1")
+        assert pending["cleanup_pending"] and not pending["pid"]
+        assert (Path(pending["config_dir"]) / ".agent-bridge/kettu-managed-state.json").exists()
+    runtime.stop_runtime("user1")
+    assert not runtime._read_state("personal", "user1")
+
+
+def test_shared_runtime_routes_isolate_groups_mapped_to_same_linux_user(service, passwd_lookup, monkeypatch):
+    import jwt
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+    from agent_bridge.access_control.identity import IdentityConfig, RequestIdentityResolver
+    from agent_bridge.api.routes.agent_workspace import create_agent_workspace_routes
+    from agent_bridge.core.domain import AgentBridgeError, AccessDenied
+
+    configure_runtime(service)
+    launcher = install_fakes(service, passwd_lookup, monkeypatch)
+    runtime = service.kettu
+    runtime.authorize_workspace("user1", scope="shared", profile_key="safe")
+    before = runtime.websocket_snapshot("user1", scope="shared")
+    state = runtime._read_state("shared", "groupa")
+    state["started_at"] += 1
+    runtime._write_state("shared", "groupa", state)
+    after = runtime.websocket_snapshot("user1", scope="shared")
+    assert before[0] == after[0] and before[1] != after[1]
+    service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+    service.dsh_configs.save_group_config("root", group_key="groupb", linux_user="groupa")
+    service.access.set_user_group(actor="root", user_id="user2", group_key="groupb")
+    with pytest.raises(AccessDenied):
+        runtime.websocket_snapshot("user2", scope="shared")
+    secret = "kettu-identity-test-secret-at-least-32-bytes"
+    resolver = RequestIdentityResolver(IdentityConfig(sso_secret=secret))
+    app = FastAPI()
+
+    @app.exception_handler(AgentBridgeError)
+    async def error(request, exc):
+        return JSONResponse({"detail": exc.message}, status_code=exc.status_code)
+
+    app.include_router(create_agent_workspace_routes(service, lambda: "user1", identity_resolver=resolver))
+    client = TestClient(app)
+    client.cookies.set("agent_bridge_sso", jwt.encode({"user_id": "user2", "exp": int(time.time()) + 120}, secret))
+    query = "?agent=kettu&scope=shared"
+    assert client.get("/agent-workspace/runtime" + query).status_code == 403
+    assert client.post("/agent-workspace/runtime/stop" + query).status_code == 403
+    assert not launcher.terminated
+    service.governance.upsert_profile("user1", "safe", "安全平面", "", "disabled")
+    with pytest.raises(AccessDenied):
+        runtime.websocket_snapshot("user1", scope="shared")

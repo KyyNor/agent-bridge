@@ -173,17 +173,17 @@ def rewrite_workspace_location(location: str, *, target: str, prefix: str = WORK
 
 
 def _rewrite_kettu_frame_csp(value: str, *, upstream_netloc: str, request_host: str) -> str:
-    """只改写 CSP 源列表里完整匹配的 ``<scheme>://<upstream>/frame/`` 源。"""
+    """只替换完整 frame 源的主机，保留原有 scheme 和 43 字符令牌路径。"""
     if not upstream_netloc or not request_host:
         return value
     if not _valid_authority(request_host):
         return value
     pattern = re.compile(
-        r"(?<!\S)(?P<scheme>(?:https?|wss?)://)?" + re.escape(upstream_netloc) + r"/frame/(?=[\s;,]|$)",
-        re.IGNORECASE,
+        r"(?<!\S)(?P<scheme>(?i:https?|wss?)://)?" + re.escape(upstream_netloc)
+        + r"(?=/frame/(?:[A-Za-z0-9_-]{43}/)?(?:[\s;,]|$))",
     )
     return pattern.sub(
-        lambda match: (match.group("scheme") or "") + request_host + "/frame/",
+        lambda match: (match.group("scheme") or "") + request_host,
         value,
     )
 
@@ -256,15 +256,12 @@ def _forward_ws_headers(scope: Scope, target: str, adapter) -> list[tuple[str, s
 
 def _kettu_pair_rejection(scope: Scope, workspace_scope: str) -> tuple[int, str, list[tuple[bytes, bytes]]] | None:
     """校验 Kettu 一次性配对请求的方法、同源 Origin 与分区范围一致性。"""
-    if str(scope.get("method", "GET")).upper() != "POST":
+    if scope["type"] != "http" or scope.get("method") != "POST":
         return (405, "Kettu 配对接口仅支持 POST", [(b"allow", b"POST")])
     if not _origin_matches_request(scope):
         return (403, "拒绝跨站或缺少同源 Origin 的 Kettu 配对请求", [])
     if (_header_value(scope, "sec-fetch-site") or "").strip().lower() == "cross-site":
         return (403, "拒绝跨站 Kettu 配对请求", [])
-    raw_header = _header_value(scope, WORKSPACE_ROUTE_HEADER)
-    if raw_header is not None:
-        parsed = WORKSPACE_ROUTE_HEADER_VALUES.get(raw_header.strip().lower())
-        if parsed is None or parsed[0] != WORKSPACE_AGENT_KETTU or parsed[1] != workspace_scope:
-            return (403, "Kettu 分区路由头与前缀范围不一致", [])
+    if _workspace_route_header(scope) != (WORKSPACE_AGENT_KETTU, workspace_scope):
+        return (403, "缺少有效且与前缀范围一致的 Kettu 分区路由头", [])
     return None

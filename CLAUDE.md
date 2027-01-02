@@ -457,7 +457,7 @@ IndexedDB/Service Worker，只能经专用隔离客户端访问：
 - **启动与隔离**：`KettuWorkspaceAdapter` / `KettuRuntimeService`（`kettu_service.py`）；
   `kettu run` 经环境变量 `KETTU_DAEMON_DATA`、`KETTU_DIRECT_LISTEN=127.0.0.1`、
   `KETTU_DIRECT_PORT` 启动，跳过共享 `$XDG_RUNTIME_DIR/kettu/daemon.json`；数据目录
-  固定分范围层级 `<linux-home>/.config/agent-bridge/kettu/<scope>/<owner>/`（`scope` 为
+  固定分范围层级 `<linux-home>/.config/agent-bridge/kettu/<scope>/u-<owner>/`（`scope` 为
   `personal`/`shared`，个人按业务用户、共享按 Linux 用户，杜绝业务用户 ID 与 Linux
   用户名相同时共用目录/密钥；0700）。从可信 `identity.home` 起使用目录 fd +
   `O_NOFOLLOW` 逐段创建/打开受管目录（`kettu_paths.py`），只对新建目录 chown/chmod，
@@ -485,15 +485,35 @@ IndexedDB/Service Worker，只能经专用隔离客户端访问：
   `cordis.patch.yml`（0600）；token 经进程环境 `AGENT_BRIDGE_KETTU_CAPABILITY` 传递，
   不落普通设置或 Pi/OpenCode 配置。子进程继承 `managed_subprocess_trust_env` 合并 CA 与
   代理环境。
+**会话、目录与升级**
+
+- 严格 Web SSO 要求客户端票据具有显式 `ab_handoff_web_sso=true`。新版另带
+  `ab_client_handoff` 和唯一 `jti`。旧票据只有配置的用户 ID、用户名、`iat`、`exp`
+  四个字段，时长正好 12 小时，无法区分来源，Kettu 拒绝此格式。外部 SSO 若恰好同形，
+  请增加 `iss` 等独立声明。Orca 刷新沿用普通工作台身份策略。
+- 登出后本进程记录该 JWT 的摘要至过期，并撤销该用户未兑换的直达票据。Kettu WS
+  每 20 秒复核会话、小组、有效 Profile、PID 与启动时间，同端口重启也会断开旧连接。
+  共享实例的用户查询、停止、进入和代理访问须同时匹配小组和 Linux 映射。
+- 默认分区 SSO Cookie 发生变化时立即阻断两分区请求、关闭旧标签并发起清除 Cookie，
+  然后核验身份。即使同账号续签也关闭旧页，复核成功后可保留原有配对。身份变化、
+  退出或核验失败会清空两个分区的存储与缓存。
+- 升级前先停止旧实例。普通目录统一使用 `u-` 前缀，哈希目录保留 `h-` 前缀。
+  不自动迁移旧用户目录，切换到新目录后可能需要重新配对。能力配置与合并 CA 包经
+  目录 fd 写入，拒绝软链。清理失败保留托管记录和实例状态，成功后才允许重启。
+- 所有显式前缀请求都须带匹配范围的路由头。对同源 `/frame/<43位base64url令牌>/`
+  下无 Cookie 的不透明源请求或子帧导航，Electron 主进程只补发当前分区的 SSO。
+  脚本无法读取凭证。代理仍校验身份，回源前剥离 Cookie，保留 `Origin: null`，
+  仅替换 CSP 完整 frame 源中的主机和端口，保留令牌路径。
+
 - **配对**：`kettu pair --link --yes` 是驻留进程；`POST /agent-workspace-kettu[-shared]/_ab/pair`
   的仅 POST、严格同源（scheme+host+port，缺 Origin 拒绝）、前缀/分区路由头一致性校验
   全部在 `_resolve_target()` 之前完成，非法请求不触发 runtime 冷启动；随后经严格 Web SSO、
   归属与 active Profile 校验，按 `(scope, runtime_key)` 加锁后在同一 Runtime 锁内重新
   核验身份、组归属、active Profile、实例代次与目录，再以独立 session 管道启动并以
   有界逐行读取（单行上限，只接受完整换行行）提取 `https://kettu.sh/pair#<payload>`，
-  严格校验 payload 长度 ≥65 字节有效 base64url。Popen 后立即以唯一代次登记跟踪表，
-  超时/失败/停止清理时按代次原子摘除并做有界 `wait()` 回收（清理时不得传 runtime
-  mark，避免误杀 daemon）；`stop_all()` 收尾全部配对进程。共享实例同一时刻只允许
+  严格校验 payload 为规范 base64url，解码后恰好 65 字节且版本为 1（direct）。Popen 后立即以唯一代次登记跟踪表，
+  超时、失败或停止时按独立 `AGENT_BRIDGE_KETTU_PAIR` 标记回收子树，
+  通过有界 `wait()` 确认退出后才摘除登记，失败保留重试。`stop_all()` 收尾全部配对进程。共享实例同一时刻只允许
   发起用户读取一次性 payload，另一用户请求返回 409，绝不回传他人 payload。返回
   `no-store` JSON `{"payload":"<base64url>"}`；payload 不进 URL 查询串、访问日志、状态
   API、原始进程输出或失败摘要（失败仅安全分类与退出码），日志与桌面客户端均脱敏
@@ -521,7 +541,7 @@ IndexedDB/Service Worker，只能经专用隔离客户端访问：
   复核当前用户授权、组归属、active Profile 与实例切换状态，失效时主动关闭。对
   `/frame/` 请求透传浏览器 `Origin: null` 以便上游返回 `Access-Control-Allow-Origin: null`；
   响应 CSP 在校验请求 Host 为严格 authority 后，仅按完整 CSP source 边界将
-  `<upstream_netloc>/frame/` 替换为 `<request-host>/frame/`，保留 `X-Frame-Options: DENY`
+  `/frame/` 或 `/frame/<43位令牌>/` 前的上游主机替换为请求 Host，保留 `X-Frame-Options: DENY`
   等原版安全头。普通浏览器访问被 UA 守门拒绝（HTTP 403 / WS 1008）。隔离客户端为
   Kettu 建两个持久分区 `persist:agent-bridge-kettu-personal` / `shared`，均复用完整
   四层网络锁、权限/下载与 WebRTC 守卫：bootstrap 303、顶栏 `+`、`window.open` 与恢复

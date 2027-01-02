@@ -452,7 +452,11 @@ test('tabManager：默认分区 bootstrap 303 落地 Kettu live URL 时迁移到
     getContentTop: () => 0,
     onStateChange: () => {},
     onShortcut: () => {},
-    prepareKettuTab: async (route) => {
+    prepareKettuTab: async (route, context) => {
+      // 模拟 Cookie 通知晚于 303，空白入口必须等待授权，不能与旧页一同销毁。
+      assert.equal(context.handoff, true);
+      manager.closeKettuTabs(null, true);
+      assert.equal(context.isClosed(), false);
       prepared.push(route);
       return route;
     },
@@ -486,6 +490,8 @@ test('tabManager：默认分区 bootstrap 303 落地 Kettu live URL 时迁移到
     created[1].webContents.loadedUrls.includes(`${ORIGIN}/agent-workspace-kettu/`),
     JSON.stringify(created[1].webContents.loadedUrls),
   );
+  // 文档加载后即使最初来自直达链接，下一次 Cookie 变化也必须销毁。
+  assert.equal(manager.closeKettuTabs(null, true), 1);
   manager.shutdown();
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
@@ -588,4 +594,77 @@ test('导航守卫：bootstrap 303 落地 Kettu live URL 时拦截并交给顶�
   wc.emit('will-redirect', event);
   assert.equal(event.prevented, true);
   assert.deepEqual(handled, [liveUrl]);
+});
+
+test('沙箱补发 SSO 仅限同源、43 字符令牌、无 Cookie 的不透明源请求', async () => {
+  const { session, getHeaderHandler } = fakeLockSession();
+  let lookups = 0;
+  session.cookies = { async get(filter) {
+    lookups++;
+    assert.equal(filter.name, KETTU_SSO_COOKIE_NAME);
+    return [{ name: 'agent_bridge_admin', value: 'admin' }, { name: KETTU_SSO_COOKIE_NAME, value: 'current' }];
+  } };
+  await configureSessionNetworkLock({
+    session, config: CONFIG, userAgent: 'AgentBridgeClient/1', requestHeaders: kettuRouteHeaderFor('shared'),
+  });
+  const frame = '/frame/' + 'X'.repeat(43) + '/data.json';
+  const call = (url, requestHeaders = { Origin: 'null' }, resourceType = 'xhr') =>
+    new Promise(resolve => getHeaderHandler()({ url, requestHeaders, resourceType }, resolve));
+  for (const url of [ORIGIN + '/api/data', ORIGIN + '/frame/test/data.json',
+    ORIGIN + frame.replace('X/', 'XX/'), 'http://127.0.0.1:9876' + frame]) {
+    assert.equal((await call(url)).requestHeaders.Cookie, undefined);
+  }
+  const target = ORIGIN + frame;
+  assert.equal((await call(target, { Origin: ORIGIN })).requestHeaders.Cookie, undefined);
+  assert.equal((await call(target, { Origin: 'null', cookie: 'keep=1' })).requestHeaders.cookie, 'keep=1');
+  assert.equal(lookups, 0);
+  const valid = await call(target);
+  assert.equal(valid.requestHeaders.Cookie, 'agent_bridge_sso=current');
+  assert.equal(valid.requestHeaders.Origin, 'null');
+  assert.equal((await call(target, {}, 'subFrame')).requestHeaders.Cookie, 'agent_bridge_sso=current');
+  assert.equal(lookups, 2);
+});
+
+test('Cookie 变化先关闭双区并清 Cookie，身份查询超时仍完整重置，已在途沙箱请求取消', async () => {
+  const { createKettuAccess } = require('../src/kettuAccess');
+  const { setPartitionEnabled, sendKettuHeaders } = require('../src/kettuPartitions');
+  const calls = [];
+  const bindings = { personal: 'alice', shared: 'alice' };
+  const cookies = new EventEmitter();
+  let rejectIdentity;
+  const identity = new Promise((_, reject) => { rejectIdentity = reject; });
+  const workspaceSession = { cookies, fetch: () => { calls.push('identity'); return identity; } };
+  const kettuSessions = {};
+  for (const scope of Object.keys(bindings)) {
+    kettuSessions[scope] = {
+      clearCache: async () => calls.push('cache:' + scope),
+      clearStorageData: async () => calls.push('storage:' + scope),
+      cookies: { get: async () => [], remove: async () => calls.push('remove:' + scope) },
+    };
+  }
+  const access = createKettuAccess({
+    workspaceSession, kettuSessions, bindings, config: CONFIG, userAgent: 'AgentBridgeClient/1',
+    tabManager: { closeKettuTabs() { calls.push('close'); }, hasKettuTabs() { return true; } },
+    persist: () => true,
+  });
+  try {
+    const session = kettuSessions.personal;
+    setPartitionEnabled(session, true);
+    const result = new Promise(resolve => sendKettuHeaders(session, CONFIG, {
+      url: ORIGIN + '/frame/' + 'X'.repeat(43) + '/a',
+    }, { Origin: 'null' }, resolve));
+    cookies.emit('changed', {}, { name: KETTU_SSO_COOKIE_NAME, value: 'new' }, 'explicit', false);
+    assert.deepEqual(calls, ['close', 'remove:personal', 'remove:shared']);
+    assert.deepEqual(await result, { cancel: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.at(-1), 'identity');
+    rejectIdentity(new Error('timeout'));
+    await new Promise(resolve => setImmediate(resolve));
+    for (const scope of ['personal', 'shared']) {
+      assert.ok(calls.includes('cache:' + scope) && calls.includes('storage:' + scope));
+    }
+    assert.deepEqual(bindings, {});
+  } finally {
+    access.dispose();
+  }
 });

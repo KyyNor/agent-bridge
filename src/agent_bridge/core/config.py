@@ -8,7 +8,7 @@ import sqlite3
 import ssl
 import stat
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -720,6 +720,7 @@ def managed_subprocess_trust_env(
     bundle_dir: Path | None = None,
     target_uid: int | None = None,
     target_gid: int | None = None,
+    bundle_writer: Callable[..., None] | None = None,
 ) -> dict[str, str]:
     """HTTPS 直连模式下受管子进程默认继承的证书信任环境变量。
 
@@ -784,6 +785,10 @@ def managed_subprocess_trust_env(
     bundle_path = target_dir / MANAGED_CA_BUNDLE_FILENAME
     uid = os.geteuid() if target_uid is None else int(target_uid)
     gid = os.getegid() if target_gid is None else int(target_gid)
+    if bundle_writer is not None:
+        # 专用工作台通过受管目录 fd 发布并校验，异常由调用方处理，禁止回退到路径写入。
+        bundle_writer(bundle_path, bundle_text, uid=uid, gid=gid)
+        return {name: str(bundle_path) for name in missing}
     try:
         written = _write_managed_ca_bundle(bundle_path, bundle_text, uid=uid, gid=gid)
     except Exception as exc:

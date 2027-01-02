@@ -634,7 +634,7 @@ function createTabManager(options) {
         setImmediate(() => {
           if (tab.destroyed || shuttingDown) return;
           closeTab(tab.id);
-          createTab(url, { activate });
+          createTab(url, { activate, handoff: tab.bootstrap });
         });
         return true;
       },
@@ -692,6 +692,8 @@ function createTabManager(options) {
       destroyed: false,
       profileLabel: '',
       initializing: true,
+      bootstrap: isBootstrapUrl(url),
+      handoff: Boolean(tabOptions.handoff),
       guard: null,
       webRtcGuardInstalled: false,
       webRtcGuardError: '',
@@ -807,7 +809,9 @@ function createTabManager(options) {
       if (tab.destroyed || shuttingDown) return;
       if (kettuRoute) {
         try {
-          await prepareKettuTab(kettuRoute, { tabId: tab.id, initializing: true });
+          await prepareKettuTab(kettuRoute, {
+            tabId: tab.id, initializing: true, handoff: tab.handoff, isClosed: () => tab.destroyed,
+          });
         } catch (error) {
           if (!tab.destroyed) {
             tab.initializing = false;
@@ -865,11 +869,11 @@ function createTabManager(options) {
     persistTabs();
   }
 
-  function closeKettuTabs(exceptId = null) {
+  function closeKettuTabs(exceptId = null, keepBlankHandoff = false) {
     let closed = 0;
     for (const tab of [...tabs]) {
       if (!tab.kettuScope) continue;
-      if (tab.initializing && exceptId != null && tab.id === exceptId) continue;
+      if (tab.initializing && (tab.id === exceptId || (keepBlankHandoff && tab.handoff))) continue;
       closeTab(tab.id);
       closed += 1;
     }

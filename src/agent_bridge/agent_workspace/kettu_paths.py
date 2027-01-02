@@ -215,14 +215,14 @@ def _open_relative_subdirs(
         raise
 
 
-def read_json_file(
+def read_text_file(
     config_dir: Path,
     relative: tuple[str, ...],
     *,
     uid: int | None,
     label: str,
-) -> dict[str, Any] | None:
-    """安全读取受管 JSON 对象；文件不存在返回 None，损坏/不可读抛 ValidationError。"""
+) -> str | None:
+    """安全读取受管文本；文件不存在返回 None，损坏/不可读抛 ValidationError。"""
     if not relative:
         raise ValidationError(f"{label}相对路径不能为空")
     *dirs, filename = relative
@@ -282,9 +282,16 @@ def read_json_file(
     finally:
         _close_quietly(config_fd)
     try:
-        text = b"".join(chunks).decode("utf-8")
+        return b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValidationError(f"{label}不是合法 UTF-8：{filename}") from exc
+
+
+def read_json_file(config_dir, relative, *, uid, label) -> dict[str, Any] | None:
+    text = read_text_file(config_dir, relative, uid=uid, label=label)
+    if text is None:
+        return None
+    filename = relative[-1]
     try:
         parsed = json.loads(text)
     except ValueError as exc:
@@ -304,7 +311,12 @@ def write_json_file(
     label: str,
     create_parents: bool = False,
 ) -> None:
-    """以目录 fd + 随机临时文件原子写入受管 JSON（0600）；拒绝软链落点。"""
+    write_text_file(config_dir, relative, json.dumps(payload, ensure_ascii=False, indent=2),
+                    uid=uid, gid=gid, label=label, create_parents=create_parents)
+
+
+def write_text_file(config_dir, relative, text, *, uid, gid, label, create_parents=False):
+    """以目录 fd + 随机临时文件原子写入受管文本（0600），拒绝软链落点。"""
     if not relative:
         raise ValidationError(f"{label}相对路径不能为空")
     *dirs, filename = relative
@@ -334,7 +346,8 @@ def write_json_file(
                     raise ValidationError(f"{label}不能是软链：{filename}")
                 if not stat.S_ISREG(existing.st_mode):
                     raise ValidationError(f"{label}落点不是普通文件：{filename}")
-            text = json.dumps(payload, ensure_ascii=False, indent=2)
+                if existing.st_uid != uid or existing.st_nlink != 1:
+                    raise ValidationError(f"{label}文件归属或链接数异常")
             tmp_name = f".{filename}.agent-bridge-{secrets.token_hex(8)}.tmp"
             tmp_fd = os.open(
                 tmp_name,
@@ -354,6 +367,15 @@ def write_json_file(
                             os.fchown(handle.fileno(), uid, gid)
                         except OSError as exc:
                             raise ValidationError(f"{label}无法设置文件归属：{exc.strerror or exc}") from exc
+                    written = os.fstat(handle.fileno())
+                if not os.path.samestat(written, os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)):
+                    raise ValidationError(f"{label}临时文件已被替换")
+                try:
+                    current = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    current = None
+                if current != existing:
+                    raise ValidationError(f"{label}写入期间落点已变更")
                 os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except Exception:
                 if tmp_fd >= 0:
@@ -374,19 +396,26 @@ def remove_relative_file(
     uid: int | None,
     label: str,
 ) -> bool:
-    """经目录 fd 删除受管文件；父目录不存在返回 False。"""
+    """经目录 fd 删除受管文件，拒绝软链和非预期属主。"""
     *dirs, filename = relative
+    if filename in {"", ".", ".."} or "/" in filename or "\\" in filename:
+        raise ValidationError(f"{label}文件名不合法")
     try:
         config_fd = _open_existing_dir_abs(Path(config_dir), label=label)
     except FileNotFoundError:
         return False
     try:
+        if uid is not None and os.fstat(config_fd).st_uid != uid:
+            raise ValidationError(f"{label}目录归属不符")
         try:
             dir_fd = _open_relative_subdirs(config_fd, tuple(dirs), uid=uid, create=False, label=label)
         except FileNotFoundError:
             return False
         try:
             try:
+                info = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (uid is not None and info.st_uid != uid):
+                    raise ValidationError(f"{label}拒绝删除非受管文件或软链")
                 os.unlink(filename, dir_fd=dir_fd)
                 return True
             except FileNotFoundError:
@@ -397,3 +426,48 @@ def remove_relative_file(
             _close_quietly(dir_fd)
     finally:
         _close_quietly(config_fd)
+
+
+def write_ca_bundle(path: Path, text: str, *, uid: int, gid: int) -> None:
+    write_text_file(path.parent, (path.name,), text, uid=uid, gid=gid, label="Kettu CA 证书包")
+
+
+def remove_tree(config_dir: Path, relative: tuple[str, ...], *, uid: int) -> None:
+    """只回收临时 capability 树。遇到软链、异常归属或并发换目录立即中止。"""
+    label = "Kettu 能力目录"
+
+    def visit(parent, name):
+        child, _ = _open_child_dir(parent, name, create=False, uid=uid, gid=None, label=label)
+        try:
+            for item in os.listdir(child):
+                info = os.stat(item, dir_fd=child, follow_symlinks=False)
+                if info.st_uid != uid:
+                    raise ValidationError(f"{label}归属异常")
+                if stat.S_ISDIR(info.st_mode):
+                    visit(child, item)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    os.unlink(item, dir_fd=child)
+                else:
+                    raise ValidationError(f"{label}含软链或非普通文件")
+            if not os.path.samestat(os.fstat(child), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                raise ValidationError(f"{label}已被替换")
+            os.rmdir(name, dir_fd=parent)
+        finally:
+            os.close(child)
+
+    with open_managed_dir(config_dir, uid=uid) as base:
+        try:
+            parent = _open_relative_subdirs(base, relative[:-1], uid=uid, create=False, label=label)
+        except FileNotFoundError:
+            return
+        try:
+            name = relative[-1]
+            if name in {"", ".", ".."} or "/" in name:
+                raise ValidationError(f"{label}目录名不合法")
+            try:
+                os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            visit(parent, name)
+        finally:
+            os.close(parent)

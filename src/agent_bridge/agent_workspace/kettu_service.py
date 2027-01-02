@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.agent_workspace import kettu_injection, process_tree, web_mode
+from agent_bridge.agent_workspace.process_cleanup import RuntimeProcessController
 from agent_bridge.agent_workspace.adapters.kettu import (
     KETTU_PORT_BASE,
     KettuWorkspaceAdapter,
@@ -116,6 +117,9 @@ class KettuRuntimeService(WorkspaceRuntimeService):
             mcp_url=resolved_mcp_url,
             state_dir_name=KETTU_STATE_DIR_NAME,
         )
+        self._pair_controller = RuntimeProcessController(
+            mark_env=process_tree.KETTU_PAIR_MARK_ENV, display_name="Kettu 配对"
+        )
         self._pair_guard = threading.Lock()
         self._pair_locks: dict[tuple[str, str], threading.Lock] = {}
         self._pair_processes: dict[tuple[str, str], dict[str, Any]] = {}
@@ -180,7 +184,10 @@ class KettuRuntimeService(WorkspaceRuntimeService):
     def require_runtime_target(
         self, user_id: str, *, scope: str = WORKSPACE_SCOPE_PERSONAL, touch: bool = True
     ) -> str | None:
-        """按当前有效归属和 active Profile 授权，HTTP/WS 代理与刷新校验共用。"""
+        return self.websocket_snapshot(user_id, scope=scope, touch=touch)[0]
+
+    def websocket_snapshot(self, user_id: str, *, scope: str, touch: bool = False) -> tuple[str | None, tuple]:
+        """在同一把锁内复核权限并绑定进程代次，防止原端口重用。"""
         self.require_access_enabled()
         user_id = self._require_user_id(user_id)
         scope = normalize_workspace_scope(scope)
@@ -191,7 +198,7 @@ class KettuRuntimeService(WorkspaceRuntimeService):
             runtime_key = self._runtime_key(scope, user_id, linux_user)
             state = self._read_state(scope, runtime_key)
             if state is None:
-                return None
+                return None, ()
             if (
                 state.get("user_id") != runtime_key
                 or state.get("scope") != scope
@@ -203,7 +210,7 @@ class KettuRuntimeService(WorkspaceRuntimeService):
             target = self._running_target(state)
             if target is not None and touch:
                 self._touch_state(scope, runtime_key)
-            return target
+            return target, self._runtime_generation(state)
 
     def _start_runtime(
         self,
@@ -221,6 +228,17 @@ class KettuRuntimeService(WorkspaceRuntimeService):
         mark = process_tree.runtime_mark_value(scope, resolved_key)
         if self._runtime_has_live_processes(0, mark):
             raise ValidationError("Kettu 旧实例尚未退出，无法重写配置")
+        if self._read_state(scope, resolved_key):
+            raise ValidationError("Kettu 旧实例尚未清理，无法重写配置")
+        identity = resolve_linux_identity(linux_user, self._passwd_lookup)
+        config_dir = self.adapter.config_dir(identity, resolved_key, scope=scope)
+        # 先登记恢复意图，覆盖注入期间、Popen 之前的异常和服务退出。
+        self._write_state(scope, resolved_key, {
+            "agent": self.adapter.slug, "scope": scope, "user_id": resolved_key,
+            "group_key": group_key, "linux_user": linux_user, "config_dir": str(config_dir),
+            "uid": identity.uid, "gid": identity.gid, "pid": 0, "cleanup_pending": True,
+            "started_at": time.time(), "last_access_at": time.time(),
+        })
         try:
             return super()._start_runtime(
                 user_id,
@@ -232,38 +250,9 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                 redact_startup_failure=redact_startup_failure,
             )
         except Exception:
-            # 启动失败后只有在确认进程与标记后代均已退出时才恢复托管注入；
-            # 存活/未确认退出时保留状态与注入，等待停止或回收重试。
-            should_restore = False
-            try:
-                with self._lock:
-                    state = self._read_state(scope, resolved_key)
-                    pid = int((state or {}).get("pid") or 0)
-                    should_restore = not self._runtime_has_live_processes(pid, mark)
-            except Exception:
-                logger.warning(
-                    "Kettu Runtime 启动失败后存活复核异常，跳过托管注入恢复 runtime=%s",
-                    resolved_key,
-                    exc_info=True,
-                )
-                should_restore = False
-            if not should_restore:
-                logger.warning(
-                    "Kettu Runtime 启动失败或进程未确认退出，跳过托管注入恢复并保留状态 runtime=%s",
-                    resolved_key,
-                )
-                raise
-            try:
-                identity = resolve_linux_identity(linux_user, self._passwd_lookup)
-                runtime_owner = linux_user if scope == "shared" else user_id
-                config_dir = self.adapter.config_dir(identity, runtime_owner, scope=scope)
-                kettu_injection.restore_kettu_injections(config_dir, uid=identity.uid, gid=identity.gid)
-            except Exception:
-                logger.warning(
-                    "Kettu Runtime 启动失败后恢复托管注入失败 runtime=%s",
-                    resolved_key,
-                    exc_info=True,
-                )
+            state = self._read_state(scope, resolved_key)
+            if state and not self._runtime_has_live_processes(int(state.get("pid") or 0), mark):
+                self._stop_state(state, scope, resolved_key)
             raise
 
     @staticmethod
@@ -362,30 +351,49 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                 return
             if generation is not None and entry.get("generation") != generation:
                 return
-            self._pair_processes.pop(pair_key, None)
+            entry["payload"] = None
         entry["cancelled"].set()
         entry["payload_event"].set()
         process = entry["process"]
         pid = process.pid
+        token = entry["generation"]
         try:
             if process.poll() is None:
-                # 配对 CLI 与 daemon 共享标记，仅回收 CLI 子树。
                 self._terminate_pid(pid, grace_seconds=grace_seconds, mark=None)
-        except OSError:
-            logger.warning("Kettu 配对进程终止失败 pid=%s", pid)
-        try:
-            process.wait(timeout=grace_seconds)
-        except subprocess.TimeoutExpired:
+            # CLI 可能先于其子进程退出。仅按独立配对标记扫孤儿，避免误杀 daemon。
+            controller = self._pair_controller
+            controller._terminate_pid(0, grace_seconds=grace_seconds, mark=token)
             try:
+                process.wait(timeout=grace_seconds)
+            except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=1)
-            except (OSError, subprocess.TimeoutExpired):
-                logger.warning("Kettu 配对进程未确认退出 pid=%s", pid)
-        if entry["stream"] is not None:
-            entry["stream"].close()
-        reader = entry["reader"]
-        if reader.is_alive():
-            reader.join(timeout=0.5)
+            if process.poll() is None or controller._alive_targets(controller._collect_runtime_pids(0, token)):
+                raise OSError("进程仍存活")
+            reader = entry["reader"]
+            if reader.is_alive():
+                reader.join(timeout=0.5)
+            if reader.is_alive():
+                raise OSError("管道尚未关闭")
+            if entry["stream"] is not None:
+                entry["stream"].close()
+        except Exception:
+            logger.warning("Kettu 配对子树未确认退出，保留登记重试 pid=%s", pid)
+            if not entry.get("retry"):
+                def retry():
+                    with self._lock:
+                        entry.pop("retry", None)
+                        self._reap_pair(pair_key, generation=token, grace_seconds=1.0)
+                timer = threading.Timer(2.0, retry)
+                timer.daemon = True
+                entry["retry"] = timer
+                timer.start()
+            return
+        with self._pair_guard:
+            if self._pair_processes.get(pair_key) is entry:
+                self._pair_processes.pop(pair_key)
+                if timer := entry.pop("retry", None):
+                    timer.cancel()
 
     def _watch_pair(self, key, entry) -> None:
         """握手成功退出时立即回收，无须等待整个配对窗口过期。"""
@@ -445,7 +453,7 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                 if payload:
                     with self._pair_guard:
                         current = self._pair_processes.get(pair_key)
-                        if current is entry:
+                        if current is entry and not entry["cancelled"].is_set():
                             if not entry.get("payload"):
                                 entry["payload"] = payload
                             entry["payload_event"].set()
@@ -494,7 +502,7 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                     alive = existing["process"].poll() is None
                     if same_instance and alive and existing.get("user_id") != normalized_user:
                         raise ConflictError("该 Kettu 共享工作台正在进行其他用户的配对，请稍后重试")
-                    if same_instance and alive:
+                    if same_instance and alive and not existing["cancelled"].is_set():
                         payload = str(existing.get("payload") or "")
                         if payload:
                             return payload
@@ -503,6 +511,8 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                         generation=str(existing.get("generation") or ""),
                         grace_seconds=1.0,
                     )
+                    if pair_key in self._pair_processes:
+                        raise ConflictError("Kettu 上一次配对尚未清理，请稍后重试")
 
                 try:
                     port = int(state.get("port") or 0)
@@ -518,7 +528,9 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                     port=port,
                     log_path=self._log_path(normalized_scope, runtime_key),
                 )
+                generation = uuid.uuid4().hex
                 plan.env[self.adapter.mark_env] = mark
+                plan.env[process_tree.KETTU_PAIR_MARK_ENV] = generation
                 start_capture = getattr(self._launcher, "start_capture", None)
                 if not callable(start_capture):
                     raise ValidationError("当前启动器不支持 Kettu 管道配对")
@@ -528,7 +540,6 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                     cwd=identity.home if identity.home.is_dir() else config_dir,
                     identity=identity,
                 )
-                generation = uuid.uuid4().hex
                 stream = getattr(process, "stdout", None)
                 entry: dict[str, Any] = {
                     "generation": generation,
@@ -601,7 +612,7 @@ class KettuRuntimeService(WorkspaceRuntimeService):
                         expected_generation=expected_generation,
                     )
                     with self._pair_guard:
-                        if self._pair_processes.get(pair_key) is not entry:
+                        if self._pair_processes.get(pair_key) is not entry or entry["cancelled"].is_set():
                             raise ConflictError("Kettu 配对已取消，请重新进入")
                         if process.poll() is not None:
                             raise _safe_pair_error(process.returncode, self._pair_capture_timeout_seconds)
@@ -741,6 +752,8 @@ class KettuRuntimeService(WorkspaceRuntimeService):
 
     def _stop_state(self, state: dict[str, Any], scope: str, runtime_key: str) -> bool:
         self._cleanup_pair_for_runtime(scope, runtime_key)
+        if (scope, runtime_key) in self._pair_processes:
+            return False
         return super()._stop_state(state, scope, runtime_key)
 
     def stop_all(self) -> dict[str, Any]:

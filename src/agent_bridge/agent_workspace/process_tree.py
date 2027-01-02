@@ -48,6 +48,7 @@ ORCA_RUNTIME_MARK_ENV = "AGENT_BRIDGE_ORCA_RUNTIME"
 # Kettu runtime 进程标记的环境变量名。Kettu 的终端/Agent 子进程与一次性
 # `kettu pair` 驻留进程都可能脱离主进程组，依赖该标记随环境继承被完整回收；
 # 命名避开 KETTU_ 前缀与 KEY/PASSWORD/SECRET/TOKEN。
+KETTU_PAIR_MARK_ENV = "AGENT_BRIDGE_KETTU_PAIR"
 KETTU_RUNTIME_MARK_ENV = "AGENT_BRIDGE_KETTU_RUNTIME"
 
 _PS_TIMEOUT_SECONDS = 10.0

@@ -47,7 +47,7 @@ def redact_kettu_secrets(text: str) -> str:
 
 
 def validate_kettu_pair_payload(value: str) -> str | None:
-    """校验一次性配对 payload：至少 65 字节且仅含 base64url 字母表字符。"""
+    """校验一次性配对 payload：v0.2.4 离线 direct 仅允许版本 1 + 两段 32 字节数据。"""
     payload = str(value or "").strip()
     if not payload or not (MIN_KETTU_PAIR_PAYLOAD_LENGTH <= len(payload) <= MAX_KETTU_PAIR_PAYLOAD_LENGTH):
         return None
@@ -57,7 +57,7 @@ def validate_kettu_pair_payload(value: str) -> str | None:
         decoded = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
     except ValueError:
         return None
-    if len(decoded) < MIN_KETTU_PAIR_PAYLOAD_LENGTH:
+    if len(decoded) != 65 or decoded[0] != 1:
         return None
     if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != payload:
         return None
@@ -65,7 +65,7 @@ def validate_kettu_pair_payload(value: str) -> str | None:
 
 
 def extract_kettu_pair_payload(text: str) -> str | None:
-    """从完整输出行中提取一次性配对 payload（base64url，至少 65 字节）。"""
+    """从完整输出行中提取一次性配对 payload（base64url，v1 direct 65 字节）。"""
     for match in _PAIR_PAYLOAD_RE.finditer(str(text or "")):
         payload = validate_kettu_pair_payload(match.group(1))
         if payload:

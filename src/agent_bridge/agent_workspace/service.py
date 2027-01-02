@@ -59,7 +59,7 @@ from agent_bridge.agent_workspace.scopes import (
     WORKSPACE_SCOPE_SHARED,
     normalize_workspace_scope,
 )
-from agent_bridge.core.domain import ValidationError, require_admin_user
+from agent_bridge.core.domain import AccessDenied, ValidationError, require_admin_user
 from agent_bridge.core.timeutil import utc_iso
 
 logger = logging.getLogger(__name__)
@@ -146,6 +146,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
 
         with self._lock:
             state = self._read_state(scope, runtime_key)
+            self._check_shared_owner(state, scope, runtime_key, group_key)
             if state:
                 # 共享实例按 Linux 用户身份解析：不同成员进入都复用现有进程，
                 # 不因 group/profile 变化重启。
@@ -208,6 +209,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                         if profile_changed
                         else ("小组或 Linux 映射变更" if group_changed else "启动超时或进程退出"),
                     )
+                if alive or getattr(self.adapter, "require_clean_stop_before_restart", False):
                     self._stop_before_restart(state, scope, runtime_key)
 
             state = self._start_runtime(
@@ -350,6 +352,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
 
         with self._lock:
             state = self._read_state(WORKSPACE_SCOPE_SHARED, linux_user)
+            self._check_shared_owner(state, WORKSPACE_SCOPE_SHARED, linux_user, group_key)
             running = bool(state) and self._pid_alive(int(state.get("pid") or 0))
             if running:
                 active_profile = (state.get("profile_key") or None) if state else None
@@ -369,6 +372,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                     "workspace_url": self.workspace_url("shared"),
                 }
 
+            if state and getattr(self.adapter, "require_clean_stop_before_restart", False):
+                self._stop_before_restart(state, WORKSPACE_SCOPE_SHARED, linux_user)
             # 未运行：本次请求（首位成员）决定下一次共享 Runtime 的 active profile。
             effective_profile = profile_key or None
             if effective_profile:
@@ -445,6 +450,14 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         """MCP 入口校验工作台 capability 并返回绑定的授权上下文。"""
         return self.capabilities.require(token, profile_key=profile_key)
 
+    def _check_shared_owner(self, state, scope, runtime_key, group_key):
+        if scope != WORKSPACE_SCOPE_SHARED or not state:
+            return
+        config = self._configs.group_config_for_runtime(group_key) if group_key else None
+        if (not config or state.get("group_key") != group_key or state.get("linux_user") != runtime_key
+                or self._linux_user(config, group_key) != runtime_key):
+            raise AccessDenied("共享工作台不属于当前小组")
+
     def runtime_status(
         self, user_id: str, *, scope: str = WORKSPACE_SCOPE_PERSONAL
     ) -> dict[str, Any]:
@@ -466,8 +479,9 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         normalized_user = self._require_user_id(user_id)
         scope = normalize_workspace_scope(scope)
         with self._lock:
-            runtime_key, _ = self._resolve_runtime_key(normalized_user, scope, None)
+            runtime_key, group_key = self._resolve_runtime_key(normalized_user, scope, None)
             state = self._read_state(scope, runtime_key)
+            self._check_shared_owner(state, scope, runtime_key, group_key)
             stopped = self._stop_state(state, scope, runtime_key) if state else False
             if scope == WORKSPACE_SCOPE_PERSONAL:
                 # 只撤销个人 capability；共享 Runtime 的 capability 在
@@ -488,7 +502,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         normalized_user = self._require_user_id(user_id)
         scope = normalize_workspace_scope(scope)
         with self._lock:
-            runtime_key, _ = self._resolve_runtime_key(normalized_user, scope, None)
+            runtime_key, group_key = self._resolve_runtime_key(normalized_user, scope, None)
+            self._check_shared_owner(self._read_state(scope, runtime_key), scope, runtime_key, group_key)
             self._touch_state(scope, runtime_key)
 
     def list_runtimes(self, actor: str) -> list[dict[str, Any]]:
@@ -507,8 +522,9 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         normalized_user = self._require_user_id(user_id)
         scope = normalize_workspace_scope(scope)
         with self._lock:
-            runtime_key, _ = self._resolve_runtime_key(normalized_user, scope, None)
+            runtime_key, group_key = self._resolve_runtime_key(normalized_user, scope, None)
             state = self._read_state(scope, runtime_key)
+            self._check_shared_owner(state, scope, runtime_key, group_key)
             target = self._running_target(state)
             if target is not None:
                 self._touch_state(scope, runtime_key)
@@ -675,6 +691,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             "scope": scope,
             "group_key": group_key,
             "linux_user": linux_user,
+            "uid": identity.uid, "gid": identity.gid,
             "pid": int(process.pid),
             "port": port,
             "config_dir": str(config_dir),
@@ -720,7 +737,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                     runtime_key,
                     process.pid,
                 )
-            else:
+            elif not getattr(self.adapter, "require_clean_stop_before_restart", False):
                 self._remove_state(scope, runtime_key)
             if redact_startup_failure:
                 if exit_code is not None:
@@ -761,7 +778,9 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         )
         # 未确认退出时保留状态与注入配置，等待下一次停止/回收重试；不能在
         # 进程仍存活时改写它会落盘的配置库或删除状态文件。
-        if not stopped and self._runtime_has_live_processes(pid, mark):
+        if (not stopped or getattr(self.adapter, "require_clean_stop_before_restart", False)) and (
+            self._runtime_has_live_processes(pid, mark)
+        ):
             logger.warning(
                 "%s Runtime 未能确认退出，保留状态与注入配置 scope=%s runtime=%s pid=%s",
                 self.adapter.display_name,
@@ -932,6 +951,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         self, scope: str, runtime_key: str, group_key: str | None
     ) -> dict[str, Any]:
         state = self._read_state(scope, runtime_key)
+        self._check_shared_owner(state, scope, runtime_key, group_key)
         if state is not None:
             return self._compute_status_by_state(state)
         linux_user = ""
@@ -1064,6 +1084,9 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 alive = self._pid_alive(int(state.get("pid") or 0))
                 if scope == WORKSPACE_SCOPE_SHARED:
                     self._stop_state(state, scope, runtime_key)
+                    if self._read_state(scope, runtime_key):
+                        kept += 1
+                        continue
                     stopped_shared += 1
                     logger.info(
                         "%s 共享 Runtime 遗留实例已回收（token 不可跨进程复用，待成员重新进入）"
@@ -1178,6 +1201,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
+            if getattr(self.adapter, "require_clean_stop_before_restart", False):
+                raise ValidationError("工作台状态损坏，请先恢复状态文件") from None
             logger.warning(
                 "%s Runtime 状态文件损坏 scope=%s runtime=%s path=%s",
                 self.adapter.display_name,
@@ -1186,7 +1211,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 path,
             )
             return None
-        return payload if isinstance(payload, dict) and payload.get("pid") else None
+        return payload if isinstance(payload, dict) and (payload.get("pid") or payload.get("cleanup_pending")) else None
 
     def _write_state(self, scope: str, runtime_key: str, state: dict[str, Any]) -> None:
         path = self._state_path(scope, runtime_key)
@@ -1227,6 +1252,9 @@ class WorkspaceRuntimeService(RuntimeProcessController):
             try:
                 payload = json.loads(state_path.read_text(encoding="utf-8"))
             except Exception:
+                if getattr(self.adapter, "require_clean_stop_before_restart", False):
+                    logger.warning("工作台状态损坏，保留等待恢复 path=%s", state_path)
+                    continue
                 logger.warning(
                     "%s Runtime 状态文件损坏，已移除 path=%s",
                     self.adapter.display_name,
@@ -1234,7 +1262,7 @@ class WorkspaceRuntimeService(RuntimeProcessController):
                 )
                 state_path.unlink(missing_ok=True)
                 continue
-            if isinstance(payload, dict) and payload.get("pid"):
+            if isinstance(payload, dict) and (payload.get("pid") or payload.get("cleanup_pending")):
                 states.append(payload)
         return states
 
