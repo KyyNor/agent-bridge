@@ -149,6 +149,6 @@ npm run pack:win -- --output-dir release-fixed --from-server-toml
 `./node_modules/.bin/electron scripts/kettu-contract.cjs`。
 脚本使用临时用户目录与回环测试服务，检查 303 跳转、Profile 授权、二进制公钥复连、
 沙箱和 WebSocket 的分区路由头，以及换号时的标签销毁与 Cookie 清理。
-沙箱保持 `allow-scripts`。仅同源 `/frame/<43位base64url令牌>/` 的无 Cookie、不透明源
-请求或子帧导航由主进程补入本分区 SSO。模拟代理严格校验登录态和分区，测试要求
-沙箱脚本成功读取 JSON 并将 HTTP 200 与预期内容传回父页面。
+沙箱保持 `allow-scripts`。仅同源 `/frame/<43位base64url令牌>/` 下无 Cookie 且 Origin 为 null 或缺失的
+请求由主进程补入本分区 SSO。模拟代理严格校验登录态和分区，测试要求样式、脚本、
+图片与 JSON 均返回 200，并验证样式生效、脚本执行、图片解码与数据读取。

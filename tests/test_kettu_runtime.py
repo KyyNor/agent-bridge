@@ -879,6 +879,26 @@ def test_pair_real_pipe_exit_timeout_and_stop(service, passwd_lookup, monkeypatc
         runtime.shutdown_pair_processes()
 
 
+def test_v1_direct_pair_addresses():
+    header = bytes([1]) + bytes(range(64))
+    address = bytes([9]) + b"127.0.0.1" + (49051).to_bytes(2, "big")
+    assert len(header + address) == 77
+
+    def parse(tail, version=1):
+        raw = bytes([version]) + header[1:] + tail
+        payload = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        return extract_kettu_pair_payload("https://kettu.sh/pair#" + payload)
+
+    for count in range(17):
+        assert parse(address * count)
+    assert parse(address + bytes([3]) + b"::1" + bytes([1, 0]))
+    assert not parse(address, version=2)
+    assert not parse(address * 17)
+    for tail in (address[:-1], address[:4], address + bytes([1]), bytes([0, 1, 2]),
+                 bytes([1, 255, 1, 2]), address[:-2] + bytes(2)):
+        assert not parse(tail)
+
+
 def test_pair_payload_rejects_invalid_or_partial_binary():
     for version, size in ((0, 65), (2, 65), (1, 48), (1, 64), (1, 65), (1, 66), (1, 97)):
         payload = base64.urlsafe_b64encode(bytes([version]) + bytes(size - 1)).decode().rstrip("=")

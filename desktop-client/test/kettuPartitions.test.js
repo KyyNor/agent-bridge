@@ -621,8 +621,13 @@ test('沙箱补发 SSO 仅限同源、43 字符令牌、无 Cookie 的不透明�
   const valid = await call(target);
   assert.equal(valid.requestHeaders.Cookie, 'agent_bridge_sso=current');
   assert.equal(valid.requestHeaders.Origin, 'null');
-  assert.equal((await call(target, {}, 'subFrame')).requestHeaders.Cookie, 'agent_bridge_sso=current');
-  assert.equal(lookups, 2);
+  const types = ['stylesheet', 'script', 'image', 'font', 'media', 'xhr', 'fetch', 'subFrame'];
+  for (const type of types) {
+    const headers = (await call(target, {}, type)).requestHeaders;
+    assert.equal(headers.Cookie, 'agent_bridge_sso=current', type);
+    assert.equal(headers.Origin, undefined);
+  }
+  assert.equal(lookups, 1 + types.length);
 });
 
 test('Cookie 变化先关闭双区并清 Cookie，身份查询超时仍完整重置，已在途沙箱请求取消', async () => {

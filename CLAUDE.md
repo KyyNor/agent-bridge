@@ -493,7 +493,7 @@ IndexedDB/Service Worker，只能经专用隔离客户端访问：
   请增加 `iss` 等独立声明。Orca 刷新沿用普通工作台身份策略。
 - 登出后本进程记录该 JWT 的摘要至过期，并撤销该用户未兑换的直达票据。Kettu WS
   每 20 秒复核会话、小组、有效 Profile、PID 与启动时间，同端口重启也会断开旧连接。
-  共享实例的用户查询、停止、进入和代理访问须同时匹配小组和 Linux 映射。
+  Kettu 共享实例须匹配小组和 Linux 映射。Orca、DSH、Pi 沿用各自的 Linux 用户共享策略。
 - 默认分区 SSO Cookie 发生变化时立即阻断两分区请求、关闭旧标签并发起清除 Cookie，
   然后核验身份。即使同账号续签也关闭旧页，复核成功后可保留原有配对。身份变化、
   退出或核验失败会清空两个分区的存储与缓存。
@@ -501,7 +501,7 @@ IndexedDB/Service Worker，只能经专用隔离客户端访问：
   不自动迁移旧用户目录，切换到新目录后可能需要重新配对。能力配置与合并 CA 包经
   目录 fd 写入，拒绝软链。清理失败保留托管记录和实例状态，成功后才允许重启。
 - 所有显式前缀请求都须带匹配范围的路由头。对同源 `/frame/<43位base64url令牌>/`
-  下无 Cookie 的不透明源请求或子帧导航，Electron 主进程只补发当前分区的 SSO。
+  下无 Cookie 且 Origin 为 null 或缺失的请求（含静态资源），主进程只补发当前分区的 SSO。
   脚本无法读取凭证。代理仍校验身份，回源前剥离 Cookie，保留 `Origin: null`，
   仅替换 CSP 完整 frame 源中的主机和端口，保留令牌路径。
 
@@ -511,7 +511,7 @@ IndexedDB/Service Worker，只能经专用隔离客户端访问：
   归属与 active Profile 校验，按 `(scope, runtime_key)` 加锁后在同一 Runtime 锁内重新
   核验身份、组归属、active Profile、实例代次与目录，再以独立 session 管道启动并以
   有界逐行读取（单行上限，只接受完整换行行）提取 `https://kettu.sh/pair#<payload>`，
-  严格校验 payload 为规范 base64url，解码后恰好 65 字节且版本为 1（direct）。Popen 后立即以唯一代次登记跟踪表，
+  严格校验 payload 为规范 base64url，解码后为 65 字节 v1 direct 头和 0 至 16 条完整地址记录。Popen 后立即以唯一代次登记跟踪表，
   超时、失败或停止时按独立 `AGENT_BRIDGE_KETTU_PAIR` 标记回收子树，
   通过有界 `wait()` 确认退出后才摘除登记，失败保留重试。`stop_all()` 收尾全部配对进程。共享实例同一时刻只允许
   发起用户读取一次性 payload，另一用户请求返回 409，绝不回传他人 payload。返回

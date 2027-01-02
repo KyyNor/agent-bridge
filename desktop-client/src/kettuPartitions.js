@@ -26,7 +26,7 @@ function sendKettuHeaders(session, config, details, headers, callback) {
   const names = Object.keys(headers);
   const origin = headers[names.find(key => key.toLowerCase() === 'origin')];
   if (names.some(key => key.toLowerCase() === 'cookie') ||
-      !(origin === 'null' || (details.resourceType === 'subFrame' && !origin))) return send();
+      (origin && origin !== 'null')) return send();
   let url;
   try {
     url = new URL(details.url);
@@ -35,7 +35,7 @@ function sendKettuHeaders(session, config, details, headers, callback) {
   }
   if (url.origin !== config.origin || url.username || url.password ||
       !/^\/frame\/[A-Za-z0-9_-]{43}\//.test(url.pathname)) return send();
-  // 沙箱使用不透明源，Chromium 的默认 fetch 不附带 Cookie。仅主进程补发本分区 SSO。
+  // 沙箱静态资源可能不发 Origin，fetch 则发送 null。仅为令牌路径补发本分区 SSO。
   session.cookies.get({ url: url.href, name: KETTU_SSO_COOKIE_NAME }).then(cookies => {
     if (epoch !== partitionEpochs.get(session)) return callback({ cancel: true });
     const matches = cookies.filter(c => c.name === KETTU_SSO_COOKIE_NAME && c.value);

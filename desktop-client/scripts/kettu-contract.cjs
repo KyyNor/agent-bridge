@@ -27,14 +27,16 @@ const bootstrap = execFileSync(process.env.PYTHON || path.join(root, '.venv/bin/
 ], { cwd: root, encoding: 'utf8' });
 
 async function run() {
-  const record = req => requests.push({
+  const record = req => ({
     path: req.url.split('?')[0], route: req.headers['x-agentbridge-workspace-route'],
     cookie: req.headers.cookie, origin: req.headers.origin,
   });
   const frame = '/frame/' + 'J'.repeat(43) + '/';
   const live = '/agent-bridge/workspace/live?agent=kettu&scope=personal&mode=web&profile=plane-a';
   const server = http.createServer(async (req, res) => {
-    record(req);
+    const request = record(req);
+    requests.push(request);
+    res.on('finish', () => { request.status = res.statusCode; });
     if (req.url.startsWith('/agent-client/bootstrap')) {
       const user = req.url.endsWith('second') ? 'bob' : 'alice';
       res.writeHead(303, { Location: live, 'Set-Cookie': 'agent_bridge_sso=' + user + '; HttpOnly; Path=/' });
@@ -78,12 +80,33 @@ async function run() {
         onmessage = e => { if (e.origin === 'null') window.frameResult = e.data; };
         </script><iframe sandbox="allow-scripts" src="${frame}"></iframe>`);
     }
-    if (req.url === frame) return res.end(`<script>
-      fetch('${frame}data.json').then(async r => {
-        const data = await r.json();
-        parent.postMessage({status:r.status, value:data.value}, '*');
-      });
-    </script>`);
+    if (req.url === frame) return res.end(`
+      <link rel="stylesheet" href="preview.css">
+      <script src="preview.js"></script>
+      <img id="preview" src="preview.svg">
+      <script>
+        window.onload = async () => {
+          const r = await fetch('${frame}data.json');
+          const data = await r.json();
+          parent.postMessage({
+            status: r.status, value: data.value, script: window.previewScript,
+            color: getComputedStyle(document.body).color,
+            width: document.getElementById('preview').naturalWidth,
+          }, '*');
+        };
+      </script>`);
+    if (req.url === frame + 'preview.css') {
+      res.setHeader('Content-Type', 'text/css');
+      return res.end('body { color: rgb(12, 34, 56); }');
+    }
+    if (req.url === frame + 'preview.js') {
+      res.setHeader('Content-Type', 'application/javascript');
+      return res.end('window.previewScript = "loaded";');
+    }
+    if (req.url === frame + 'preview.svg') {
+      res.setHeader('Content-Type', 'image/svg+xml');
+      return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="7" height="5"><rect width="7" height="5"/></svg>');
+    }
     if (req.url === frame + 'data.json') {
       assert.equal(req.headers.origin, 'null');
       res.setHeader('Content-Type', 'application/json');
@@ -93,7 +116,7 @@ async function run() {
     res.end('ok');
   });
   server.on('upgrade', (req, socket) => {
-    record(req);
+    requests.push(record(req));
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -132,7 +155,9 @@ async function run() {
     await until(() => seen('personal'));
     async function checkPreview(contents) {
       await until(() => contents.executeJavaScript('!!window.frameResult'));
-      assert.deepEqual(await contents.executeJavaScript('window.frameResult'), { status: 200, value: 'preview-ok' });
+      assert.deepEqual(await contents.executeJavaScript('window.frameResult'), {
+        status: 200, value: 'preview-ok', script: 'loaded', color: 'rgb(12, 34, 56)', width: 7,
+      });
     }
     const first = tabManager.tabs[0].view.webContents;
     await checkPreview(first);
@@ -164,6 +189,11 @@ async function run() {
     assert.equal((await kettuSessions.shared.cookies.get({})).length, 0);
     assert.deepEqual((await kettuSessions.personal.cookies.get({})).map(cookie => cookie.value), ['bob']);
     await checkPreview(tabManager.tabs[0].view.webContents);
+    for (const file of ['preview.css', 'preview.js', 'preview.svg', 'data.json']) {
+      const hits = requests.filter(r => r.path === frame + file);
+      assert.deepEqual(hits.map(r => r.status), [200, 200, 200, 200], file);
+      assert.deepEqual(hits.map(r => r.route), ['kettu:personal', 'kettu:personal', 'kettu:shared', 'kettu:personal']);
+    }
     await workspaceSession.cookies.remove(origin, 'agent_bridge_sso');
     await until(async () => !tabManager.hasKettuTabs() && !bindings.personal &&
       (await kettuSessions.personal.cookies.get({})).length === 0);

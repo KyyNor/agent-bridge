@@ -129,6 +129,7 @@ class KettuWorkspaceAdapter:
     probe_path = "/"
     # Kettu 启动/重启必须在确认旧进程与标记后代退出后才恢复或重写托管注入。
     require_clean_stop_before_restart = True
+    strict_shared_group_isolation = True
     requires_web_sso = True
     requires_partition_route = True
     pair_path = "/_ab/pair"

@@ -14,6 +14,7 @@ daemon、Web 客户端（``web/``）、``viewers/`` 与内置 Node 运行时，�
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 import re
 import stat
@@ -46,8 +47,41 @@ def redact_kettu_secrets(text: str) -> str:
     return value
 
 
+def _valid_direct_host(raw: bytes) -> bool:
+    if not raw or not raw.isascii():
+        return False
+    host = raw.decode("ascii")
+    if ":" in host or re.fullmatch(r"[0-9.]+", host):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return "%" not in host
+    return len(host) <= 253 and all(
+        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+        for label in host.removesuffix(".").split(".")
+    )
+
+
+def _valid_v1_direct(data: bytes) -> bool:
+    # version、hostKey 和 secret 后无记录数，逐条读取到末尾。
+    if len(data) < 65 or data[0] != 1:
+        return False
+    offset = 65
+    for _ in range(16):
+        if offset == len(data):
+            return True
+        end = offset + 1 + data[offset]
+        if end + 2 > len(data) or not _valid_direct_host(data[offset + 1:end]):
+            return False
+        if int.from_bytes(data[end:end + 2], "big") == 0:
+            return False
+        offset = end + 2
+    return offset == len(data)
+
+
 def validate_kettu_pair_payload(value: str) -> str | None:
-    """校验一次性配对 payload：v0.2.4 离线 direct 仅允许版本 1 + 两段 32 字节数据。"""
+    """校验一次性配对 payload：v1 direct 允许 0 到 16 个完整的地址记录。"""
     payload = str(value or "").strip()
     if not payload or not (MIN_KETTU_PAIR_PAYLOAD_LENGTH <= len(payload) <= MAX_KETTU_PAIR_PAYLOAD_LENGTH):
         return None
@@ -57,7 +91,7 @@ def validate_kettu_pair_payload(value: str) -> str | None:
         decoded = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
     except ValueError:
         return None
-    if len(decoded) != 65 or decoded[0] != 1:
+    if not _valid_v1_direct(decoded):
         return None
     if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != payload:
         return None
@@ -65,7 +99,7 @@ def validate_kettu_pair_payload(value: str) -> str | None:
 
 
 def extract_kettu_pair_payload(text: str) -> str | None:
-    """从完整输出行中提取一次性配对 payload（base64url，v1 direct 65 字节）。"""
+    """从完整输出行中提取一次性配对 payload（base64url，v1 direct）。"""
     for match in _PAIR_PAYLOAD_RE.finditer(str(text or "")):
         payload = validate_kettu_pair_payload(match.group(1))
         if payload:

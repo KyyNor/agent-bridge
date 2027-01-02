@@ -373,6 +373,21 @@ def test_orca_shared_scope_ignores_profile_key_and_uses_linux_user_profile(
     assert len(launcher.starts) == 1
 
 
+def test_orca_shared_same_linux_account_reuses_runtime_across_groups(
+    service, home, passwd_lookup, monkeypatch
+):
+    configure_runtime(service)
+    launcher = install_fakes(service, home, passwd_lookup, monkeypatch)
+    first = service.orca.authorize_workspace("user1", profile_key=None, scope="shared")
+    service.access.upsert_group(actor="root", group_key="groupb", name="B 组")
+    service.dsh_configs.save_group_config("root", group_key="groupb", linux_user="groupa")
+    service.access.set_user_group(actor="root", user_id="user2", group_key="groupb")
+    second = service.orca.authorize_workspace("user2", profile_key=None, scope="shared")
+    assert first["config_dir"] == second["config_dir"]
+    assert service.orca.runtime_status("user2", scope="shared")["status"] == "running"
+    assert len(launcher.starts) == 1
+
+
 def test_orca_personal_runtimes_are_isolated_per_business_user(
     service, home, passwd_lookup, monkeypatch
 ) -> None:

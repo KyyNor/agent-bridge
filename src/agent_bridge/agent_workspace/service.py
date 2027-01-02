@@ -451,6 +451,8 @@ class WorkspaceRuntimeService(RuntimeProcessController):
         return self.capabilities.require(token, profile_key=profile_key)
 
     def _check_shared_owner(self, state, scope, runtime_key, group_key):
+        if not getattr(self.adapter, "strict_shared_group_isolation", False):
+            return
         if scope != WORKSPACE_SCOPE_SHARED or not state:
             return
         config = self._configs.group_config_for_runtime(group_key) if group_key else None
